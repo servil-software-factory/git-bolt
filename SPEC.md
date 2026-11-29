@@ -136,3 +136,54 @@ To parse an optional commit pin from a ref name:
 3. If a valid pin was found and the ref string contains `'^'`, `'~'`, or `".."`, reject as an ambiguous revision walk.
 
 When enforced on an annotated tag ref (such as `refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's `b3_commit` ID.
+
+## 5. What a Git Bolt commitment binds (and reliance boundaries)
+
+A verified `b3_commit` digest supports specific content-integrity claims and leaves other security claims outside its scope. Integrators MUST understand this boundary so they do not over-rely on a commit digest for claims that require separate authenticated evidence.
+
+### 5.1 Commit scope, replacement, stripped headers, and tag peeling
+
+Given a verified `b3_commit = H`:
+
+- **Bound by `H` (256-bit BLAKE3 collision resistance):**
+  - Every blob in the commit's tree (`CTX_FILE`) and the complete sorted directory hierarchy (`CTX_DIR`), including normalized octal file modes and validated non-duplicate entry names (§2.1–§2.2).
+  - The ordered list of parent commits (`parent <64-hex b3_parent>`), recursively binding ancestor trees and commits down to the root commits — **except** where verification stops at a `.git/shallow` graft under `allow_shallow = true` (use `--no-shallow` to require roots).
+  - Every non-stripped commit header verbatim (`author`, `committer`, `encoding`, `change-id`, `mergetag`, and any other unstripped custom header) and the exact raw commit message body bytes, including whether a trailing `\n` is present (§2.3). Note that `mergetag` is **not** stripped, so any embedded signed SHA-1 merge tag remains part of `CanonicalCommit`.
+  - Submodule gitlink entries (`mode 160000`), with an explicit coverage distinction:
+    - If a matching `bolt-gitlink blake3 <sub_sha1> <sub_b3>` header is present, the canonical tree encodes `0x02 || sub_b3`. Verifying the superproject alone proves that `b3_tree` commits to that **asserted** `<sub_b3>` value; it does **not** verify the submodule's own raw objects unless the submodule repository is independently checked out and verified.
+    - Otherwise (plain commits or submodules without a `bolt-gitlink` header), the canonical tree encodes `0x01 || sub_sha1`, which binds only the legacy **160-bit SHA-1** submodule commit ID.
+- **NOT bound by `H`:**
+  - **Raw SHA-1 `tree` and `parent` IDs:** these are replaced by `b3_tree` and `b3_parent` in `CanonicalCommit`. Two distinct raw SHA-1 commit objects (for example, a plain commit and its `bolt-*`-carrying counterpart) map to the same `b3_commit` unless a `bolt-gitlink` header changes a submodule encoding from `0x01 || sha1` to `0x02 || b3_commit`.
+  - **Overlay headers:** `bolt-tree`, `bolt-parent`, `bolt-gitlink`, `signet-tree`, and `signet-parent` (and their continuation lines) are stripped by header-name prefix regardless of algorithm token. Adding or removing `bolt-tree`, `bolt-parent`, or `signet-*` headers never changes `b3_commit`. Adding or removing a `bolt-gitlink` header **does** change `b3_tree` and `b3_commit` because it changes the submodule entry's canonical encoding (§2.2).
+  - **Signature headers:** `gpgsig` and `gpgsig-sha256` (and their continuation lines) are stripped. An unsigned commit, a GPG-signed commit, and an SSH-signed commit by a different key share the exact same `b3_commit`.
+  - **Annotated tag objects:** `peel_to_commit` peels up to 64 annotated tag layers to the target commit (§3.2). Consequently, `b3_commit` binds **none** of an annotated tag's own fields — not the tag name, tagger identity, tag timestamp, tag message, or tag signature. Even on a digest-pinned annotated tag (`refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's `b3_commit`, not the tag object wrapper.
+
+### 5.2 Binding independent signature and approval evidence to the same raw commit
+
+Because `b3_commit` strips `gpgsig` and `gpgsig-sha256`, it proves content integrity only — never signer identity, key identity, or human/CI approval. Integrators combining `git-bolt` with signatures or approvals have two distinct patterns with different security properties:
+
+1. **Direct BLAKE3 attestation (recommended):** Sign an explicit, domain-separated statement (for example, an in-toto/DSSE attestation, release manifest, multisig approval, or post-quantum signature) that binds the **signer/key identity**, any **policy claims** (§5.3), and **`b3_commit = H`**. On verification, check the signature against `H` and locally recompute `b3_commit` from the **exact raw commit and tree objects** consumed by the build or deployment. Because the signature directly covers 256-bit BLAKE3 `H`, even a complete SHA-1 collision break cannot substitute a different payload under that approval.
+2. **Legacy commit signature (`gpgsig` / `gpgsig-sha256`) on the raw commit:** Stock Git signatures sign raw commit bytes (excluding `gpgsig` itself). Because multiple distinct raw SHA-1 commits (e.g., signed vs. unsigned or carrying) can share one `b3_commit`, and because mutable refnames can move between steps, a verifier MUST NOT resolve a ref name separately for signature verification and digest verification. Instead, read the raw commit bytes **once** by immutable object ID, verify `gpgsig` against those exact raw commit bytes, and compute/verify `b3_commit` from those **same raw commit bytes**. Integrators MUST also account for a residual cryptographic limit: if a commit was signed before `bolt-*` headers were present (as happens with stock `git commit -S`, which `git-bolt` leaves untouched), the signature directly covers SHA-1 `tree` and `parent` IDs rather than `b3_tree` and `b3_parent`.
+
+### 5.3 Separate claims requiring authenticated bindings
+
+`b3_commit` does **not** bind any of the following claims; any policy enforcing them MUST supply separate authenticated evidence binding the claim together with `b3_commit`:
+
+- **Repository identity:** `b3_commit` contains no repository URL, organization, or tenant identifier. A verified commit from an attacker's fork or an unrelated repository produces the identical `b3_commit` (cross-repository replay).
+- **Branch identity:** `b3_commit` contains no branch name (`main` vs. `staging` vs. `experimental`) and provides no monotonicity or rollback prevention on mutable branches.
+- **Release-tag identity:** `b3_commit` contains no tag name, version string, or annotated tag metadata. An adversary who controls an unsigned Git host can rename `v1.0.0-rc1+blake3-<H>` to `v1.0.0+blake3-<H>` and `git-bolt` will still verify `H`.
+- **Ordered-stack and review approval:** Although `b3_commit` commits to the ordered parent DAG, it does not attest which base commit a reviewer inspected, whether each commit in an ordered stack was individually approved for a target branch, or whether CI passed. Furthermore, server-side **Squash and Merge** synthesizes a new commit with a different `b3_commit` (retaining only `b3_tree` equivalence, not commit-chain continuity).
+
+**Recommended practice — digest-bound tags (`<tag>+blake3-<64-hex>`):** For releases, dependency pins, and CI pipelines operating over stock Git hosts, we strongly recommend **digest-bound tags** such as `v1.2.3+blake3-<64-hex>` (§4, [ADVANCED.md](ADVANCED.md#digest-bound-ref-names-blake3-64-hex)). They are valid Git tag names and valid SemVer build metadata, require zero server changes, and are enforced unconditionally by `git fetch`, `git bolt check`, and `git bolt fsck` even while a repository stays in default `bolt.missing = ignore` mode. Be explicit about the reliance boundary: `git-bolt` enforces that the fetched commit matches `<64-hex>`, while reliance on the mapping from `(repository, release version)` to the string `v1.2.3+blake3-<64-hex>` comes from whichever authenticated channel delivered that tag string (such as a signed release announcement, signed attestation, or pinned manifest).
+
+### 5.4 Local-inspection scope vs. claims about a host
+
+A `git-bolt` verification run describes **only the exact objects read from the local object store during that invocation** (bounded by `.git/shallow` grafts when `allow_shallow = true` and excluding uninspected submodule repositories).
+
+Passing `git bolt check` or `git bolt fsck` locally makes **no claim** about:
+
+- What a remote Git host serves to other clients (split-view / equivocation attacks);
+- What the host serves at a later time (time-of-check/time-of-use ref changes or rollbacks); or
+- Whether the local store was modified between a fetch and a subsequent build unless verification runs over the exact commit/tree consumed by the build.
+
+Any claim about what a remote host serves requires authenticated evidence from that host or independent observers — such as host-signed ref advertisements/receipts, host-issued OIDC/SLSA build provenance, or an append-only transparency log / multi-vantage witness monitoring advertised refs.

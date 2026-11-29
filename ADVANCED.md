@@ -41,14 +41,22 @@ git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]  # verify BLAKE3 chain
 
 Ordinary branch and tag names (`main`, `v1.0.0`) remain untouched by default. When a workflow needs an identifier itself to carry a cryptographic binding — for example in a release pipeline, dependency pin, or CI script — two complementary bound-identifier patterns are available.
 
-### Digest-bound ref names (`+blake3-<64-hex>`)
+### Digest-bound ref names (`+blake3-<64-hex>`) — recommended for releases & pins
 
-Appending `+blake3-<64-lowercase-hex>` to any branch or tag name (such as `refs/tags/v1.0+blake3-<64-hex>`) pins that ref directly to a specific canonical BLAKE3 commit ID:
+Appending `+blake3-<64-lowercase-hex>` to any branch or tag name — for example:
 
-- On `git fetch` (`reference-transaction`), `git bolt check`, and `git bolt fsck`, git-bolt extracts the 64-hex pin and rejects any update where the target commit's verified BLAKE3 ID does not match — regardless of `bolt.missing`.
-- When applied to an annotated tag ref, the pin binds the peeled target commit's BLAKE3 ID.
-- If multiple `+blake3-` tokens appear in the same ref name and disagree, or if `--expect` disagrees with a refname pin, git-bolt fails closed.
-- See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) for exact parsing rules.
+```sh
+B3=$(git bolt id HEAD)
+git tag -a "v1.2.3+blake3-${B3}" -m "Release v1.2.3"
+```
+
+pins that ref directly to a specific 256-bit canonical BLAKE3 commit ID while remaining both a valid Git tag name and valid SemVer build metadata:
+
+- **Enforced unconditionally:** on `git fetch` (`reference-transaction`), `git bolt check`, and `git bolt fsck`, `git-bolt` extracts the 64-hex pin and rejects any update where the target commit's verified BLAKE3 ID does not match — **even when `bolt.missing = ignore`**, without requiring server changes or a flag-day migration.
+- **Annotated tags:** when applied to an annotated tag ref, the pin binds the peeled target commit's `b3_commit` ID (not the tag wrapper's own tagger/message fields).
+- **Fail-closed parsing:** if multiple `+blake3-` tokens appear in the same ref name and disagree, or if `--expect` disagrees with a refname pin, `git-bolt` fails closed.
+- **Reliance boundary:** `git-bolt` proves that the fetched commit matches `<64-hex>`. Reliance on the mapping from `(repository, release name)` to the tag string `v1.2.3+blake3-<64-hex>` comes from whatever authenticated channel delivered that tag string (signed release notes, signed attestation, or a pinned CI/lockfile entry).
+- See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) for parsing rules and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries) for complete commitment-binding boundaries.
 
 ### Signet-bound identifiers (`.blincs-<52>` / `git-signet`)
 

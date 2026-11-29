@@ -34,6 +34,16 @@ Every stock `git` command launched by git-bolt passes `--no-replace-objects`, `G
 
 Verification builds a fresh, memory-only digest map on each invocation so an attacker cannot poison an on-disk digest cache. Metadata object reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; if an object or hook input exceeds 64 MiB, git-bolt returns an error and aborts verification rather than allocating unbounded memory.
 
+## Commitment scope and reliance boundaries
+
+Before relying on a verified `b3_commit` digest in a release pipeline or policy gate, note what `git-bolt` binds and what requires separate authenticated evidence (normative details in [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries)):
+
+- **What `b3_commit` binds:** blob contents (`CTX_FILE`), canonical sorted trees (`CTX_DIR`), ordered parent `b3_commit` chains down to roots (unless stopped at `.git/shallow` under `allow_shallow = true`), non-stripped headers (`author`, `committer`, `encoding`, `change-id`, `mergetag`, custom headers), and exact commit message bytes. Submodule gitlinks bind an asserted `0x02 || sub_b3` (when `bolt-gitlink` is present, without verifying the submodule's own objects) or legacy `0x01 || sub_sha1` otherwise.
+- **What `b3_commit` does NOT bind:** raw SHA-1 `tree`/`parent` IDs, `bolt-*` / `signet-*` headers, `gpgsig` / `gpgsig-sha256` signatures, annotated tag objects (peeled to the target commit), repository identity, branch identity, release-tag identity, or ordered-stack/review approvals.
+- **Tying signatures/approvals to the verified commit:** Prefer signing an explicit attestation directly over `b3_commit` plus policy claims (repository, branch/tag, signer/key ID). If relying on legacy `gpgsig` on a Git commit, verify `gpgsig` and compute `b3_commit` from the **exact same raw commit object** read once by immutable OID, and note that a signature made before `bolt-*` headers existed directly covers SHA-1 `tree`/`parent` IDs.
+- **Local inspection vs. host claims:** Verification describes only the local objects inspected during that run — never what a remote host serves to other clients or at other times. Claims about host behavior require host-authenticated evidence or independent transparency logs.
+- **Recommended release pinning — digest-bound tags (`<tag>+blake3-<64-hex>`):** Pinning releases with tags like `v1.2.3+blake3-<64-hex>` ([ADVANCED.md](ADVANCED.md#digest-bound-ref-names-blake3-64-hex)) is valid Git + SemVer syntax and is enforced unconditionally on `git fetch`, `git bolt check`, and `git bolt fsck` even under default `bolt.missing = ignore`. Deliver the full `<tag>+blake3-<64-hex>` string over an authenticated channel (signed announcement, attestation, or pinned manifest) so both the human release label and the 256-bit BLAKE3 commitment are bound.
+
 ## Hash integrity vs. author authentication
 
 git-bolt provides collision-resistant content integrity (BLAKE3), not author signatures:

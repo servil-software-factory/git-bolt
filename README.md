@@ -87,7 +87,7 @@ Read these limits before using git-bolt:
 
 - [ADVANCED.md](ADVANCED.md) — optional stronger patterns: `bolt.missing` enforcement, digest-bound (`+blake3-`) and signet-bound (`.blincs-`) identifiers, manual checks, and moving to a pure-BLAKE3 store.
 - [DESIGN.md](DESIGN.md) — problem statement, why transparent adoption matters, why BLAKE3 instead of Git's SHA-256 mode, and the SHA-1-free canonical object model.
-- [SPEC.md](SPEC.md) — normative byte formats, context strings, commit headers, and verification rules.
+- [SPEC.md](SPEC.md) — normative byte formats, context strings, commit headers, verification rules, and what a Git Bolt commitment binds (and reliance boundaries).
 - [SECURITY.md](SECURITY.md) — threat model, what git-bolt stops, what it does not stop, and vulnerability reporting.
 - [QUALITY.md](QUALITY.md) — dependencies, compiler and script checks, causal testing, planted-fault controls, and what is not yet done.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — prerequisites, development workflow, and required checks.

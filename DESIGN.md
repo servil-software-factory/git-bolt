@@ -34,9 +34,11 @@ Every commit's BLAKE3 ID is computed over a canonical, SHA-1-free, signature-fre
 
 That gives three useful properties:
 
-- Adding or removing `bolt-*` headers never changes a commit's BLAKE3 ID.
-- Two commits that differ only in their signature share one BLAKE3 ID.
-- Because the canonical object model contains no SHA-1 references (except unmigrated submodules), commits created today already have stable BLAKE3 identities if a team later moves to a pure-BLAKE3 repository engine.
+- Adding or removing `bolt-tree`, `bolt-parent`, or `signet-*` headers never changes a commit's BLAKE3 ID. (One explicit exception: adding or removing a `bolt-gitlink` header switches a submodule tree entry between legacy `0x01 || sha1` and `0x02 || b3_commit`, which changes `b3_tree` and `b3_commit`; see [SPEC.md §5.1](SPEC.md#51-commit-scope-replacement-stripped-headers-and-tag-peeling).)
+- Two commits that differ only in their `gpgsig` / `gpgsig-sha256` signature share one BLAKE3 ID (meaning `b3_commit` binds content only, not signer identity; see [SPEC.md §5.2](SPEC.md#52-binding-independent-signature-and-approval-evidence-to-the-same-raw-commit)).
+- Because the canonical object model contains no SHA-1 references (except unmigrated submodules and any raw `mergetag` header), commits created today already have stable BLAKE3 identities if a team later moves to a pure-BLAKE3 repository engine.
+
+For the exact commitment-binding and reliance boundaries — including what a digest does not bind (repository, branch, tag identity, review approvals, and host claims) and how to pair `b3_commit` with digest-bound tags (`<tag>+blake3-<64-hex>`) or external attestations — see [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
 
 The experimental pure-BLAKE3 storage prototype and its benchmarks live in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) rather than inside `git-bolt`. Keeping the two separate lets `git-bolt` stay tiny and legible (about 1,830 lines of shipped Rust across six single-responsibility modules: `hex.rs`, `canonical.rs`, `git.rs`, `chain.rs`, `hooks.rs`, and `main.rs`, with one direct runtime dependency) and avoids exposing overlay users to unfinished storage experiments.
 
