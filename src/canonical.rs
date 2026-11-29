@@ -16,6 +16,14 @@ pub type B3Digest = [u8; 32];
 pub const MAX_TREE_DEPTH: usize = 4_096;
 pub const SMALL_BLOB_THRESHOLD: usize = 16_384;
 
+/// Versioned canonicalization profile identifier (`SPEC.md §0.1`).
+/// Permanently mapped to the `blake3` commit-header algorithm token and the
+/// exact context strings, canonical tree/commit encodings, and overlay rules in `SPEC.md`.
+pub const CANONICAL_PROFILE_ID: &str = "git-bolt-blake3-v1";
+
+/// Commit-header algorithm token mapped to [`CANONICAL_PROFILE_ID`].
+pub const HEADER_ALGO_TOKEN: &str = "blake3";
+
 // Disjoint BLAKE3_derive_key context strings (SPEC.md §1).
 pub const CTX_FILE: &str = "git-bolt 2026-11-28 file";
 pub const CTX_DIR: &str = "git-bolt 2026-11-28 directory";

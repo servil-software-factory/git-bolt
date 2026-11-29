@@ -13,6 +13,21 @@ Unless stated otherwise:
 - `||` denotes byte concatenation.
 - `B3Digest` denotes a 32-byte BLAKE3 digest.
 
+### 0.1 Canonicalization profile (`git-bolt-blake3-v1`)
+
+This specification defines canonicalization profile **`git-bolt-blake3-v1`**, which pins:
+
+- The three `BLAKE3_derive_key` context strings in §1 (`"git-bolt 2026-11-28 file"`, `"git-bolt 2026-11-28 directory"`, and `"git-bolt 2026-11-28 commit"`);
+- The canonical blob, tree (including gitlink `0x01`/`0x02` tagging), and commit encodings in §2; and
+- The `bolt-tree` / `bolt-parent` / `bolt-gitlink` overlay interpretation in §3.
+
+**Header-token mapping and upgrade rules:**
+
+- The existing commit-header algorithm token **`blake3`** maps **permanently** to profile `git-bolt-blake3-v1`.
+- Any future incompatible change to canonical encoding, domain-separation strings, or overlay semantics MUST allocate a distinct profile identifier AND a distinct commit-header algorithm token (for example, `blake3-v2`).
+- Verifiers MUST check the header algorithm token before interpreting a commitment and MUST NOT conflate commitments from different profiles; a verifier that only implements `git-bolt-blake3-v1` treats headers carrying unknown algorithm tokens as unsupported rather than verifying them under `git-bolt-blake3-v1` rules.
+- Machine-readable conformance test vectors for `git-bolt-blake3-v1` (raw hex Git object payloads, object kinds, explicit `target_sha1`, expected canonical bytes, expected digests, and negative rejection cases) are published in [`vectors/v1.json`](vectors/v1.json) and verified in `tests/conformance.rs`.
+
 ## 1. Hash function and domain separation
 
 Every hash in git-bolt uses BLAKE3 `derive_key` mode (`BLAKE3_derive_key(context, input)`) with a 32-byte output.
@@ -162,7 +177,7 @@ Given a verified `b3_commit = H`:
 
 Because `b3_commit` strips `gpgsig` and `gpgsig-sha256`, it proves content integrity only — never signer identity, key identity, or human/CI approval. Integrators combining `git-bolt` with signatures or approvals have two distinct patterns with different security properties:
 
-1. **Direct BLAKE3 attestation (recommended):** Sign an explicit, domain-separated statement (for example, an in-toto/DSSE attestation, release manifest, multisig approval, or post-quantum signature) that binds the **signer/key identity**, any **policy claims** (§5.3), and **`b3_commit = H`**. On verification, check the signature against `H` and locally recompute `b3_commit` from the **exact raw commit and tree objects** consumed by the build or deployment. Because the signature directly covers 256-bit BLAKE3 `H`, even a complete SHA-1 collision break cannot substitute a different payload under that approval.
+1. **Direct BLAKE3 attestation (recommended):** Sign an explicit, domain-separated statement (for example, an in-toto/DSSE attestation, release manifest, multisig approval, or post-quantum signature) that binds the **signer/key identity**, any **policy claims** (§5.3), and **`b3_commit = H`**. On verification, check the signature against `H` and locally recompute `b3_commit` from the **exact raw commit and tree objects** consumed by the build or deployment. Because the signature directly covers 256-bit BLAKE3 `H`, even a complete SHA-1 collision break cannot substitute different canonical content covered by the profile (noting that raw commits differing only in omitted headers such as `gpgsig` share `H`, and legacy `0x01` gitlinks bind only the submodule SHA-1; a consumer requiring literal raw-object byte identity can additionally authenticate a digest of the exact raw commit bytes and verify it against the bytes consumed).
 2. **Legacy commit signature (`gpgsig` / `gpgsig-sha256`) on the raw commit:** Stock Git signatures sign raw commit bytes (excluding `gpgsig` itself). Because multiple distinct raw SHA-1 commits (e.g., signed vs. unsigned or carrying) can share one `b3_commit`, and because mutable refnames can move between steps, a verifier MUST NOT resolve a ref name separately for signature verification and digest verification. Instead, read the raw commit bytes **once** by immutable object ID, verify `gpgsig` against those exact raw commit bytes, and compute/verify `b3_commit` from those **same raw commit bytes**. Integrators MUST also account for a residual cryptographic limit: if a commit was signed before `bolt-*` headers were present (as happens with stock `git commit -S`, which `git-bolt` leaves untouched), the signature directly covers SHA-1 `tree` and `parent` IDs rather than `b3_tree` and `b3_parent`.
 
 ### 5.3 Separate claims requiring authenticated bindings
