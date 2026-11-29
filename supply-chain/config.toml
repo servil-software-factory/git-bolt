@@ -1,0 +1,9 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[policy.git-bolt]
+criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"

@@ -1,0 +1,41 @@
+
+# cargo-vet audits file
+
+[criteria.agent-safe-to-deploy]
+description = """
+Reviewed by an AI coding agent (not a human auditor) to the safe-to-deploy standard:
+no serious security vulnerability to production software exposed to untrusted input.
+Does not imply built-in safe-to-deploy, so downstream importers opt in explicitly via criteria-map.
+"""
+implies = "agent-safe-to-run"
+
+[criteria.agent-safe-to-run]
+description = """
+Reviewed by an AI coding agent (not a human auditor) to the safe-to-run standard:
+safe to compile and run in development, test, or build environments.
+Does not imply built-in safe-to-run, so downstream importers opt in explicitly via criteria-map.
+"""
+
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc"
+notes = "First-party Servil Software Factory release of blake3-servil-core 0.11.0 (reproducibly verified, multi-family audited; no independent human audit yet)."
+
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "First-party Servil Software Factory release of blake3-servil-core 0.12.0 (reproducibly verified, multi-family audited; no independent human audit yet)."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc"
+notes = "First-party Servil Software Factory build-version crate for 0.11.0 (zero runtime deps; no independent human audit yet)."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "First-party Servil Software Factory build-version crate for 0.12.0 (zero runtime deps; no independent human audit yet)."
