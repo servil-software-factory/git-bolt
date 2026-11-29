@@ -1,5 +1,5 @@
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{DigestCache, compute_commit_digest, peel_to_commit};
+use git_bolt::chain::{peel_to_commit, verify_commit_chain};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
@@ -129,8 +129,8 @@ fn cmd_id(args: &[String]) -> Result<i32, String> {
     let oid = repo.rev_parse(rev)?;
     let commit_oid = peel_to_commit(&mut repo, &oid).map_err(|e| e.message)?;
     let ctx = ContextKeys::new();
-    let mut cache = DigestCache::memory_only();
-    let dig = compute_commit_digest(&mut repo, &ctx, &commit_oid, &mut cache).map_err(|e| e.message)?;
+    let report = verify_commit_chain(&mut repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
+    let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
     println!("{}", to_hex(&dig));
     Ok(0)
 }

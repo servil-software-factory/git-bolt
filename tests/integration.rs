@@ -464,3 +464,109 @@ fn causal_fixes_independent_blake3_oracle_gitlinks_tags_and_hooks() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn audit_h1_id_rejects_tampered_carrying_commit() {
+    let root = temp_dir("audit-h1");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &home, &["init", "-q", "-b", "main"]);
+    run_git(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git(&repo_dir, &home, &["config", "user.email", "t@e"]);
+    fs::write(repo_dir.join("app.sh"), "honest\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "."]);
+    run_git(&repo_dir, &home, &["commit", "-q", "-m", "release 1.0"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let orig_oid = repo.rev_parse("HEAD").unwrap();
+    let carrying_oid = add_blake3_headers_to_commit(&mut repo, &orig_oid).unwrap();
+    let carrying_hex = to_hex(&carrying_oid);
+
+    // Honest carrying commit: `git-bolt id` succeeds and prints its 64-hex BLAKE3 digest.
+    let honest_out = Command::new(bolt_bin()).args(["id", &carrying_hex]).current_dir(&repo_dir).output().unwrap();
+    assert!(honest_out.status.success(), "honest id failed: {}", String::from_utf8_lossy(&honest_out.stderr));
+    let honest_id = String::from_utf8_lossy(&honest_out.stdout).trim().to_owned();
+    assert_eq!(honest_id.len(), 64);
+
+    // Tamper the tree pointer while keeping the claimed `bolt-tree` header intact.
+    let evil_blob = repo.hash_object_write(ObjKind::Blob, b"evil\n").unwrap();
+    let mut evil_tree_raw = b"100644 app.sh\0".to_vec();
+    evil_tree_raw.extend_from_slice(&evil_blob);
+    let evil_tree = repo.hash_object_write(ObjKind::Tree, &evil_tree_raw).unwrap();
+    let orig_tree = repo.rev_parse(&format!("{carrying_hex}^{{tree}}")).unwrap();
+    let raw_commit = String::from_utf8(repo.read_object(&carrying_oid).unwrap().1).unwrap();
+    let forged_raw = raw_commit.replace(&to_hex(&orig_tree), &to_hex(&evil_tree));
+    let forged_oid = repo.hash_object_write(ObjKind::Commit, forged_raw.as_bytes()).unwrap();
+    let forged_hex = to_hex(&forged_oid);
+
+    // `git-bolt id` MUST fail closed on a forged carrying commit rather than printing the claimed ID.
+    let forged_out = Command::new(bolt_bin()).args(["id", &forged_hex]).current_dir(&repo_dir).output().unwrap();
+    assert!(
+        !forged_out.status.success(),
+        "git-bolt id must reject tampered carrying commit, but succeeded with: {}",
+        String::from_utf8_lossy(&forged_out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&forged_out.stderr);
+    assert!(stderr.contains("bolt-tree mismatch"), "expected bolt-tree mismatch, got: {stderr}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn audit_h2_ref_tx_hook_allows_symbolic_head_init_outside_git_repo() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = temp_dir("audit-h2");
+    let non_repo = root.join("fresh");
+    fs::create_dir_all(&non_repo).unwrap();
+
+    // During `git init`, Git invokes reference-transaction `prepared` with a symbolic
+    // HEAD update before `.git/HEAD` exists. The hook must exit 0 without trying to open `.git`.
+    let sym_line = format!("{} ref:refs/heads/main HEAD\n", "0".repeat(40));
+    let mut child = Command::new(bolt_bin())
+        .args(["__hook-reference-transaction", "prepared"])
+        .current_dir(&non_repo)
+        .env("GIT_DIR", non_repo.join(".git"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(sym_line.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "symbolic-only ref transaction should succeed during git init, stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Delete-only ref transactions also have no object target and return cleanly without opening `.git`.
+    let del_line = format!("{} {} refs/heads/old\n", "1".repeat(40), "0".repeat(40));
+    let mut child2 = Command::new(bolt_bin())
+        .args(["__hook-reference-transaction", "prepared"])
+        .current_dir(&non_repo)
+        .env("GIT_DIR", non_repo.join(".git"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2.stdin.as_mut().unwrap().write_all(del_line.as_bytes()).unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success(), "delete-only ref transaction should succeed, stderr: {}", String::from_utf8_lossy(&out2.stderr));
+
+    // Malformed lines MUST still fail closed before the early return.
+    let mut child3 = Command::new(bolt_bin())
+        .args(["__hook-reference-transaction", "prepared"])
+        .current_dir(&non_repo)
+        .env("GIT_DIR", non_repo.join(".git"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child3.stdin.as_mut().unwrap().write_all(b"not-a-valid-line\n").unwrap();
+    let out3 = child3.wait_with_output().unwrap();
+    assert!(!out3.status.success(), "malformed ref-tx line must still fail closed");
+
+    let _ = fs::remove_dir_all(&root);
+}

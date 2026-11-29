@@ -319,7 +319,7 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
     let updates = parse_ref_transaction_lines(&stdin_bytes)?;
-    if updates.is_empty() {
+    if !updates.iter().any(|u| matches!(u.target, RefTarget::Object(_))) {
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
