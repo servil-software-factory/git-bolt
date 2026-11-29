@@ -176,6 +176,7 @@ pub struct GitRepo {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub is_bare: bool,
+    work_tree_path: Option<PathBuf>,
     pub shallow: HashSet<Oid>,
     batch: Option<BatchProc>,
 }
@@ -225,7 +226,26 @@ impl GitRepo {
             }
         }
 
-        Ok(Self { real_git, git_dir, common_dir, is_bare, shallow, batch: None })
+        let work_tree_path = if is_bare {
+            None
+        } else {
+            let mut wt_cmd = Command::new(&real_git);
+            if let Some(d) = dir {
+                wt_cmd.arg("-C").arg(d);
+            }
+            wt_cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args(["rev-parse", "--show-toplevel"]);
+            match wt_cmd.output() {
+                Ok(o) if o.status.success() => String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.strip_suffix('\n').unwrap_or(&s).to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| git_dir.parent().map(Path::to_path_buf)),
+                _ => git_dir.parent().map(Path::to_path_buf),
+            }
+        };
+
+        Ok(Self { real_git, git_dir, common_dir, is_bare, work_tree_path, shallow, batch: None })
     }
 
     pub fn cmd(&self) -> Command {
@@ -283,27 +303,7 @@ impl GitRepo {
     }
 
     pub fn work_tree(&self) -> Option<PathBuf> {
-        if self.is_bare {
-            return None;
-        }
-        if let Ok(out) = Command::new(&self.real_git)
-            .arg("--no-replace-objects")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            && out.status.success()
-            && let Ok(s) = String::from_utf8(out.stdout)
-        {
-            let trimmed = s.strip_suffix('\n').unwrap_or(&s);
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.join(".git").exists() {
-                    return Some(p);
-                }
-            }
-        }
-        self.git_dir.parent().map(Path::to_path_buf)
+        self.work_tree_path.clone()
     }
 
     pub fn resolve_full_refname(&self, rev: &str) -> Result<Option<String>, String> {

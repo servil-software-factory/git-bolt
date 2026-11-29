@@ -570,3 +570,77 @@ fn audit_h2_ref_tx_hook_allows_symbolic_head_init_outside_git_repo() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shared_session_fsck_coverage_truncation_work_tree_and_strict_local_ops() {
+    let root = temp_dir("m4-m5-m8-cov");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert!(run_git(&repo_dir, &home, &["init", "-b", "main"]).status.success());
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    assert!(run_git(&repo_dir, &home, &["add", "a.txt"]).status.success());
+    assert!(run_git(&repo_dir, &home, &["commit", "-m", "initial"]).status.success());
+
+    // Create 14 plain branches so coverage has 15 plain tips (>10 truncation threshold).
+    for i in 0..14 {
+        assert!(run_git(&repo_dir, &home, &["branch", &format!("plain-{i:02}")]).status.success());
+    }
+
+    // M8: opening repo from an unrelated process CWD must return repo_dir's own work_tree!
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let wt = repo.work_tree().expect("non-bare repo must have work_tree");
+    assert_eq!(fs::canonicalize(&wt).unwrap(), fs::canonicalize(&repo_dir).unwrap(), "work_tree() must match opened repo, not process CWD");
+
+    // #5: coverage truncates at 10 plain tips by default and lists all with --verbose.
+    let cov_short = coverage_report(&mut repo).unwrap();
+    assert!(cov_short.contains("0/15 ref tips carry BLAKE3 headers."));
+    assert!(cov_short.contains("... and 5 more (pass --verbose to list all)"), "expected truncation notice:\n{cov_short}");
+    assert_eq!(cov_short.matches("  plain tip: ").count(), 10);
+
+    let cov_cli =
+        Command::new(bolt_bin()).args(["coverage", "--verbose"]).current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    assert!(cov_cli.status.success(), "git-bolt coverage --verbose failed: {}", String::from_utf8_lossy(&cov_cli.stderr));
+    let cov_full = String::from_utf8_lossy(&cov_cli.stdout);
+    assert!(!cov_full.contains("pass --verbose"));
+    assert_eq!(cov_full.matches("  plain tip: ").count(), 15);
+
+    // M5/#6: fsck_repo with shared VerifySession passes cleanly across all 15 refs,
+    // and MUST STILL fail closed if a tampered branch is added!
+    let fsck_ok = fsck_repo(&mut repo).unwrap();
+    assert!(fsck_ok.contains("15 ref(s) verified cleanly"), "unexpected fsck output: {fsck_ok}");
+
+    let head_oid = repo.rev_parse("HEAD").unwrap();
+    let (_, raw_head) = repo.read_object(&head_oid).unwrap();
+    let parsed = parse_commit(raw_head.clone()).unwrap();
+    let tampered_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0xde; 32], &[], &GitlinkMap::new());
+    let tampered_oid = repo.hash_object_write(ObjKind::Commit, &tampered_bytes).unwrap();
+    assert!(run_git(&repo_dir, &home, &["update-ref", "refs/heads/zz-tampered", &to_hex(&tampered_oid)]).status.success());
+    assert!(fsck_repo(&mut repo).is_err(), "fsck_repo must fail closed on tampered ref even with shared VerifySession");
+    assert!(run_git(&repo_dir, &home, &["update-ref", "-d", "refs/heads/zz-tampered"]).status.success());
+
+    // M4: under bolt.missing=error, local refs/stash and refs/notes/commits succeed for plain commits,
+    // while remote-tracking plain refs fail AND tampered refs/stash STILL fails closed!
+    assert!(run_git(&repo_dir, &home, &["config", "--local", "bolt.missing", "error"]).status.success());
+    verify_ref_batch(
+        &mut repo,
+        &[
+            RefUpdate { refname: "refs/stash".into(), target: RefTarget::Object(head_oid) },
+            RefUpdate { refname: "refs/notes/commits".into(), target: RefTarget::Object(head_oid) },
+            RefUpdate { refname: "ORIG_HEAD".into(), target: RefTarget::Object(head_oid) },
+        ],
+    )
+    .expect("local operational refs must not be blocked by bolt.missing=error");
+
+    assert!(
+        verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head_oid) }]).is_err(),
+        "remote plain ref must still fail under bolt.missing=error"
+    );
+    assert!(
+        verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/stash".into(), target: RefTarget::Object(tampered_oid) }]).is_err(),
+        "tampered commit on refs/stash must STILL fail closed"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

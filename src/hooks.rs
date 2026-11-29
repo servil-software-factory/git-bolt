@@ -1,7 +1,9 @@
 //! Git 2.56+ native `[hook]` setup, hook handlers, `check`, `fsck`, and `coverage`.
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::{ChainErrorKind, add_blake3_headers_to_commit, parse_commit, peel_to_commit, verify_commit_chain};
+use crate::chain::{
+    ChainErrorKind, VerifySession, add_blake3_headers_to_commit, parse_commit, peel_to_commit, verify_commit_chain, verify_commit_chain_in_session,
+};
 use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use std::env;
@@ -218,6 +220,21 @@ fn load_missing_policy(repo: &GitRepo) -> Result<String, String> {
     Ok(missing_policy)
 }
 
+/// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
+/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/replace/*`, `*_HEAD`, `AUTO_MERGE`)
+/// that Git updates locally without incoming remote commits; these are still verified for
+/// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
+fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
+    if is_bare {
+        return false;
+    }
+    matches!(refname, "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "AUTO_MERGE" | "refs/stash")
+        || refname.starts_with("refs/heads/")
+        || refname.starts_with("refs/notes/")
+        || refname.starts_with("refs/bisect/")
+        || refname.starts_with("refs/replace/")
+}
+
 /// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` pins and `missing_policy`.
 /// Returns `Ok(Some(tip_carries_lines))` for commit/commit-tag targets, or `Ok(None)` for unpinned non-commits.
 fn verify_single_ref(
@@ -227,10 +244,11 @@ fn verify_single_ref(
     new_oid: &Oid,
     missing_policy: &str,
     skip_local_when_ignore: bool,
+    session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
     let b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
-    let is_local_branch = !repo.is_bare && (refname == "HEAD" || refname.starts_with("refs/heads/"));
-    if skip_local_when_ignore && is_local_branch && b3_pin.is_none() && missing_policy == "ignore" {
+    let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
+    if skip_local_when_ignore && is_local_ref && b3_pin.is_none() && missing_policy == "ignore" {
         return Ok(None);
     }
 
@@ -245,10 +263,10 @@ fn verify_single_ref(
         Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
     };
 
-    let report =
-        verify_commit_chain(repo, ctx, &commit_oid, b3_pin.as_ref(), true, false).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+    let report = verify_commit_chain_in_session(repo, ctx, &commit_oid, b3_pin.as_ref(), false, session)
+        .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
 
-    if !report.tip_carries_lines && !is_local_branch {
+    if !report.tip_carries_lines && !is_local_ref {
         match missing_policy {
             "error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
             "warn" => eprintln!("git-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
@@ -266,13 +284,14 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
+    let mut session = VerifySession::new(true);
 
     for u in updates {
         let new_oid = match &u.target {
             RefTarget::Delete | RefTarget::Symbolic(_) => continue,
             RefTarget::Object(oid) => *oid,
         };
-        let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, &missing_policy, true)?;
+        let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, &missing_policy, true, &mut session)?;
     }
     Ok(())
 }
@@ -351,15 +370,17 @@ pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3
     ))
 }
 
-/// Verify all refs in a repository in one pass (run alongside `git fsck`).
+/// Verify all refs in a repository in one pass (run alongside `git fsck`),
+/// reusing one `VerifySession` across refs so shared history is verified once.
 pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
     let refs = repo.for_each_ref(None)?;
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
+    let mut session = VerifySession::new(true);
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
     for (refname, oid) in &refs {
-        if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, &missing_policy, false)? {
+        if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, &missing_policy, false, &mut session)? {
             checked += 1;
             if carries {
                 carrying_tips += 1;
@@ -369,11 +390,20 @@ pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
     Ok(format!("git-bolt fsck: {checked} ref(s) verified cleanly ({carrying_tips} carrying BLAKE3 headers)."))
 }
 
-/// Report how many ref tips in the repository currently carry BLAKE3 headers.
+const DEFAULT_COVERAGE_PLAIN_LIMIT: usize = 10;
+
+/// Report how many ref tips in the repository currently carry BLAKE3 headers
+/// (truncating plain tips to 10 lines by default; see [`coverage_report_verbose`]).
 pub fn coverage_report(repo: &mut GitRepo) -> Result<String, String> {
+    coverage_report_verbose(repo, false)
+}
+
+/// Report how many ref tips carry BLAKE3 headers, printing all plain tips when `verbose` is true.
+pub fn coverage_report_verbose(repo: &mut GitRepo, verbose: bool) -> Result<String, String> {
     let ctx = ContextKeys::new();
     let refs = repo.for_each_ref(None)?;
     let missing_policy = load_missing_policy(repo)?;
+    let mut session = VerifySession::new(true);
     let mut total_refs = 0usize;
     let mut carrying_refs = 0usize;
     let mut plain_refs: Vec<String> = Vec::new();
@@ -384,7 +414,7 @@ pub fn coverage_report(repo: &mut GitRepo) -> Result<String, String> {
             Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
         };
         total_refs += 1;
-        let rep = verify_commit_chain(repo, &ctx, &commit_oid, None, true, false).map_err(|e| e.message)?;
+        let rep = verify_commit_chain_in_session(repo, &ctx, &commit_oid, None, false, &mut session).map_err(|e| e.message)?;
         if rep.tip_carries_lines {
             carrying_refs += 1;
         } else {
@@ -392,8 +422,12 @@ pub fn coverage_report(repo: &mut GitRepo) -> Result<String, String> {
         }
     }
     let mut out = format!("git-bolt coverage (policy: bolt.missing={missing_policy}): {carrying_refs}/{total_refs} ref tips carry BLAKE3 headers.");
-    for r in &plain_refs {
+    let limit = if verbose { plain_refs.len() } else { plain_refs.len().min(DEFAULT_COVERAGE_PLAIN_LIMIT) };
+    for r in &plain_refs[..limit] {
         out.push_str(&format!("\n  plain tip: {}", sanitize_for_tty(r)));
+    }
+    if plain_refs.len() > limit {
+        out.push_str(&format!("\n  ... and {} more (pass --verbose to list all)", plain_refs.len() - limit));
     }
     Ok(out)
 }

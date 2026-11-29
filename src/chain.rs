@@ -427,6 +427,22 @@ pub struct VerifyReport {
     pub shallow_boundary_hit: bool,
 }
 
+/// Reusable multi-ref verification state bound to a single `allow_shallow` mode.
+/// Sharing one `VerifySession` across refs (e.g., `fsck`, `coverage`, `verify_ref_batch`)
+/// turns `O(refs * commits)` verification into `O(refs + unique_commits)` without ever
+/// mixing shallow modes or caching partially verified subgraphs on error.
+pub struct VerifySession {
+    cache: DigestCache,
+    verified: HashMap<Oid, bool>,
+    allow_shallow: bool,
+}
+
+impl VerifySession {
+    pub fn new(allow_shallow: bool) -> Self {
+        Self { cache: DigestCache::memory_only(), verified: HashMap::new(), allow_shallow }
+    }
+}
+
 /// Verify every reachable carrying commit's BLAKE3 tree and parent chain starting at `tip`.
 pub fn verify_commit_chain(
     repo: &mut GitRepo,
@@ -436,80 +452,107 @@ pub fn verify_commit_chain(
     allow_shallow: bool,
     need_tip_digest: bool,
 ) -> Result<VerifyReport, ChainError> {
-    let mut cache = DigestCache::memory_only();
-    let mut visited: HashSet<Oid> = HashSet::new();
-    let mut queue: VecDeque<Oid> = VecDeque::new();
-    queue.push_back(*tip);
-    visited.insert(*tip);
+    let mut session = VerifySession::new(allow_shallow);
+    verify_commit_chain_in_session(repo, ctx, tip, expected_digest, need_tip_digest, &mut session)
+}
 
+/// Verify `tip` and its reachable carrying chain while reusing verified commits and digests
+/// from `session`. Only commits from a completely passing walk are recorded into `session`.
+pub fn verify_commit_chain_in_session(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    tip: &Oid,
+    expected_digest: Option<&B3Digest>,
+    need_tip_digest: bool,
+    session: &mut VerifySession,
+) -> Result<VerifyReport, ChainError> {
+    let allow_shallow = session.allow_shallow;
     let mut carrying_commits = 0usize;
     let mut plain_commits = 0usize;
     let mut tip_carries_lines = false;
     let mut shallow_boundary_hit = false;
 
-    while let Some(oid) = queue.pop_front() {
-        let (kind, raw) = repo.read_object(&oid).map_err(ChainError::store)?;
-        if kind != ObjKind::Commit {
-            return Err(ChainError::mismatch(format!("expected commit for {}, got {}", to_hex(&oid), kind.as_str())));
+    if let Some(&carries) = session.verified.get(tip) {
+        tip_carries_lines = carries;
+        if carries {
+            carrying_commits = 1;
+        } else {
+            plain_commits = 1;
         }
-        let parsed = parse_commit(raw)?;
-        let is_graft = allow_shallow && repo.shallow.contains(&oid);
+    } else {
+        let mut visited: HashSet<Oid> = HashSet::new();
+        let mut newly_verified: HashMap<Oid, bool> = HashMap::new();
+        let mut queue: VecDeque<Oid> = VecDeque::new();
+        queue.push_back(*tip);
+        visited.insert(*tip);
 
-        match &parsed.class {
-            CommitClass::Carrying { expected_tree, expected_parents, gitlinks } => {
-                carrying_commits += 1;
-                if oid == *tip {
-                    tip_carries_lines = true;
-                }
-                let actual_tree = compute_tree_digest(repo, ctx, &parsed.tree, gitlinks, &mut cache)?;
-                if actual_tree != *expected_tree {
-                    return Err(ChainError::mismatch(format!(
-                        "bolt-tree mismatch at commit {}: header {}, computed {}",
-                        to_hex(&oid),
-                        to_hex(expected_tree),
-                        to_hex(&actual_tree)
-                    )));
-                }
-                let canon = build_canonical_commit(expected_tree, expected_parents, &parsed.raw);
-                cache.put_commit(oid, ctx.hash_commit(&canon));
-                if is_graft {
-                    shallow_boundary_hit = true;
-                } else {
-                    for (idx, (p_oid, exp_p)) in parsed.parents.iter().zip(expected_parents.iter()).enumerate() {
-                        let actual_p = compute_commit_digest(repo, ctx, p_oid, &mut cache)?;
-                        if actual_p != *exp_p {
-                            return Err(ChainError::mismatch(format!(
-                                "bolt-parent #{idx} mismatch at commit {}: header {}, computed {}",
-                                to_hex(&oid),
-                                to_hex(exp_p),
-                                to_hex(&actual_p)
-                            )));
-                        }
-                        if visited.insert(*p_oid) {
-                            queue.push_back(*p_oid);
+        while let Some(oid) = queue.pop_front() {
+            let (kind, raw) = repo.read_object(&oid).map_err(ChainError::store)?;
+            if kind != ObjKind::Commit {
+                return Err(ChainError::mismatch(format!("expected commit for {}, got {}", to_hex(&oid), kind.as_str())));
+            }
+            let parsed = parse_commit(raw)?;
+            let is_graft = allow_shallow && repo.shallow.contains(&oid);
+
+            match &parsed.class {
+                CommitClass::Carrying { expected_tree, expected_parents, gitlinks } => {
+                    carrying_commits += 1;
+                    newly_verified.insert(oid, true);
+                    if oid == *tip {
+                        tip_carries_lines = true;
+                    }
+                    let actual_tree = compute_tree_digest(repo, ctx, &parsed.tree, gitlinks, &mut session.cache)?;
+                    if actual_tree != *expected_tree {
+                        return Err(ChainError::mismatch(format!(
+                            "bolt-tree mismatch at commit {}: header {}, computed {}",
+                            to_hex(&oid),
+                            to_hex(expected_tree),
+                            to_hex(&actual_tree)
+                        )));
+                    }
+                    let canon = build_canonical_commit(expected_tree, expected_parents, &parsed.raw);
+                    session.cache.put_commit(oid, ctx.hash_commit(&canon));
+                    if is_graft {
+                        shallow_boundary_hit = true;
+                    } else {
+                        for (idx, (p_oid, exp_p)) in parsed.parents.iter().zip(expected_parents.iter()).enumerate() {
+                            let actual_p = compute_commit_digest(repo, ctx, p_oid, &mut session.cache)?;
+                            if actual_p != *exp_p {
+                                return Err(ChainError::mismatch(format!(
+                                    "bolt-parent #{idx} mismatch at commit {}: header {}, computed {}",
+                                    to_hex(&oid),
+                                    to_hex(exp_p),
+                                    to_hex(&actual_p)
+                                )));
+                            }
+                            if !session.verified.contains_key(p_oid) && visited.insert(*p_oid) {
+                                queue.push_back(*p_oid);
+                            }
                         }
                     }
                 }
-            }
-            CommitClass::Plain | CommitClass::Stale => {
-                plain_commits += 1;
-                if is_graft {
-                    shallow_boundary_hit = true;
-                } else {
-                    for p_oid in &parsed.parents {
-                        if visited.insert(*p_oid) {
-                            queue.push_back(*p_oid);
+                CommitClass::Plain | CommitClass::Stale => {
+                    plain_commits += 1;
+                    newly_verified.insert(oid, false);
+                    if is_graft {
+                        shallow_boundary_hit = true;
+                    } else {
+                        for p_oid in &parsed.parents {
+                            if !session.verified.contains_key(p_oid) && visited.insert(*p_oid) {
+                                queue.push_back(*p_oid);
+                            }
                         }
                     }
                 }
             }
         }
+        session.verified.extend(newly_verified);
     }
 
-    let tip_digest = if let Some(d) = cache.get_commit(tip) {
+    let tip_digest = if let Some(d) = session.cache.get_commit(tip) {
         Some(d)
     } else if need_tip_digest || expected_digest.is_some() {
-        Some(compute_commit_digest(repo, ctx, tip, &mut cache)?)
+        Some(compute_commit_digest(repo, ctx, tip, &mut session.cache)?)
     } else {
         None
     };

@@ -3,7 +3,7 @@ use git_bolt::chain::{peel_to_commit, verify_commit_chain};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    check_revision, coverage_report, disable_bolt, enable_bolt, fsck_repo, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
+    check_revision, coverage_report_verbose, disable_bolt, enable_bolt, fsck_repo, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
     run_reference_transaction_hook, set_missing_policy,
 };
 use std::env;
@@ -15,7 +15,7 @@ git-bolt — transparent BLAKE3 integrity overlay for Git (pre-1.0 experimental)
 Commands:
   git bolt enable [--global | --local]           install native Git hooks (default: --global)
   git bolt disable [--global | --local]          remove git-bolt hooks (default: --global)
-  git bolt coverage                              report how many ref tips carry BLAKE3 headers
+  git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
   git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]          verify a revision's BLAKE3 chain
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
         "enable" => cmd_enable_disable(&args[1..], true),
         "disable" => cmd_enable_disable(&args[1..], false),
         "policy" => cmd_policy(&args[1..]),
-        "coverage" => cmd_coverage(),
+        "coverage" => cmd_coverage(&args[1..]),
         "id" => cmd_id(&args[1..]),
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(),
@@ -114,9 +114,16 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn cmd_coverage() -> Result<i32, String> {
+fn cmd_coverage(args: &[String]) -> Result<i32, String> {
+    let mut verbose = false;
+    for a in args {
+        match a.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            other => return Err(format!("unknown option for coverage: {other} (expected --verbose)")),
+        }
+    }
     let mut repo = GitRepo::open(None)?;
-    println!("{}", coverage_report(&mut repo)?);
+    println!("{}", coverage_report_verbose(&mut repo, verbose)?);
     Ok(0)
 }
 
