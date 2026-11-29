@@ -103,11 +103,17 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
 
 A commit in a stock SHA-1 Git repository is classified by its `bolt-*` headers:
 
-- Plain commit: contains no `bolt-tree blake3 ...`, `bolt-parent blake3 ...`, or `bolt-gitlink blake3 ...` headers.
-- Carrying commit: contains exactly one `bolt-tree blake3 <40-hex tree_sha1> <64-hex b3_tree>` whose `<tree_sha1>` equals the commit's `tree` line, one `bolt-parent blake3 <64-hex b3_parent>` line per `parent` line (in parent order), and zero or more `bolt-gitlink blake3 <40-hex sub_sha1> <64-hex sub_b3>` lines (conflicting duplicate entries for the same `<sub_sha1>` MUST be rejected).
-- Stale commit: contains one `bolt-tree blake3 <tree_sha1> <b3_tree>` whose `<tree_sha1>` does NOT equal the commit's `tree` line, and whose `bolt-parent` count matches the commit's `parent` count. Repeating `<tree_sha1>` lets verifiers distinguish a commit amended without the hook active (treated as plain) from a corrupted tree.
+- Plain commit (`status: absent`): contains no `bolt-tree`, `bolt-parent`, or `bolt-gitlink` headers of any algorithm.
+- Carrying commit (`status: verified` once checked): contains exactly one `bolt-tree blake3 <40-hex tree_sha1> <64-hex b3_tree>` whose `<tree_sha1>` equals the commit's `tree` line, one `bolt-parent blake3 <64-hex b3_parent>` line per `parent` line (in parent order), and zero or more `bolt-gitlink blake3 <40-hex sub_sha1> <64-hex sub_b3>` lines (conflicting duplicate entries for the same `<sub_sha1>` MUST be rejected).
+- Stale commit (`status: stale`): contains one `bolt-tree blake3 <tree_sha1> <b3_tree>` whose `<tree_sha1>` does NOT equal the commit's `tree` line, and whose `bolt-parent` count matches the commit's `parent` count. Repeating `<tree_sha1>` lets verifiers distinguish a commit amended without the hook active (non-carrying in transparent mode, rejected by strict callers via `require_verified()`) from a corrupted tree.
+- Unsupported-only commit (`status: unsupported`): contains no `blake3` headers, and one or more `bolt-*` headers whose algorithm token is valid ASCII graphic text other than `blake3` (for example, `blake3-v2`).
 
-The literal token `blake3` reserves room for future hash algorithms; headers for unknown algorithms are ignored during parsing (without requiring UTF-8 validity of unknown-algorithm payloads). Any `bolt-parent` or `bolt-gitlink` header without a `bolt-tree` header, duplicate `bolt-tree blake3` headers, or mismatched `bolt-parent` count (even on a stale commit) MUST be rejected.
+**Mixed recognized and unrecognized headers:** If a commit carries BOTH `blake3` headers and companion `bolt-*` headers for one or more unrecognized algorithm tokens:
+- Any valid supported `blake3` commitment yields `status: verified` while reporting the unrecognized companion tokens separately (`unknown_companion_algorithms`), so a policy requiring `git-bolt-blake3-v1` may accept it or inspect companion tokens as needed.
+- Any malformed `blake3` header set (`status: malformed`) or digest mismatch (`status: digest_mismatch`) MUST fail EVEN WHEN unrecognized companion algorithm headers are also present.
+- Missing or unreadable Git objects MUST be reported as a store error distinct from `CommitmentStatus` so strict callers always distinguish incomplete verification from cryptographic or structural failures.
+
+The literal token `blake3` maps permanently to profile `git-bolt-blake3-v1` (§0.1); unrecognized algorithm payloads do not require UTF-8 validity, though their algorithm token itself MUST be non-empty ASCII graphic characters. Any `bolt-parent` or `bolt-gitlink` header without a `bolt-tree` header, duplicate `bolt-tree blake3` headers, or mismatched `bolt-parent` count (even on a stale commit) MUST be rejected as `malformed`.
 
 When inserting headers into a new local commit, git-bolt places them immediately after the `committer ` header block (including any space-prefixed continuation lines, or at the end of headers if `committer ` is absent), replacing prior `bolt-*` headers while preserving unrelated headers intact. Commits carrying a `gpgsig` or `gpgsig-sha256` header are left untouched. Annotated tag objects are never modified.
 
@@ -124,6 +130,14 @@ Starting from a target object (peeling up to 64 annotated tag layers, validating
      d. Otherwise, for each `(parent_sha1, expected_parent_b3)` pair, compute `actual_parent_b3` (which walks any plain ancestor history once if the parent is not carrying) and fail if `actual_parent_b3 != expected_parent_b3`. Enqueue `parent_sha1` if not yet visited.
    - For a plain or stale commit: unless stopped at a permitted shallow graft, enqueue all `parent` commits to check whether any carrying commits exist deeper in history.
 3. If an expected BLAKE3 tip digest was supplied (via `--expect` or a refname pin) or explicitly requested by the caller, compute `tip`'s `b3_commit` if not yet memoized and fail if it differs.
+
+**Raw objects required & verification coverage reporting (`#13`):**
+- Recomputing and verifying a commit requires reading: (a) every reachable commit object up to root commits (or `.git/shallow` grafts when `allow_shallow = true`), (b) every tree and subtree object of verified carrying commits (plus trees of plain ancestors when computing a parent digest), and (c) every blob object referenced by those trees. Missing or unreadable objects cause an explicit store error (incomplete verification).
+- Verification results report **ancestry coverage** per target tip (`CompleteToRoots` vs. `ShallowBoundary { grafts }`), including across shared multi-ref sessions (`VerifySession`) on cache hits and regardless of tip verification order.
+- Verification results report **submodule coverage** for the target commit's tree using three distinct counters:
+  1. `legacy_sha1_gitlinks`: `mode 160000` entries encoded with legacy `0x01 || sha1[20]` (partial coverage — no BLAKE3 binding).
+  2. `asserted_blake3_gitlinks`: `mode 160000` entries encoded with `0x02 || sub_b3` bound in the verified superproject tree via `bolt-gitlink`, without inspecting the submodule's own raw objects.
+  3. `verified_submodules`: submodules whose own raw objects were independently verified locally against `sub_b3` (via `verify_checked_out_submodules` / `git bolt check --verify-submodules`).
 
 ### 3.3 `reference-transaction` hook and `bolt.missing` policy
 

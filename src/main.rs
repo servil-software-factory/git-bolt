@@ -1,10 +1,10 @@
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{peel_to_commit, verify_commit_chain};
+use git_bolt::chain::{CommitmentStatus, peel_to_commit, verify_commit_chain};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    check_revision, coverage_report_verbose, disable_bolt, enable_bolt, fsck_repo, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
-    run_reference_transaction_hook, set_missing_policy,
+    coverage_report_verbose, disable_bolt, enable_bolt, format_verify_report_human, format_verify_report_json, fsck_repo, inspect_revision,
+    run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy,
 };
 use std::env;
 use std::process::ExitCode;
@@ -18,7 +18,7 @@ Commands:
   git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
-  git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]          verify a revision's BLAKE3 chain
+  git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck                                  verify all refs in the repository
   git bolt version
 ";
@@ -146,6 +146,9 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let mut rev: Option<String> = None;
     let mut expected: Option<[u8; 32]> = None;
     let mut no_shallow = false;
+    let mut strict = false;
+    let mut verify_submodules = false;
+    let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -155,10 +158,13 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
                 expected = Some(decode_lower_hex::<32>(h)?);
             }
             "--no-shallow" => no_shallow = true,
+            "--strict" => strict = true,
+            "--verify-submodules" => verify_submodules = true,
+            "--json" => json = true,
             other if other.starts_with('-') => return Err(format!("unknown option for check: {other}")),
             other => {
                 if rev.is_some() {
-                    return Err("usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]".into());
+                    return Err("usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]".into());
                 }
                 rev = Some(other.to_owned());
             }
@@ -167,8 +173,18 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     }
     let target = rev.as_deref().unwrap_or("HEAD");
     let mut repo = GitRepo::open(None)?;
-    let out = check_revision(&mut repo, target, expected.as_ref(), no_shallow)?;
-    println!("{out}");
+    let report = inspect_revision(&mut repo, target, expected.as_ref(), no_shallow, verify_submodules)?;
+    if json {
+        println!("{}", format_verify_report_json(&report));
+    }
+    if strict {
+        let _ = report.require_verified()?;
+    } else if let CommitmentStatus::Malformed { message } | CommitmentStatus::DigestMismatch { message } = &report.status {
+        return Err(message.clone());
+    }
+    if !json {
+        println!("{}", format_verify_report_human(target, &report)?);
+    }
     Ok(0)
 }
 

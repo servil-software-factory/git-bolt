@@ -292,7 +292,7 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
                 let empty_gl = GitlinkMap::new();
                 let gl = match &parsed.class {
                     CommitClass::Carrying { gitlinks, .. } => gitlinks,
-                    CommitClass::Plain | CommitClass::Stale => &empty_gl,
+                    CommitClass::Plain | CommitClass::Stale | CommitClass::Unsupported => &empty_gl,
                 };
                 let tree_dig = compute_tree_digest(&mut repo, &ctx, &parsed.tree, gl, &mut cache).unwrap();
                 if let Some(exp_tree) = v.get_opt("expected_tree_digest") {

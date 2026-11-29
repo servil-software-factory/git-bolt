@@ -1,8 +1,9 @@
 //! Git 2.56+ native `[hook]` setup, hook handlers, `check`, `fsck`, and `coverage`.
 
-use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
+use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    ChainErrorKind, VerifySession, add_blake3_headers_to_commit, parse_commit, peel_to_commit, verify_commit_chain, verify_commit_chain_in_session,
+    AncestryCoverage, ChainErrorKind, CommitmentStatus, VerifyReport, VerifySession, add_blake3_headers_to_commit, inspect_commit_chain, parse_commit,
+    peel_to_commit, verify_checked_out_submodules, verify_commit_chain_in_session,
 };
 use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -345,8 +346,15 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
     verify_ref_batch(&mut repo, &updates)
 }
 
-/// Check a single revision's BLAKE3 chain plus optional `--expect` / `+blake3-` digest pins.
-pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3Digest>, no_shallow: bool) -> Result<String, String> {
+/// Inspect a single revision and return its full structured [`VerifyReport`]
+/// (status, unknown companion algorithms, ancestry coverage, and submodule coverage).
+pub fn inspect_revision(
+    repo: &mut GitRepo,
+    rev: &str,
+    expected_digest: Option<&B3Digest>,
+    no_shallow: bool,
+    verify_submodules: bool,
+) -> Result<VerifyReport, String> {
     let ctx = ContextKeys::new();
     let full_ref = repo.resolve_full_refname(rev)?.unwrap_or_else(|| rev.to_owned());
     let oid = repo.rev_parse(rev)?;
@@ -357,17 +365,112 @@ pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3
         format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))
     })?;
 
-    let report = verify_commit_chain(repo, &ctx, &commit_oid, want_dig.as_ref(), !no_shallow, true).map_err(|e| e.message)?;
-    let shown_digest = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
-    let shallow_note = if report.shallow_boundary_hit { " (shallow graft verified)" } else { "" };
-    Ok(format!(
-        "OK {}\n  blake3:  {}\n  commits: {} carrying, {} plain{}",
-        sanitize_for_tty(rev),
-        to_hex(&shown_digest),
+    let mut report = inspect_commit_chain(repo, &ctx, &commit_oid, want_dig.as_ref(), !no_shallow, true).map_err(|e| e.message)?;
+    if verify_submodules && report.status == CommitmentStatus::Verified {
+        verify_checked_out_submodules(repo, &ctx, &mut report).map_err(|e| e.message)?;
+    }
+    Ok(report)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format a [`VerifyReport`] as deterministic JSON (zero external serialization crates).
+pub fn format_verify_report_json(report: &VerifyReport) -> String {
+    let digest_json = match &report.digest {
+        Some(d) => json_escape(&to_hex(d)),
+        None => "null".to_owned(),
+    };
+    let status_detail = match &report.status {
+        CommitmentStatus::Verified | CommitmentStatus::Absent | CommitmentStatus::Stale => "null".to_owned(),
+        CommitmentStatus::Unsupported { algorithms } => {
+            let items: Vec<String> = algorithms.iter().map(|a| json_escape(a)).collect();
+            format!("[{}]", items.join(", "))
+        }
+        CommitmentStatus::Malformed { message } | CommitmentStatus::DigestMismatch { message } => json_escape(message),
+    };
+    let unknown_json: Vec<String> = report.unknown_companion_algorithms.iter().map(|a| json_escape(a)).collect();
+    let (ancestry_kind, grafts_json) = match &report.ancestry {
+        AncestryCoverage::CompleteToRoots => ("complete_to_roots", String::new()),
+        AncestryCoverage::ShallowBoundary { grafts } => {
+            let items: Vec<String> = grafts.iter().map(|g| json_escape(&to_hex(g))).collect();
+            ("shallow_boundary", items.join(", "))
+        }
+    };
+    format!(
+        "{{\n  \"profile\": {},\n  \"commit_sha1\": {},\n  \"blake3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"legacy_sha1_gitlinks\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}\n}}",
+        json_escape(CANONICAL_PROFILE_ID),
+        json_escape(&to_hex(&report.commit_oid)),
+        json_escape(report.status.kind_name()),
+        unknown_json.join(", "),
+        json_escape(ancestry_kind),
+        report.submodules.legacy_sha1_gitlinks,
+        report.submodules.asserted_blake3_gitlinks,
+        report.submodules.verified_submodules,
         report.carrying_commits,
         report.plain_commits,
-        shallow_note
+    )
+}
+
+/// Format a non-failing [`VerifyReport`] for human-readable `git bolt check` output.
+pub fn format_verify_report_human(rev: &str, report: &VerifyReport) -> Result<String, String> {
+    let shown_digest = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
+    let shallow_note = if report.shallow_boundary_hit { " (shallow graft verified)" } else { "" };
+    let ancestry_desc = match &report.ancestry {
+        AncestryCoverage::CompleteToRoots => "complete_to_roots".to_owned(),
+        AncestryCoverage::ShallowBoundary { grafts } => format!("shallow_boundary ({} graft(s))", grafts.len()),
+    };
+    let sub_line = if report.submodules.legacy_sha1_gitlinks > 0 || report.submodules.asserted_blake3_gitlinks > 0 || report.submodules.verified_submodules > 0
+    {
+        format!(
+            "\n  submodules: {} legacy-sha1, {} asserted-blake3, {} verified",
+            report.submodules.legacy_sha1_gitlinks, report.submodules.asserted_blake3_gitlinks, report.submodules.verified_submodules
+        )
+    } else {
+        String::new()
+    };
+    let companion_line = if report.unknown_companion_algorithms.is_empty() {
+        String::new()
+    } else {
+        format!("\n  unknown companion algorithms: {}", report.unknown_companion_algorithms.join(", "))
+    };
+    Ok(format!(
+        "OK {}\n  blake3:  {}\n  status:  {}\n  ancestry: {}\n  commits: {} carrying, {} plain{}{}{}",
+        sanitize_for_tty(rev),
+        to_hex(&shown_digest),
+        report.status.kind_name(),
+        ancestry_desc,
+        report.carrying_commits,
+        report.plain_commits,
+        shallow_note,
+        sub_line,
+        companion_line
     ))
+}
+
+/// Check a single revision's BLAKE3 chain plus optional `--expect` / `+blake3-` digest pins.
+pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3Digest>, no_shallow: bool) -> Result<String, String> {
+    let report = inspect_revision(repo, rev, expected_digest, no_shallow, false)?;
+    match &report.status {
+        CommitmentStatus::Malformed { message } | CommitmentStatus::DigestMismatch { message } => return Err(message.clone()),
+        _ => {}
+    }
+    format_verify_report_human(rev, &report)
 }
 
 /// Verify all refs in a repository in one pass (run alongside `git fsck`),
