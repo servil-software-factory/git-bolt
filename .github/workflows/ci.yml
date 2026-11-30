@@ -61,6 +61,25 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: cargo package --locked --no-verify
 
-      - name: Run causal RED->GREEN check on pull requests
+      - name: Run causal RED->GREEN check on pull requests (cargo-causal)
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-24.04'
-        run: python3 tools/causal_check.py --base "${{ github.event.pull_request.base.sha }}"
+        env:
+          CARGO_CAUSAL_REPO: https://github.com/servil-software-factory/cargo-causal.git
+          CARGO_CAUSAL_SHA: 1d361f1110913383a4b99d883ef0853981f5f8e3
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/cargo-causal-src
+          git init --quiet /tmp/cargo-causal-src
+          git -C /tmp/cargo-causal-src fetch --quiet --depth=1 "$CARGO_CAUSAL_REPO" "$CARGO_CAUSAL_SHA"
+          git -C /tmp/cargo-causal-src checkout --quiet --detach FETCH_HEAD
+          got=$(git -C /tmp/cargo-causal-src rev-parse HEAD)
+          if [ "$got" != "$CARGO_CAUSAL_SHA" ]; then
+            echo "::error::cargo-causal checkout SHA mismatch: got $got, expected $CARGO_CAUSAL_SHA"
+            exit 1
+          fi
+          cargo build --release --locked --manifest-path /tmp/cargo-causal-src/Cargo.toml
+          /tmp/cargo-causal-src/target/release/cargo-causal \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --locked \
+            --github-step-summary

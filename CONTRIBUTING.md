@@ -22,7 +22,7 @@ Run the full check script before opening a pull request:
 ```sh
 python3 tools/land.py --skip-clean-check   # while iterating on uncommitted work
 python3 tools/land.py                      # on a clean committed tree before landing
-python3 tools/causal_check.py --base main  # verify RED->GREEN causal witness for your change
+cargo causal --base main --locked          # verify RED->GREEN causal witness (servil-software-factory/cargo-causal)
 ```
 
 `tools/land.py` is check-only (it does not modify branches or push). It runs every required gate in order:
@@ -35,11 +35,10 @@ python3 tools/causal_check.py --base main  # verify RED->GREEN causal witness fo
 6. `cargo nextest run --locked`
 7. `cargo test --doc --locked`
 8. `python3 tools/controls.py` (verifies all 6 planted-fault controls fail the test suite)
-9. `python3 tools/test_causal_check.py` (verifies all 6 planted-fault self-tests for `tools/causal_check.py`)
 
 ## Causal testing and commit trailers
 
-For bug fixes and behavior changes, write your regression test against the existing public API so `tools/causal_check.py` can prove that the new test fails at runtime on `BASE` and passes on `HEAD`. Add a `Causal-Mode:` trailer to your commit message when the change is not a standard bug fix:
+For bug fixes and behavior changes, write your regression test against the existing public API so [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) can prove that the new test fails at runtime on `BASE` and passes on `HEAD`. Add a `Causal-Mode:` trailer to your commit message when the change is not a standard bug fix:
 
 - `Causal-Mode: fix` (default) — test must fail at runtime on `BASE` and pass on `HEAD`
 - `Causal-Mode: api` — new public API where `BASE + test_diff` legitimately fails to compile

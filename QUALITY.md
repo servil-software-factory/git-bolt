@@ -48,11 +48,11 @@ Run by `tools/land.py` and CI (not by `cargo build`). It strips comments, string
 | Terminal escape or bidi-override injection from ref names | `sanitize_for_tty` replaces ASCII/Unicode control and bidirectional-formatting characters with `?` before printing. | Raw bytes printed by stock `git` itself are unaffected. |
 | Malformed Git tree, commit, tag, or `reference-transaction` inputs | Strict parsers rejecting invalid modes, unsorted or non-adjacent duplicate tree entries, uppercase hex, padded config values, and malformed transaction lines. | None of the parsers has been fuzz-tested yet. |
 
-## Causal testing (`tools/causal_check.py` + cross-family review)
+## Causal testing (`cargo-causal` + cross-family review)
 
 `git-bolt` adopts Causal Testing from the Servil Software Factory manual in two halves:
 
-1. **Deterministic red→green split verification (`tools/causal_check.py`)**: checks out `BASE` in a detached temporary worktree, applies only the test diff from `BASE..HEAD`, runs `cargo nextest run --locked` on `BASE` (requiring at least one new/modified test to fail at runtime — not merely fail to compile — in `fix` mode), and then runs the same tests on `HEAD` (requiring every witness test to pass). Supports explicit `Causal-Mode:` commit trailers (`fix`, `api`, `perf`, `refactor`). `tools/test_causal_check.py` runs 6 self-tests with planted fixtures on every `tools/land.py` and CI run, and CI runs `tools/causal_check.py` on pull requests.
+1. **Deterministic red→green split verification ([`cargo-causal`](https://github.com/servil-software-factory/cargo-causal))**: checks out `BASE` in a detached temporary worktree, applies only the test diff from `BASE..HEAD`, runs `cargo nextest run --locked` on `BASE` (requiring at least one new/modified test to fail at runtime — not merely fail to compile — in `fix` mode), and then runs the same tests on `HEAD` (requiring every witness test to pass). Supports explicit `Causal-Mode:` commit trailers (`fix`, `api`, `perf`, `refactor`). CI builds hash-pinned `servil-software-factory/cargo-causal` and runs it on every pull request with `--github-step-summary`.
 2. **Cross-family adversarial review + independent oracle vectors**: a fresh-context review from a different model family plants semantic faults and inspects parsers, hook invariants, and test gaps against `SPEC.md`. In 0.5.0, this pass surfaced 11 concrete bugs (including non-adjacent duplicate file/directory tree names, tag type mismatches returning `NotACommit`, unverified submodule `bolt-gitlink` publishing, `fsck` swallowing peel errors, squash `post-merge` and non-HEAD `post-rewrite` rewrites, `committer` continuation splitting, and padded config trimming) — all fixed and verified with a causal `RUNTIME_FAIL -> PASSED` receipt, alongside independent pure-Python BLAKE3 (`tools/blake3.py`) reference vectors at `0`, `16,384`, and `16,385` bytes and for `0x01`/`0x02` gitlink tree entries.
 
 Limit: causal testing verifies that every fix has a real failing witness and surfaces semantic bugs that syntax-level mutation misses, but it is not exhaustive formal verification or fuzzing.
@@ -73,7 +73,7 @@ Limit: these 6 controls confirm that the core verification checks are exercised 
 ## Tested platforms and CI
 
 - Local development: macOS on Apple Silicon (`Darwin arm64`), Git 2.56.1.
-- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-latest` (`x86_64` Linux), running `python3 tools/land.py --skip-clean-check`, plus `python3 tools/causal_check.py` on pull requests.
+- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` and `macos-15`, running `python3 tools/land.py --skip-clean-check`, plus hash-pinned `cargo-causal` on pull requests (alongside the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits).
 - Windows: untested.
 
 ## Reproducing checks locally
@@ -85,13 +85,13 @@ Prerequisites: Rust stable toolchain, `cargo-nextest`, Python 3, and Git 2.56+.
 ```sh
 python3 tools/land.py --skip-clean-check   # check uncommitted changes
 python3 tools/land.py                      # check a clean committed tree
-python3 tools/causal_check.py --base HEAD~1  # verify RED->GREEN causality of latest commit
+cargo causal --base HEAD~1 --locked        # verify RED->GREEN causality of latest commit (servil-software-factory/cargo-causal)
 ```
 
-`tools/land.py` runs `cargo fetch --locked`, `cargo fmt -- --check`, `tools/counts.py`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo doc --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`, `cargo nextest run --locked`, `cargo test --doc --locked`, `tools/controls.py`, and `tools/test_causal_check.py`.
+`tools/land.py` runs `cargo fetch --locked`, `cargo fmt -- --check`, `tools/counts.py`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo doc --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`, `cargo nextest run --locked`, `cargo test --doc --locked`, and `tools/controls.py`.
 
 ## Not yet done
 
 - No human security or code audit.
 - No fuzz testing of the commit, tree, tag, or `reference-transaction` parsers.
-- No independent full-chain verifier outside this repository (only independent pure-Python BLAKE3 hash vectors in `tools/blake3.py` so far).
+- Independent pure-Go `git-bolt-blake3-v1` verifier exists in [`terraform-provider-gitbolt`](https://github.com/servil-software-factory/terraform-provider-gitbolt) (verified against all 13 `vectors/v1.json` conformance vectors), alongside pure-Python BLAKE3 vectors in `tools/blake3.py`.

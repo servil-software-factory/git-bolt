@@ -45,7 +45,6 @@ def main():
     run(["cargo", "test", "--doc", "--locked"], "doctests")
     if not args.skip_controls:
         run([sys.executable, "tools/controls.py"], "planted-fault controls")
-        run([sys.executable, "tools/test_causal_check.py"], "causal_check self-tests")
 
     print("ALL GATES PASSED.")
 
