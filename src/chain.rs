@@ -87,6 +87,7 @@ pub enum ChainErrorKind {
     Mismatch,
     Malformed,
     Incomplete,
+    ShallowBoundary,
     NotACommit,
     StoreFailure,
 }
@@ -106,6 +107,9 @@ impl ChainError {
     }
     pub fn incomplete(msg: impl Into<String>) -> Self {
         Self { kind: ChainErrorKind::Incomplete, message: msg.into() }
+    }
+    pub fn shallow_boundary(msg: impl Into<String>) -> Self {
+        Self { kind: ChainErrorKind::ShallowBoundary, message: msg.into() }
     }
     pub fn not_a_commit(msg: impl Into<String>) -> Self {
         Self { kind: ChainErrorKind::NotACommit, message: msg.into() }
@@ -532,6 +536,14 @@ pub fn compute_commit_digest(repo: &mut GitRepo, ctx: &ContextKeys, root_oid: &O
                     cache.put_commit(oid, ctx.hash_commit(&canon));
                     continue;
                 }
+                // Audit I1: Always verify this plain commit's tree/blobs BEFORE checking shallow
+                // truncation or descending into parents so a missing blob/tree is never masked by
+                // a downstream `.git/shallow` graft.
+                let empty_gl = GitlinkMap::new();
+                let _ = compute_tree_digest(repo, ctx, &p.tree, &empty_gl, cache)?;
+                if repo.shallow.contains(&oid) && !p.parents.is_empty() {
+                    return Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", to_hex(&oid))));
+                }
                 let missing_parents: Vec<Oid> = p.parents.iter().copied().filter(|pid| cache.get_commit(pid).is_none()).collect();
                 if !missing_parents.is_empty() {
                     stack.push((oid, Some(p)));
@@ -748,7 +760,7 @@ fn plain_shallow_grafts(repo: &mut GitRepo, start_oid: &Oid) -> Result<Vec<Oid>,
 
 fn store_err_from_chain(e: ChainError) -> Result<ChainError, StoreError> {
     match e.kind {
-        ChainErrorKind::Incomplete => Err(StoreError { kind: StoreErrorKind::Missing, message: e.message }),
+        ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary => Err(StoreError { kind: StoreErrorKind::Missing, message: e.message }),
         ChainErrorKind::StoreFailure => Err(StoreError { kind: StoreErrorKind::Failed, message: e.message }),
         _ => Ok(e),
     }
@@ -970,10 +982,11 @@ pub fn inspect_commit_chain_in_session(
                         let actual_p = match compute_commit_digest(repo, ctx, p_oid, &mut session.cache) {
                             Ok(d) => d,
                             Err(e) => {
-                                // M6: If a plain parent's history is truncated strictly at a `.git/shallow`
-                                // boundary and shallow verification is allowed, record the shallow graft(s)
-                                // honestly in `AncestryCoverage` rather than aborting with `missing git object`.
-                                if allow_shallow && e.kind == ChainErrorKind::Incomplete {
+                                // Audit I1: Only skip `bolt-parent` comparison when `compute_commit_digest`
+                                // hit an explicit `.git/shallow` graft boundary (after verifying all trees
+                                // and blobs above it). Never swallow `ChainErrorKind::Incomplete` (missing
+                                // blob/tree/object).
+                                if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary {
                                     let grafts = plain_shallow_grafts(repo, p_oid)?;
                                     if !grafts.is_empty() {
                                         extra_shallow_grafts.extend(grafts);
@@ -1052,7 +1065,7 @@ pub fn inspect_commit_chain_in_session(
         match compute_commit_digest(repo, ctx, tip, &mut session.cache) {
             Ok(d) => Some(d),
             Err(e) => {
-                if allow_shallow && expected_digest.is_none() && e.kind == ChainErrorKind::Incomplete && !plain_shallow_grafts(repo, tip)?.is_empty() {
+                if allow_shallow && expected_digest.is_none() && e.kind == ChainErrorKind::ShallowBoundary && !plain_shallow_grafts(repo, tip)?.is_empty() {
                     None
                 } else {
                     let ce = store_err_from_chain(e)?;

@@ -453,8 +453,15 @@ pub fn format_verify_report_json(report: &VerifyReport) -> String {
 
 /// Format a non-failing [`VerifyReport`] for human-readable `git bolt check` output.
 pub fn format_verify_report_human(rev: &str, report: &VerifyReport) -> Result<String, String> {
-    let shown_digest = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
-    let shallow_note = if report.shallow_boundary_hit { " (shallow graft verified)" } else { "" };
+    let header_line = match &report.status {
+        CommitmentStatus::Verified => format!("OK {}", sanitize_for_tty(rev)),
+        other => format!("UNVERIFIED ({}) {}", other.kind_name(), sanitize_for_tty(rev)),
+    };
+    let digest_str = match &report.digest {
+        Some(d) => to_hex(d),
+        None => "<unavailable: shallow boundary>".to_owned(),
+    };
+    let shallow_note = if report.shallow_boundary_hit { " (shallow boundary reached)" } else { "" };
     let ancestry_desc = match &report.ancestry {
         AncestryCoverage::CompleteToRoots => "complete_to_roots".to_owned(),
         AncestryCoverage::ShallowBoundary { grafts } => format!("shallow_boundary ({} graft(s))", grafts.len()),
@@ -474,9 +481,9 @@ pub fn format_verify_report_human(rev: &str, report: &VerifyReport) -> Result<St
         format!("\n  unknown companion algorithms: {}", report.unknown_companion_algorithms.join(", "))
     };
     Ok(format!(
-        "OK {}\n  blake3:  {}\n  status:  {}\n  ancestry: {}\n  commits: {} carrying, {} plain{}{}{}",
-        sanitize_for_tty(rev),
-        to_hex(&shown_digest),
+        "{}\n  blake3:  {}\n  status:  {}\n  ancestry: {}\n  commits: {} carrying, {} plain{}{}{}",
+        header_line,
+        digest_str,
         report.status.kind_name(),
         ancestry_desc,
         report.carrying_commits,
@@ -500,10 +507,15 @@ pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3
 /// Verify all refs in a repository in one pass (run alongside `git fsck`),
 /// reusing one `VerifySession` across refs so shared history is verified once.
 pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
+    fsck_repo_with_options(repo, true)
+}
+
+/// Verify all refs in a repository with explicit `allow_shallow` control.
+pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result<String, String> {
     let refs = repo.for_each_ref(None)?;
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
-    let mut session = VerifySession::new(true);
+    let mut session = VerifySession::new(allow_shallow);
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
     for (refname, oid) in &refs {
@@ -514,7 +526,11 @@ pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
             }
         }
     }
-    Ok(format!("git-bolt fsck: {checked} ref(s) verified cleanly ({carrying_tips} carrying BLAKE3 headers)."))
+    if carrying_tips == 0 {
+        Ok(format!("git-bolt fsck: {checked} ref(s) checked (0 carrying BLAKE3 headers — no BLAKE3 commitments verified)."))
+    } else {
+        Ok(format!("git-bolt fsck: {checked} ref(s) checked ({carrying_tips} carrying BLAKE3 headers verified)."))
+    }
 }
 
 const DEFAULT_COVERAGE_PLAIN_LIMIT: usize = 10;

@@ -146,7 +146,7 @@ fn overlay_hooks_policy_and_tamper_detection() {
     // Stock `git fsck --strict` and `git bolt fsck` both pass cleanly.
     run_git_ok(&repo_dir, &home, &["fsck", "--strict"]);
     let fsck_out = run_bolt_ok(&repo_dir, &home, &["fsck"]);
-    assert!(fsck_out.contains("verified cleanly"));
+    assert!(fsck_out.contains("1 carrying BLAKE3 headers verified"));
 
     // Coverage and check with ordinary branch names.
     let cov = run_bolt_ok(&repo_dir, &home, &["coverage"]);
@@ -609,7 +609,7 @@ fn shared_session_fsck_coverage_truncation_work_tree_and_strict_local_ops() {
     // M5/#6: fsck_repo with shared VerifySession passes cleanly across all 15 refs,
     // and MUST STILL fail closed if a tampered branch is added!
     let fsck_ok = fsck_repo(&mut repo).unwrap();
-    assert!(fsck_ok.contains("15 ref(s) verified cleanly"), "unexpected fsck output: {fsck_ok}");
+    assert!(fsck_ok.contains("15 ref(s) checked (0 carrying BLAKE3 headers"), "unexpected fsck output: {fsck_ok}");
 
     let head_oid = repo.rev_parse("HEAD").unwrap();
     let (_, raw_head) = repo.read_object(&head_oid).unwrap();

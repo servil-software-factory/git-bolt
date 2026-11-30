@@ -329,3 +329,91 @@ fn m9_post_merge_stamps_true_merge_and_leaves_ff_untouched() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Audit I1 (#21): a missing blob in a plain ancestor above a `.git/shallow` graft MUST NOT be
+/// swallowed as a shallow boundary skip, and `git bolt fsck --no-shallow` must reject shallow repos.
+#[test]
+fn audit_i1_shallow_never_swallows_missing_blob_and_fsck_no_shallow() {
+    let root = temp_dir("audit-i1");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "root\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
+
+    fs::write(repo_dir.join("b.txt"), "graft-blob\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "b.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c2-graft"]);
+    let c2_hex = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+
+    fs::write(repo_dir.join("c.txt"), "plain-mid-blob\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "c.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c3-plain-mid"]);
+    let c3_blob_hex = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD:c.txt"]).stdout).trim().to_owned();
+
+    fs::write(repo_dir.join("d.txt"), "carrying-tip\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "d.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c4-tip"]);
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let c4_plain = repo.rev_parse("HEAD").unwrap();
+    let c4_carrying = add_blake3_headers_to_commit(&mut repo, &c4_plain).unwrap();
+    run_git(&repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&c4_carrying)]);
+
+    // Mark c2 as a shallow graft and delete c3's loose blob: I1 MUST fail (never swallow missing blob!).
+    fs::write(repo_dir.join(".git/shallow"), format!("{c2_hex}\n")).unwrap();
+    let blob_path = repo_dir.join(".git/objects").join(&c3_blob_hex[..2]).join(&c3_blob_hex[2..]);
+    let saved_blob = fs::read(&blob_path).unwrap();
+    fs::remove_file(&blob_path).unwrap();
+
+    let mut shallow_repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let ctx = ContextKeys::new();
+    let res = inspect_commit_chain(&mut shallow_repo, &ctx, &c4_carrying, None, true, true);
+    assert!(res.is_err(), "I1: missing blob in plain ancestor above shallow graft must fail closed");
+
+    // Restore blob: now shallow fsck passes, while `fsck --no-shallow` MUST fail.
+    fs::write(&blob_path, saved_blob).unwrap();
+    let ok_fsck = run_bolt_raw(&repo_dir, &home, &["fsck"]);
+    assert!(ok_fsck.status.success(), "fsck with shallow allowed should pass: {}", String::from_utf8_lossy(&ok_fsck.stderr));
+    let strict_fsck = run_bolt_raw(&repo_dir, &home, &["fsck", "--no-shallow"]);
+    assert!(!strict_fsck.status.success(), "I1: fsck --no-shallow must fail on shallow repo");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Audit I2 (#21): non-strict `check` must print `UNVERIFIED (absent)` (never `OK`), and human vs
+/// `--json` modes must agree on exit code `0` for a plain shallow tip.
+#[test]
+fn audit_i2_nonstrict_check_and_fsck_output_and_exit_parity() {
+    let root = temp_dir("audit-i2");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
+    fs::write(repo_dir.join("b.txt"), "two\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "b.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c2-plain-graft"]);
+    let c2_hex = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    fs::write(repo_dir.join(".git/shallow"), format!("{c2_hex}\n")).unwrap();
+
+    let human = run_bolt_raw(&repo_dir, &home, &["check", "HEAD"]);
+    let json = run_bolt_raw(&repo_dir, &home, &["check", "HEAD", "--json"]);
+    assert_eq!(human.status.code(), json.status.code(), "I2: human and --json exit codes must match on plain shallow tip");
+    assert!(human.status.success(), "non-strict check on plain shallow tip should exit 0: {}", String::from_utf8_lossy(&human.stderr));
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.starts_with("UNVERIFIED (absent)"), "I2: plain tip must not print OK: {human_out}");
+    assert!(human_out.contains("<unavailable: shallow boundary>"), "I2: shallow plain tip should explain missing digest: {human_out}");
+
+    let strict = run_bolt_raw(&repo_dir, &home, &["check", "HEAD", "--strict"]);
+    assert!(!strict.status.success(), "--strict must reject absent commit");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -3,7 +3,7 @@ use git_bolt::chain::{CommitmentStatus, peel_to_commit, verify_commit_chain};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    coverage_report_verbose, disable_bolt, enable_bolt, format_verify_report_human, format_verify_report_json, fsck_repo, inspect_revision,
+    coverage_report_verbose, disable_bolt, enable_bolt, format_verify_report_human, format_verify_report_json, fsck_repo_with_options, inspect_revision,
     run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy,
 };
 use std::env;
@@ -19,7 +19,7 @@ Commands:
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
   git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
-  git bolt fsck                                  verify all refs in the repository
+  git bolt fsck [--no-shallow]                   verify all refs in the repository
   git bolt version
 ";
 
@@ -45,7 +45,7 @@ fn main() -> ExitCode {
         "coverage" => cmd_coverage(&args[1..]),
         "id" => cmd_id(&args[1..]),
         "check" | "verify" => cmd_check(&args[1..]),
-        "fsck" => cmd_fsck(),
+        "fsck" => cmd_fsck(&args[1..]),
         "-V" | "--version" | "version" => {
             println!("git-bolt {} (pre-1.0 experimental)", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -188,8 +188,15 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn cmd_fsck() -> Result<i32, String> {
+fn cmd_fsck(args: &[String]) -> Result<i32, String> {
+    let mut no_shallow = false;
+    for a in args {
+        match a.as_str() {
+            "--no-shallow" => no_shallow = true,
+            other => return Err(format!("unknown option for fsck: {other}")),
+        }
+    }
     let mut repo = GitRepo::open(None)?;
-    println!("{}", fsck_repo(&mut repo)?);
+    println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
     Ok(0)
 }
