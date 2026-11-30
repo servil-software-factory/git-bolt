@@ -2,6 +2,16 @@
 
 > Status: experimental, unsupported, pre-1.0. Formats and context strings may change before 1.0. See [README.md](README.md).
 
+## How this spec is organized (three layers)
+
+This spec is written so machine-checked proofs (Lean 4) can link code to it. It has three layers, and a reader should know which layer a claim lives in:
+
+1. **Core canonical object model (§1–§2):** what `b3_blob`, `b3_tree`, and `b3_commit` *are* — pure functions of stored object bytes. This is the primary proof target.
+2. **Overlay commitment & verifier spec (§3.1–§3.2, §5):** when a commit history *satisfies* a commitment — verifier soundness (an accepted tip's carrying history matches its digest chain) and completeness (honestly stamped histories verify), stated in §5 in problem vocabulary (commits, trees, digests).
+3. **Hook & refname policy (§3.3–§4):** deployment behavior (`reference-transaction`, `bolt.missing`, digest-pinned ref names). Operationally normative, but a lower proof priority.
+
+Implementation details (memoization, header insertion placement, input caps, session caches) are deliberately *not* part of this spec; they live in [DESIGN.md](DESIGN.md) and do not affect conformance. Two terms are kept distinct throughout: a **digest pin** is an expected `b3_commit` carried in a ref name (§4) or `--expect`; a **gitlink assertion** is a `bolt-gitlink` header's claimed submodule digest (§2.2).
+
 ## 0. Conventions
 
 The key words MUST, MUST NOT, SHOULD, and MAY in this document are to be interpreted as in RFC 2119.
@@ -12,6 +22,7 @@ Unless stated otherwise:
 - Line endings in text headers and canonical commits are single ASCII line feeds (`0x0A`, `\n`).
 - `||` denotes byte concatenation.
 - `B3Digest` denotes a 32-byte BLAKE3 digest.
+- "Raw object bytes" means the exact bytes stored under an object ID (what its SHA-1 is computed over), never a pretty-printed rendering. This spec applies to **SHA-1 object-format repositories only**; behavior in `extensions.objectFormat = sha256` repositories is out of scope and must be refused, not reinterpreted.
 
 ### 0.1 Canonicalization profile (`git-bolt-blake3-v1`)
 
@@ -27,6 +38,14 @@ This specification defines canonicalization profile **`git-bolt-blake3-v1`**, wh
 - Any future incompatible change to canonical encoding, domain-separation strings, or overlay semantics MUST allocate a distinct profile identifier AND a distinct commit-header algorithm token (for example, `blake3-v2`).
 - Verifiers MUST check the header algorithm token before interpreting a commitment and MUST NOT conflate commitments from different profiles; a verifier that only implements `git-bolt-blake3-v1` treats headers carrying unknown algorithm tokens as unsupported rather than verifying them under `git-bolt-blake3-v1` rules.
 - Machine-readable conformance test vectors for `git-bolt-blake3-v1` (raw hex Git object payloads, object kinds, explicit `target_sha1`, expected canonical bytes, expected digests, and negative rejection cases) are published in [`vectors/v1.json`](vectors/v1.json) and verified in `tests/conformance.rs`.
+
+### 0.2 Assumptions
+
+Every guarantee in this spec is conditional on exactly these assumptions — nothing else is taken as given:
+
+1. **Hash function:** BLAKE3 `derive_key` is a deterministic function of (context, input); all binding/uniqueness claims are conditional on its 256-bit collision and second-preimage resistance. (BLAKE3's compression function itself is verified separately in `blake3-servil`; it is not re-proved here.)
+2. **Object-store oracle:** object reads return the true bytes stored under the requested ID, with replace-refs disabled (`GIT_NO_REPLACE_OBJECTS=1` is a protocol requirement, not a hardening option) and no lazy-fetch substitution during a verification run.
+3. **Local shallow boundary:** the contents of `.git/shallow` are a local declaration by the repository owner; they are not authenticated by anything in this spec (see the weaker shallow guarantee in §5.1).
 
 ## 1. Hash function and domain separation
 
@@ -89,7 +108,7 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
    - `bolt-gitlink `
    - `signet-tree ` and `signet-parent ` (headers written by the sibling `git-signet` tool)
    - `gpgsig ` and `gpgsig-sha256 `
-   Along with each stripped header, strip all immediately following continuation lines beginning with ASCII space (`0x20`).
+   Along with each stripped header, strip all immediately following continuation lines beginning with ASCII space (`0x20`). A continuation line appearing before any header line (impossible in well-formed Git objects, possible in crafted ones) is not attached to any header and is copied unchanged, as is an otherwise empty header line; canonicalization is defined over raw bytes and does not require semantic header validity beyond object type.
 4. Copy every remaining header line (such as `author`, `committer`, `encoding`, `mergetag`, and any other custom headers) and its continuation lines unchanged, each followed by `\n`. Note: `mergetag` headers are not stripped; if a commit embeds a signed SHA-1 merge tag, that raw `mergetag` block remains part of the canonical commit bytes.
 5. Body and trailing newline:
    - If `body_bytes` is present (including empty `body_bytes = ""`), emit `\n` followed by `body_bytes` verbatim (preserving whether `body_bytes` ends with `\n` or not).
@@ -98,6 +117,8 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
 `b3_commit = BLAKE3_derive_key(CTX_COMMIT, canonical_commit_bytes)`
 
 ## 3. Overlay headers and verification
+
+*Peeling, defined once:* `peel(obj)` follows annotated tag objects (validating each tag's declared target type against its target's actual type, rejecting cycles and chains longer than 64 tags) until a non-tag object; it is undefined (a peel error) on type mismatch, cycles, overlong chains, or missing objects. Verification of a tag is verification of `peel(tag)` only; no tag-object field is bound by `b3_commit` (§5.1). The *order* of the verification walk (breadth-first, depth-first, or any other) cannot change any verification outcome or reported coverage set: outcomes are a function of the stored objects, the shallow set, and the expected digest (if any) alone.
 
 ### 3.1 Commit headers
 
@@ -176,7 +197,7 @@ Given a verified `b3_commit = H`:
 
 - **Bound by `H` (256-bit BLAKE3 collision resistance):**
   - Every blob in the commit's tree (`CTX_FILE`) and the complete sorted directory hierarchy (`CTX_DIR`), including normalized octal file modes and validated non-duplicate entry names (§2.1–§2.2).
-  - The ordered list of parent commits (`parent <64-hex b3_parent>`), recursively binding ancestor trees and commits down to the root commits — **except** where verification stops at a `.git/shallow` graft under `allow_shallow = true` (use `--no-shallow` to require roots).
+  - The ordered list of parent commits (`parent <64-hex b3_parent>`), recursively binding ancestor trees and commits down to the root commits — **except** where verification stops at a `.git/shallow` graft under `allow_shallow = true` (use `--no-shallow` to require roots). A shallow graft yields a strictly **weaker guarantee**: the graft commit's own tree and headers remain bound, but its ancestry below the graft is explicitly *not* covered, and missing parent objects are acceptable if and only if the parent is listed in `.git/shallow` (whose contents are a local, unauthenticated declaration; §0.2).
   - Every non-stripped commit header verbatim (`author`, `committer`, `encoding`, `change-id`, `mergetag`, and any other unstripped custom header) and the exact raw commit message body bytes, including whether a trailing `\n` is present (§2.3). Note that `mergetag` is **not** stripped, so any embedded signed SHA-1 merge tag remains part of `CanonicalCommit`.
   - Submodule gitlink entries (`mode 160000`), with an explicit coverage distinction:
     - If a matching `bolt-gitlink blake3 <sub_sha1> <sub_b3>` header is present, the canonical tree encodes `0x02 || sub_b3`. Verifying the superproject alone proves that `b3_tree` commits to that **asserted** `<sub_b3>` value; it does **not** verify the submodule's own raw objects unless the submodule repository is independently checked out and verified.
