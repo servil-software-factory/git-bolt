@@ -226,7 +226,7 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
 
     let ctx = ContextKeys::new();
     let vectors = doc.get("vectors").as_arr();
-    assert!(vectors.len() >= 9, "expected full v1 conformance vector suite");
+    assert!(vectors.len() >= 14, "expected full v1 conformance vector suite (incl. C9 edge cases)");
 
     let mut digests_by_id: BTreeMap<String, String> = BTreeMap::new();
 
@@ -327,7 +327,7 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
 
     // Negative / reject vectors MUST fail closed!
     let rejects = doc.get("reject_vectors").as_arr();
-    assert!(rejects.len() >= 4);
+    assert!(rejects.len() >= 6, "expected reject vectors incl. C9 cases");
     for rv in rejects {
         let id = rv.get("id").as_str();
         let raw = decode_hex_bytes(rv.get("raw_hex").as_str());
