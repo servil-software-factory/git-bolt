@@ -1,0 +1,6 @@
+name = "gitbolt-lean"
+version = "0.1.0"
+defaultTargets = ["GitBolt"]
+
+[[lean_lib]]
+name = "GitBolt"
