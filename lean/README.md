@@ -19,6 +19,14 @@ Models grouped commit headers and `SPEC.md` §2.3 canonicalization. Proved
 - `canonical_invariant_under_gpgsig` — the signature special case.
 - `body_present_empty_ne_absent` — present-but-empty body ≠ absent body.
 
+## Tree model (`GitBolt/Tree.lean`, §2.2)
+
+Models tree entries and canonical entry/tree byte encoding. Proved:
+`gitlink_assertion_changes_encoding` — asserting a `bolt-gitlink` digest
+changes an entry's canonical bytes (the `0x01`/`0x02` tag byte), hence
+changes `b3_tree`/`b3_commit` (SPEC §5.1; contrast commit overlay headers,
+which provably do not).
+
 ## Honest boundary
 
 This models grouped headers (header + continuations). Byte-level line
