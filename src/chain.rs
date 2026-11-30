@@ -1118,6 +1118,16 @@ pub fn inspect_commit_chain_in_session(
 /// headers on `report.commit_oid`, upgrading each independently verified submodule from
 /// `asserted_blake3_gitlinks` to `verified_submodules` and failing closed on any mismatch (`#13`).
 pub fn verify_checked_out_submodules(repo: &mut GitRepo, ctx: &ContextKeys, report: &mut VerifyReport) -> Result<(), ChainError> {
+    verify_checked_out_submodules_with_options(repo, ctx, report, true)
+}
+
+/// Independently verify locally checked-out submodule repositories with explicit `allow_shallow`.
+pub fn verify_checked_out_submodules_with_options(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    report: &mut VerifyReport,
+    allow_shallow: bool,
+) -> Result<(), ChainError> {
     if report.submodules.asserted_blake3_gitlinks == 0 {
         return Ok(());
     }
@@ -1158,7 +1168,7 @@ pub fn verify_checked_out_submodules(repo: &mut GitRepo, ctx: &ContextKeys, repo
                 && child_path.join(".git").exists()
             {
                 let mut sub_repo = GitRepo::open(Some(&child_path)).map_err(|m| ChainError::store(StoreError::failed(m)))?;
-                let _ = verify_commit_chain(&mut sub_repo, ctx, &e.oid, Some(&expected_sub_b3), true, true)?;
+                let _ = verify_commit_chain(&mut sub_repo, ctx, &e.oid, Some(&expected_sub_b3), allow_shallow, true)?;
                 report.submodules.asserted_blake3_gitlinks = report.submodules.asserted_blake3_gitlinks.saturating_sub(1);
                 report.submodules.verified_submodules += 1;
             }

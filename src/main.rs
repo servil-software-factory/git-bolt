@@ -179,6 +179,12 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     }
     if strict {
         let _ = report.require_verified()?;
+        if verify_submodules && report.submodules.asserted_blake3_gitlinks > 0 {
+            return Err(format!(
+                "{} asserted BLAKE3 submodule gitlink(s) could not be independently verified (check out submodules locally)",
+                report.submodules.asserted_blake3_gitlinks
+            ));
+        }
     } else if let CommitmentStatus::Malformed { message } | CommitmentStatus::DigestMismatch { message } = &report.status {
         return Err(message.clone());
     }

@@ -414,6 +414,55 @@ fn audit_i2_nonstrict_check_and_fsck_output_and_exit_parity() {
 
     let strict = run_bolt_raw(&repo_dir, &home, &["check", "HEAD", "--strict"]);
     assert!(!strict.status.success(), "--strict must reject absent commit");
+/// Audit I3 + I6 + I8 (#23):
+/// - I3: missing/unknown `reference-transaction` phase arg fails closed instead of silently succeeding.
+/// - I6: `GitRepo::open(Some(&other_dir))` scrubs inherited `GIT_DIR` so submodule opens never resolve to superproject.
+/// - I8: a true merge of a branch named `Fast-forward-x` is still stamped by `post-merge`.
+#[test]
+fn audit_i3_i6_i8_hook_phase_env_and_branch_name() {
+    let root = temp_dir("audit-i3-i6-i8");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    let other_dir = root.join("other");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "base"]);
+
+    // I3: missing or unknown phase arg must fail closed.
+    let missing_phase = run_bolt_raw(&repo_dir, &home, &["__hook-reference-transaction"]);
+    assert!(!missing_phase.status.success(), "I3: missing phase argument must fail closed");
+    let bogus_phase = run_bolt_raw(&repo_dir, &home, &["__hook-reference-transaction", "bogus"]);
+    assert!(!bogus_phase.status.success(), "I3: unknown phase argument must fail closed");
+    let committed_phase = run_bolt_raw(&repo_dir, &home, &["__hook-reference-transaction", "committed"]);
+    assert!(committed_phase.status.success(), "committed phase should succeed");
+
+    // I8: merging a branch literally named `Fast-forward-x` with `--no-ff` must still be stamped.
+    run_git(&repo_dir, &home, &["checkout", "-q", "-b", "Fast-forward-x"]);
+    fs::write(repo_dir.join("ffx.txt"), "side\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "ffx.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "side"]);
+    run_git(&repo_dir, &home, &["checkout", "-q", "main"]);
+    run_git(&repo_dir, &home, &["merge", "--no-ff", "-m", "merge Fast-forward-x", "Fast-forward-x"]);
+    let before = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let pm = run_bolt_raw(&repo_dir, &home, &["__hook-post-merge", "0"]);
+    assert!(pm.status.success(), "post-merge failed: {}", String::from_utf8_lossy(&pm.stderr));
+    let after = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(before, after, "I8: branch named Fast-forward-x must still be stamped on true merge");
+
+    // I6: `GitRepo::open(Some(&other_dir))` opens `other_dir` cleanly (scrubbing inherited repo env vars).
+    run_git(&other_dir, &home, &["init", "-b", "main"]);
+    fs::write(other_dir.join("o.txt"), "other\n").unwrap();
+    run_git(&other_dir, &home, &["add", "o.txt"]);
+    run_git(&other_dir, &home, &["commit", "-m", "other"]);
+    let expected_other_head = String::from_utf8_lossy(&run_git(&other_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let other_repo = GitRepo::open(Some(&other_dir)).unwrap();
+    let opened_head = to_hex(&other_repo.rev_parse("HEAD").unwrap());
+    assert_eq!(opened_head, expected_other_head, "I6: GitRepo::open(Some(dir)) must resolve the target repo");
 
     let _ = fs::remove_dir_all(&root);
 }

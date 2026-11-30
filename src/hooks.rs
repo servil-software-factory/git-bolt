@@ -3,7 +3,7 @@
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverage, ChainErrorKind, CommitClass, CommitmentStatus, VerifyReport, VerifySession, add_blake3_headers_to_commit, inspect_commit_chain,
-    parse_commit, peel_to_commit, verify_checked_out_submodules, verify_commit_chain_in_session,
+    parse_commit, peel_to_commit, verify_checked_out_submodules_with_options, verify_commit_chain_in_session,
 };
 use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -177,7 +177,9 @@ pub fn run_post_merge_hook() -> Result<(), String> {
         return Ok(());
     }
     let reflog = repo.run_output(["log", "-g", "-1", "--format=%gs", "HEAD"])?;
-    if reflog.status.success() && String::from_utf8_lossy(&reflog.stdout).contains("Fast-forward") {
+    // Audit I8: Match Git's exact fast-forward reflog suffix rather than an arbitrary substring
+    // (a branch named `Fast-forward-x` must not suppress merge commit stamping).
+    if reflog.status.success() && String::from_utf8_lossy(&reflog.stdout).trim_end().ends_with(": Fast-forward") {
         return Ok(());
     }
     let on_remote = repo.run_output(["for-each-ref", "--contains", &to_hex(&head_oid), "refs/remotes/"])?;
@@ -358,8 +360,17 @@ pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>,
 }
 
 pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || phase != "prepared" || is_explicit_sha256_repo() {
+    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
         return Ok(());
+    }
+    // Audit I3: Fail closed on missing or unrecognized phase arguments so miswired hooks do not
+    // silently bypass verification.
+    match phase {
+        "prepared" => {}
+        "preparing" | "committed" | "aborted" => return Ok(()),
+        other => {
+            return Err(format!("reference-transaction hook requires phase argument ('prepared', 'committed', or 'aborted'), got {other:?}"));
+        }
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
     let updates = parse_ref_transaction_lines(&stdin_bytes)?;
@@ -391,7 +402,7 @@ pub fn inspect_revision(
 
     let mut report = inspect_commit_chain(repo, &ctx, &commit_oid, want_dig.as_ref(), !no_shallow, true).map_err(|e| e.message)?;
     if verify_submodules && report.status == CommitmentStatus::Verified {
-        verify_checked_out_submodules(repo, &ctx, &mut report).map_err(|e| e.message)?;
+        verify_checked_out_submodules_with_options(repo, &ctx, &mut report, !no_shallow).map_err(|e| e.message)?;
     }
     Ok(report)
 }
