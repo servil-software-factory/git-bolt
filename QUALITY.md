@@ -46,7 +46,7 @@ Run by `tools/land.py` and CI (not by `cargo build`). It strips comments, string
 | Deeply nested or cyclic trees exhaust the stack | Tree walks are iterative with an explicit depth limit of 4,096; tag peeling stops at depth 64 and rejects cycles. | Extremely wide single directories (millions of entries) can still consume substantial RAM. |
 | Forged submodule carrying commit copied into `bolt-gitlink` | `resolve_local_gitlinks` runs `verify_commit_chain` on each checked-out submodule commit before recording its digest. | Unchecked-out submodules still fall back to legacy 20-byte SHA-1 gitlinks (`0x01`). |
 | Terminal escape or bidi-override injection from ref names | `sanitize_for_tty` replaces ASCII/Unicode control and bidirectional-formatting characters with `?` before printing. | Raw bytes printed by stock `git` itself are unaffected. |
-| Malformed Git tree, commit, tag, or `reference-transaction` inputs | Strict parsers rejecting invalid modes, unsorted or non-adjacent duplicate tree entries, uppercase hex, padded config values, and malformed transaction lines. | None of the parsers has been fuzz-tested yet. |
+| Malformed Git tree, commit, tag, or `reference-transaction` inputs | Strict parsers rejecting invalid modes, unsorted or non-adjacent duplicate tree entries, uppercase hex, padded config values, and malformed transaction lines; deterministic mutation fuzzing (`tests/parser_fuzz.rs`, 20k seeded cases in CI) requires every parser to fail closed without panicking. | Mutation fuzzing is seeded and finite; it does not prove the absence of panics on untested input shapes. |
 
 ## Causal testing (`cargo-causal` + cross-family review)
 
@@ -93,5 +93,4 @@ cargo causal --base HEAD~1 --locked        # verify RED->GREEN causality of late
 ## Not yet done
 
 - No human security or code audit.
-- No fuzz testing of the commit, tree, tag, or `reference-transaction` parsers.
-- Independent pure-Go `git-bolt-blake3-v1` verifier exists in [`terraform-provider-gitbolt`](https://github.com/servil-software-factory/terraform-provider-gitbolt) (verified against all 13 `vectors/v1.json` conformance vectors), alongside pure-Python BLAKE3 vectors in `tools/blake3.py`.
+- Independent pure-Go `git-bolt-blake3-v1` verifier exists in [`terraform-provider-gitbolt`](https://github.com/servil-software-factory/terraform-provider-gitbolt) (verified against the `vectors/v1.json` conformance vectors), alongside pure-Python BLAKE3 vectors in `tools/blake3.py`.
