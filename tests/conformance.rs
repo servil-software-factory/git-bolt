@@ -354,3 +354,137 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
         }
     }
 }
+
+/// Audit C10 (#22): validate `blake3-servil-core` in `derive_key` mode across official BLAKE3
+/// test vectors and confirm all 3 hashing paths (`on_this_core`, incremental `Hasher`, and
+/// `TreeHasher`) agree bit-for-bit across block and chunk boundaries.
+#[test]
+fn audit_c10_blake3_servil_core_three_path_differential_and_official_derive_key() {
+    use blake3_servil_core::throughput::{TreeHasher, context_key};
+    use blake3_servil_core::{Mode, convenience};
+
+    blake3_servil_core::initialize();
+    let ctx_str = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+    let key = context_key(ctx_str);
+    let mode = Mode::DeriveKeyWith(&key);
+
+    let official: &[(usize, &str)] = &[
+        (0, "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d"),
+        (64, "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e"),
+        (1024, "7356cd7720d5b66b6d0697eb3177d9f8d73a4a5c5e968896eb6a689684302706"),
+        (1025, "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb"),
+        (4097, "aca51029626b55fda7117b42a7c211f8c6e9ba4fe5b7a8ca922f34299500ead8"),
+        (16384, "160e18b5878cd0df1c3af85eb25a0db5344d43a6fbd7a8ef4ed98d0714c3f7e1"),
+    ];
+
+    for &(len, expected_hex) in official {
+        let input: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let d_oneshot = *convenience::hash_with(mode, &input).as_bytes();
+        assert_eq!(to_hex(&d_oneshot), expected_hex, "official derive_key mismatch at len={len}");
+
+        let mut inc = convenience::Hasher::new(mode, None);
+        for chunk in input.chunks(37) {
+            inc.update(chunk);
+        }
+        let d_inc = *inc.finalize().as_bytes();
+        assert_eq!(d_inc, d_oneshot, "incremental Hasher mismatch at len={len}");
+
+        let d_tree_core = *TreeHasher::new(mode).on_this_core().hash(&input).as_bytes();
+        let d_tree = *TreeHasher::new(mode).hash(&input).as_bytes();
+        assert_eq!(d_tree_core, d_oneshot, "TreeHasher::on_this_core mismatch at len={len}");
+        assert_eq!(d_tree, d_oneshot, "TreeHasher mismatch at len={len}");
+    }
+
+    for len in [1usize, 63, 65, 127, 128, 1023, 2048, 2049, 8193] {
+        let input: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let d_oneshot = *convenience::hash_with(mode, &input).as_bytes();
+        let mut inc = convenience::Hasher::new(mode, None);
+        for chunk in input.chunks(113) {
+            inc.update(chunk);
+        }
+        assert_eq!(*inc.finalize().as_bytes(), d_oneshot, "incremental mismatch at len={len}");
+        assert_eq!(*TreeHasher::new(mode).on_this_core().hash(&input).as_bytes(), d_oneshot, "TreeHasher::on_this_core mismatch at len={len}");
+        assert_eq!(*TreeHasher::new(mode).hash(&input).as_bytes(), d_oneshot, "TreeHasher mismatch at len={len}");
+    }
+}
+
+/// Audit C4 (#22): a carrying commit with an unmatched `bolt-gitlink` header (referencing no
+/// gitlink in its tree) MUST be rejected as `CommitmentStatus::Malformed`.
+#[test]
+fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
+    use git_bolt::chain::{CommitmentStatus, GitlinkMap, add_blake3_headers_to_commit, insert_bolt_headers, inspect_commit_chain};
+    use git_bolt::git::{GitRepo, ObjKind};
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!("git-bolt-c4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed", args);
+    };
+    run(&["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("f.txt"), "hello\n").unwrap();
+    run(&["add", "f.txt"]);
+    run(&["commit", "-q", "-m", "c1"]);
+
+    let mut repo = GitRepo::open(Some(&root)).unwrap();
+    let head = repo.rev_parse("HEAD").unwrap();
+    let carrying = add_blake3_headers_to_commit(&mut repo, &head).unwrap();
+    let (_, raw) = repo.read_object(&carrying).unwrap();
+    let parsed = parse_commit(raw.clone()).unwrap();
+    let git_bolt::chain::CommitClass::Carrying { expected_tree, expected_parents, .. } = parsed.class else {
+        panic!("expected carrying commit");
+    };
+    let mut bogus_gl = GitlinkMap::new();
+    bogus_gl.insert([0xab; 20], [0xcd; 32]);
+    let forged_bytes = insert_bolt_headers(&raw, &parsed.tree, &expected_tree, &expected_parents, &bogus_gl);
+    let forged_oid = repo.hash_object_write(ObjKind::Commit, &forged_bytes).unwrap();
+
+    let ctx = ContextKeys::new();
+    let rep = inspect_commit_chain(&mut repo, &ctx, &forged_oid, None, false, true).unwrap();
+    assert!(matches!(rep.status, CommitmentStatus::Malformed { .. }), "C4: unmatched bolt-gitlink must fail as Malformed, got {:?}", rep.status);
+
+    // Positive control: a valid `bolt-gitlink` nested inside a later sibling subtree (`z-dir/sub`)
+    // after an earlier sibling (`a-dir/file.txt`) completes MUST verify cleanly (proving the C4
+    // unmatched-gitlink check runs only after the root tree finishes, not on intermediate subtrees).
+    let sub_oid: [u8; 20] = [0x42; 20];
+    let sub_b3: [u8; 32] = [0x99; 32];
+    let blob_oid = repo.hash_object_write(ObjKind::Blob, b"sibling\n").unwrap();
+    let mut a_tree = Vec::new();
+    a_tree.extend_from_slice(b"100644 file.txt\0");
+    a_tree.extend_from_slice(&blob_oid);
+    let a_tree_oid = repo.hash_object_write(ObjKind::Tree, &a_tree).unwrap();
+    let mut z_tree = Vec::new();
+    z_tree.extend_from_slice(b"160000 sub\0");
+    z_tree.extend_from_slice(&sub_oid);
+    let z_tree_oid = repo.hash_object_write(ObjKind::Tree, &z_tree).unwrap();
+    let mut root_tree = Vec::new();
+    root_tree.extend_from_slice(b"40000 a-dir\0");
+    root_tree.extend_from_slice(&a_tree_oid);
+    root_tree.extend_from_slice(b"40000 z-dir\0");
+    root_tree.extend_from_slice(&z_tree_oid);
+    let root_tree_oid = repo.hash_object_write(ObjKind::Tree, &root_tree).unwrap();
+    let mut valid_gl = GitlinkMap::new();
+    valid_gl.insert(sub_oid, sub_b3);
+    let mut cache = git_bolt::chain::DigestCache::memory_only();
+    let valid_tree_dig = git_bolt::chain::compute_tree_digest(&mut repo, &ctx, &root_tree_oid, &valid_gl, &mut cache).unwrap();
+    let plain_nested = format!("tree {}\nauthor T <t@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\n\nnested gitlink\n", to_hex(&root_tree_oid));
+    let carrying_nested = insert_bolt_headers(plain_nested.as_bytes(), &root_tree_oid, &valid_tree_dig, &[], &valid_gl);
+    let nested_oid = repo.hash_object_write(ObjKind::Commit, &carrying_nested).unwrap();
+    let nested_rep = inspect_commit_chain(&mut repo, &ctx, &nested_oid, None, false, true).unwrap();
+    assert_eq!(nested_rep.status, CommitmentStatus::Verified, "C4: nested gitlink in later sibling must verify cleanly");
+    assert_eq!(nested_rep.submodules.asserted_blake3_gitlinks, 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

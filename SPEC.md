@@ -112,7 +112,11 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
 4. Copy every remaining header line (such as `author`, `committer`, `encoding`, `mergetag`, and any other custom headers) and its continuation lines unchanged, each followed by `\n`. Note: `mergetag` headers are not stripped; if a commit embeds a signed SHA-1 merge tag, that raw `mergetag` block remains part of the canonical commit bytes.
 5. Body and trailing newline:
    - If `body_bytes` is present (including empty `body_bytes = ""`), emit `\n` followed by `body_bytes` verbatim (preserving whether `body_bytes` ends with `\n` or not).
-   - If `body_bytes` is absent and at least one header line or parent line was emitted, strip the single trailing `\n`.
+   - If `body_bytes` is absent (no `\n\n` separator in `raw_commit`), `header_bytes.split('\n')` emits any trailing empty element as a blank line, and if at least one header line or parent line was emitted, strip the single trailing `\n` (`C3`).
+
+Note on tree mode classification (`C6`): exact octal mode `40000` is classified as a directory (`tree` object), exact octal mode `160000` is classified as a gitlink (submodule), and every other valid ASCII octal mode is hashed as a `blob` object (failing closed if the target object is not a blob).
+
+Note on `bolt-gitlink` headers (`C4`): every `bolt-gitlink` header on a carrying commit MUST match at least one `160000` gitlink entry in that commit's tree; unmatched `bolt-gitlink` headers are rejected as `malformed`.
 
 `b3_commit = BLAKE3_derive_key(CTX_COMMIT, canonical_commit_bytes)`
 
@@ -143,13 +147,13 @@ When inserting headers into a new local commit, git-bolt places them immediately
 Starting from a target object (peeling up to 64 annotated tag layers, validating each tag's declared target type against the target object's actual type before classifying non-commits, and rejecting cycles):
 
 1. Maintain a fresh, memory-only memoization map for blobs, plain trees, and commits for the duration of the operation.
-2. Perform a breadth-first walk from `tip`:
+2. Perform a post-order depth-first walk from `tip`:
    - For a carrying commit:
-     a. Compute `actual_tree` from the commit's `tree` object using the commit's `bolt-gitlink` map. If `actual_tree != expected_tree`, fail.
+     a. Compute `actual_tree` from the commit's `tree` object using the commit's `bolt-gitlink` map (rejecting unmatched `bolt-gitlink` entries as `malformed`). If `actual_tree != expected_tree`, fail.
      b. Compute and memoize `b3_commit` using `expected_tree` and `expected_parents`.
      c. If `allow_shallow` is true and the commit's SHA-1 appears in `.git/shallow`, stop walking its parents (recording that a shallow graft was reached).
      d. Otherwise, for each `(parent_sha1, expected_parent_b3)` pair, compute `actual_parent_b3` (which walks any plain ancestor history once if the parent is not carrying) and fail if `actual_parent_b3 != expected_parent_b3`. Enqueue `parent_sha1` if not yet visited.
-   - For a plain or stale commit: unless stopped at a permitted shallow graft, enqueue all `parent` commits to check whether any carrying commits exist deeper in history.
+   - For a plain or stale commit: read its tree object to report `legacy_sha1_gitlinks` submodule coverage, and unless stopped at a permitted shallow graft, enqueue all `parent` commits to check whether any carrying commits exist deeper in history.
 3. If an expected BLAKE3 tip digest was supplied (via `--expect` or a refname pin) or explicitly requested by the caller, compute `tip`'s `b3_commit` if not yet memoized and fail if it differs.
 
 **Raw objects required & verification coverage reporting (`#13`):**
@@ -167,7 +171,7 @@ In the `prepared` phase, Git passes lines of the form `<old_id> <new_id> <refnam
 Read `bolt.missing` verbatim from repository config (stripping only Git's trailing line terminator; surrounding whitespace is rejected). Default is `ignore`; valid values are `ignore`, `warn`, and `error`; any other value fails. For each update whose target is a non-zero object ID:
 
 1. Extract any optional digest pin from `<refname>` (§4).
-2. Define a local branch ref as `HEAD` or `refs/heads/*` in a non-bare repository. During `reference-transaction`, if the ref is a local branch with no digest pin and `bolt.missing == ignore`, skip verification so local commits do not re-walk history unnecessarily. (`git bolt fsck` verifies all refs, including local branches, in one pass.)
+2. Define a local/operational ref as `HEAD`, `*_HEAD`, `refs/heads/*`, `refs/stash`, `refs/notes/*`, `refs/bisect/*`, or `refs/replace/*` in a non-bare repository. During `reference-transaction`, if the ref is a local/operational ref with no digest pin, `bolt.missing == ignore`, and the peeled tip commit is `Plain`, skip verification so local plain commits do not re-walk history unnecessarily (carrying, stale, or malformed tips are still verified). (`git bolt fsck` verifies all refs, including local branches, in one pass.)
 3. Peel the target object to a commit. If peeling reports a non-commit target (`NotACommit`), fail if a digest pin is present and otherwise ignore. Any other peel error (such as a tag type mismatch, tag cycle, or missing object) MUST fail.
 4. Run chain verification (§3.2) with `allow_shallow = true`.
 5. If the peeled tip commit is not a carrying commit and the ref is NOT a local branch (that is, any remote-tracking ref `refs/remotes/*`, tag `refs/tags/*`, or any ref in a bare repository):

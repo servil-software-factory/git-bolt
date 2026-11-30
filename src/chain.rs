@@ -4,8 +4,8 @@
 //! [`crate::canonical`], keeping all digest memoization strictly in memory for a single run.
 
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD, build_canonical_commit,
-    encode_canonical_tree, has_gpgsig_header, split_header_body,
+    B3Digest, CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, HEADER_ALGO_TOKEN, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
+    build_canonical_commit, encode_canonical_tree, has_gpgsig_header, split_header_body,
 };
 use crate::git::{GitRepo, ObjKind, Oid, StoreError, StoreErrorKind, TreeEntry, parse_commit_tree_and_parents, parse_git_tree, parse_tag_target};
 use crate::hex::{decode_lower_hex, to_hex};
@@ -154,6 +154,15 @@ fn validate_unknown_algo_token(rest: &[u8], header_name: &str, unknown: &mut BTr
     Ok(())
 }
 
+fn strip_blake3_token(rest: &[u8]) -> Option<&[u8]> {
+    let after = rest.strip_prefix(HEADER_ALGO_TOKEN.as_bytes())?;
+    after.strip_prefix(b" ")
+}
+
+fn is_bare_blake3_token(rest: &[u8]) -> bool {
+    rest == HEADER_ALGO_TOKEN.as_bytes()
+}
+
 /// Parse a raw commit object's `tree`, `parent`, `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers.
 pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
     let (tree, parents) = parse_commit_tree_and_parents(&raw).map_err(ChainError::malformed)?;
@@ -169,7 +178,7 @@ pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
             continue;
         }
         if let Some(rest) = line.strip_prefix(HEADER_TREE_PREFIX) {
-            if let Some(args) = rest.strip_prefix(b"blake3 ") {
+            if let Some(args) = strip_blake3_token(rest) {
                 let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed("non-UTF-8 bolt-tree header"))?;
                 let mut it = s.split(' ');
                 let (Some(tree_hex), Some(dig_hex), None) = (it.next(), it.next(), it.next()) else {
@@ -181,26 +190,26 @@ pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
                 let claim_tree = decode_lower_hex::<20>(tree_hex).map_err(|e| ChainError::malformed(format!("bad bolt-tree id: {e}")))?;
                 let claim_dig = decode_lower_hex::<32>(dig_hex).map_err(|e| ChainError::malformed(format!("bad bolt-tree digest: {e}")))?;
                 tree_claim = Some((claim_tree, claim_dig));
-            } else if rest == b"blake3" {
+            } else if is_bare_blake3_token(rest) {
                 return Err(ChainError::malformed("malformed bolt-tree blake3 header: missing arguments"));
             } else {
                 validate_unknown_algo_token(rest, "bolt-tree", &mut unknown_algos)?;
             }
         } else if let Some(rest) = line.strip_prefix(HEADER_PARENT_PREFIX) {
-            if let Some(args) = rest.strip_prefix(b"blake3 ") {
+            if let Some(args) = strip_blake3_token(rest) {
                 let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed("non-UTF-8 bolt-parent header"))?;
                 if s.contains(' ') {
                     return Err(ChainError::malformed(format!("malformed bolt-parent blake3 header: {s:?}")));
                 }
                 let claim_dig = decode_lower_hex::<32>(s).map_err(|e| ChainError::malformed(format!("bad bolt-parent digest: {e}")))?;
                 parent_claims.push(claim_dig);
-            } else if rest == b"blake3" {
+            } else if is_bare_blake3_token(rest) {
                 return Err(ChainError::malformed("malformed bolt-parent blake3 header: missing digest"));
             } else {
                 validate_unknown_algo_token(rest, "bolt-parent", &mut unknown_algos)?;
             }
         } else if let Some(rest) = line.strip_prefix(HEADER_GITLINK_PREFIX) {
-            if let Some(args) = rest.strip_prefix(b"blake3 ") {
+            if let Some(args) = strip_blake3_token(rest) {
                 let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed("non-UTF-8 bolt-gitlink header"))?;
                 let mut it = s.split(' ');
                 let (Some(sha1_hex), Some(b3_hex), None) = (it.next(), it.next(), it.next()) else {
@@ -213,7 +222,7 @@ pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
                 {
                     return Err(ChainError::malformed("conflicting duplicate bolt-gitlink headers"));
                 }
-            } else if rest == b"blake3" {
+            } else if is_bare_blake3_token(rest) {
                 return Err(ChainError::malformed("malformed bolt-gitlink blake3 header: missing arguments"));
             } else {
                 validate_unknown_algo_token(rest, "bolt-gitlink", &mut unknown_algos)?;
@@ -420,6 +429,7 @@ fn compute_tree_digest_with_coverage(
     let mut active = HashSet::new();
     active.insert(*root_oid);
     let mut local_trees: HashMap<Oid, (B3Digest, usize, usize, usize)> = HashMap::new();
+    let mut matched_gitlinks: HashSet<Oid> = HashSet::new();
 
     loop {
         let cur_depth = stack.len();
@@ -429,6 +439,7 @@ fn compute_tree_digest_with_coverage(
                 let target = match gitlinks.get(&e.oid) {
                     Some(&b3) => {
                         top.asserted_gl += 1;
+                        matched_gitlinks.insert(e.oid);
                         GitlinkTarget::Blake3(b3)
                     }
                     None => {
@@ -480,6 +491,11 @@ fn compute_tree_digest_with_coverage(
                 parent.asserted_gl += done.asserted_gl;
                 parent.canon.last_mut().unwrap().target = CanonicalTreeTarget::Tree(dig);
             } else {
+                // Audit C4: Reject any `bolt-gitlink` header that matches no gitlink entry in the
+                // commit's tree so unmatched headers cannot be attached as malleable no-ops.
+                if matched_gitlinks.len() != gitlinks.len() {
+                    return Err(ChainError::malformed("unmatched bolt-gitlink header(s) not present in commit tree"));
+                }
                 return Ok((
                     dig,
                     SubmoduleCoverage { legacy_sha1_gitlinks: done.legacy_gl, asserted_blake3_gitlinks: done.asserted_gl, verified_submodules: 0 },
