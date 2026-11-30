@@ -15,18 +15,19 @@ If you find a security issue, please open a private advisory through GitHub's se
 
 ### What git-bolt stops
 
-- Transparent default mode (`bolt.missing = ignore`) or `warn`: whenever a commit carries `bolt-*` headers, git-bolt recomputes the 256-bit BLAKE3 hashes of its tree, blobs, and parent commits and aborts the fetch on any mismatch. Even if a host compromise or SHA-1 collision occurs long after commits were written, any carrying commit already in history locks its tree and entire ancestor chain under BLAKE3 and exposes retroactive tampering immediately.
-- Strict mode (`bolt.missing = error`, see [ADVANCED.md](ADVANCED.md)): in addition to the above, any incoming remote branch whose tip lacks verified `bolt-*` headers — or any incoming tag pointing to such a commit — is rejected before refs update.
-- Explicit pins (`+blake3-<64-hex>` in a ref name or `--expect <64-hex>` in `git bolt check`, see [ADVANCED.md](ADVANCED.md)): any mismatch between that pinned commit ID and the verified commit chain is rejected regardless of `bolt.missing`.
+- **Collision detection below an authentic carrying commit** (`bolt.missing = ignore` or `warn`): whenever a verifier already holds an authentic carrying commit (or verifies a tip against an out-of-band BLAKE3 pin), git-bolt recomputes the 256-bit BLAKE3 hashes of its tree, blobs, and parent commits and aborts on any mismatch, exposing retroactive SHA-1-colliding swaps of any blob, tree, or ancestor beneath that anchor.
+- **Explicit pins (`+blake3-<64-hex>` in a ref name or `--expect <64-hex>` in `git bolt check --no-shallow`):** any mismatch between that pinned commit ID and the verified commit chain is rejected fail-closed regardless of `bolt.missing`.
+- **Header-coverage policy (`bolt.missing = error`, see [ADVANCED.md](ADVANCED.md)):** rejects incoming remote branch tips and tags lacking verified `bolt-*` headers. This is a **coverage and hygiene policy** ensuring tips stay stamped — not an authentication boundary against a malicious mirror (which can compute valid headers over arbitrary content).
 
 ### What git-bolt does NOT stop
 
-- Stripped headers under `ignore` or `warn`: until a repository sets `bolt.missing = error`, a malicious mirror can strip `bolt-*` headers from a new branch tip and serve a headerless commit without triggering an error.
+- **Unpinned tip substitution:** `bolt-*` headers are unauthenticated. Without an out-of-band BLAKE3 pin (`+blake3-<64-hex>` or `--expect <64-hex>`) or an honest carrying descendant already held locally, an attacker with chosen-prefix SHA-1 collisions (or a malicious mirror) can serve a different commit carrying self-consistent `bolt-*` headers, even under `bolt.missing = error`.
+- **Fetch paths without ref updates:** objects arriving without triggering `reference-transaction` (e.g., `git pull <url> <branch>`, `FETCH_HEAD`, bundles, `git am`) are not checked until a later `git bolt check` or `git bolt fsck`.
 - Externally signed commits and annotated tags: commits carrying `gpgsig` or `gpgsig-sha256` headers are not modified by git-bolt hooks, so teams signing every commit with GPG or SSH receive no `bolt-*` header coverage. Annotated tags never carry `bolt-*` headers (only their target commits are checked).
 - Commits created on a forge web UI or by bots without git-bolt: these carry no headers and are rejected under `bolt.missing = error`.
-- Server-side enforcement: verification happens only on client machines running git-bolt. GitHub and other stock Git hosts perform no BLAKE3 checks.
+- Server-side enforcement: verification happens only on client machines running git-bolt (unless enforced separately via CI / org rulesets or `git-bolt-app`).
 - Unmigrated submodules: gitlinks without a locally checked-out, verified BLAKE3 submodule commit embed a legacy 20-byte SHA-1 commit ID (`0x01`), so a SHA-1 collision inside an unmigrated submodule is not detected.
-- Compromised local host, malicious `.git/config` hooks, or compromised `git` binary.
+- Compromised local host, `GIT_BOLT_SKIP_HOOK=1`, malicious `.git/config` hooks, or compromised `git` binary.
 
 ## Hardening in Git subprocess calls
 

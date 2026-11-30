@@ -1,6 +1,6 @@
 //! `git-bolt` — transparent BLAKE3 integrity overlay for stock Git (pre-1.0 experimental).
 //!
-//! Architecture (five small, single-responsibility modules):
+//! Architecture (six small, single-responsibility modules: five library modules + `main.rs` CLI):
 //! - [`hex`]: strict lowercase hex codecs and optional `+blake3-<64>` refname pin parsing.
 //! - [`canonical`]: SHA-1-free, signature-free canonical byte encodings for blobs, trees, and commits.
 //! - [`git`]: hardened `git` subprocess and `cat-file --batch-command` framing.

@@ -8,15 +8,17 @@ When a team wants stronger guarantees later — or eventually wants to drop SHA-
 
 ## 1. Measuring coverage and enforcing `bolt-*` headers
 
-In default mode (`bolt.missing = ignore`), commits without `bolt-*` headers pass silently so teammates without git-bolt are never blocked. The remaining gap in that mode is that an attacker controlling a Git mirror could strip `bolt-*` headers from a newly pushed branch tip and serve a plain commit instead.
+In default mode (`bolt.missing = ignore`), commits without `bolt-*` headers pass silently so teammates without git-bolt are never blocked.
 
-Once contributors and automation on a repository have installed git-bolt, you can close that gap in two steps:
+Once contributors and automation on a repository have installed git-bolt, you can enforce header coverage on incoming remote/tag tips as a **coverage and hygiene policy** in two steps:
 
 ```sh
 git bolt coverage                    # count ref tips carrying BLAKE3 headers
 git bolt policy --missing warn       # warn on incoming remote/tag refs lacking headers
 git bolt policy --missing error      # reject incoming remote/tag refs lacking headers
 ```
+
+Note: `bolt.missing = error` is a **coverage policy, not an authentication boundary**. Because `bolt-*` headers are unauthenticated, a malicious mirror that can strip headers can equally recompute self-consistent headers over arbitrary content. To prevent tip substitution by a mirror you do not rely on, use digest-bound ref names (`+blake3-<64-hex>`) or `--expect <64-hex>` obtained over an authenticated channel (section 3 below).
 
 `git bolt policy` writes `bolt.missing` to repository config by default (`--local`), or pass `--global`.
 
@@ -32,10 +34,14 @@ You can compute a commit's canonical 64-hex BLAKE3 ID and verify any revision ag
 
 ```sh
 git bolt id [<rev>]                                        # print canonical 64-hex BLAKE3 commit ID
-git bolt check [<rev>] [--expect <64-hex>] [--no-shallow]  # verify BLAKE3 chain (optional pin / full history)
+git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]
+git bolt fsck [--no-shallow]                               # verify all refs in the repository
 ```
 
-`--no-shallow` fails if verification encounters any commit listed in `.git/shallow` whose parent history is truncated.
+- `--strict` requires the target commit itself to have `CommitmentStatus::Verified` (failing on `absent`, `stale`, or `unsupported` commits, and when combined with `--verify-submodules`, failing if any asserted BLAKE3 gitlink remains unverified).
+- `--no-shallow` fails if verification encounters any commit listed in `.git/shallow` whose parent history is truncated.
+- `--verify-submodules` independently verifies locally checked-out submodules referenced by `bolt-gitlink` headers.
+- `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage.
 
 ## 3. Bound identifiers
 

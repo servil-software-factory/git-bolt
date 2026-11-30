@@ -8,8 +8,8 @@ Following the Servil Software Factory manual, every protection layer below is st
 
 `Cargo.lock` contains three entries total:
 
-- `git-bolt` (this crate, ~1,830 lines of shipped Rust across six focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `chain.rs`, `hooks.rs`, and `main.rs`)
-- `blake3-servil-core = "=0.11.0"` (the only direct runtime dependency, providing single-threaded BLAKE3 hashing)
+- `git-bolt` (this crate, ~2,930 lines of shipped Rust across six focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `chain.rs`, `hooks.rs`, and `main.rs`)
+- `blake3-servil-core = "=0.12.0"` (the only direct runtime dependency, providing single-threaded BLAKE3 hashing)
 - `blake3-servil-version` (a small version-constant crate depended on by `blake3-servil-core`)
 
 `git-bolt` links no SHA-1 library, no compression library, and no signature library.
