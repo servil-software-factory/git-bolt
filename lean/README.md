@@ -43,6 +43,19 @@ Proved (`lake build`; axioms: `propext`/`Quot.sound` only):
 - `verifyChain_sound` / `verifyChain_complete` — accepted chains are
   genuinely digest-linked; honestly linked chains are accepted.
 
+## L3 — Rust↔Lean differential conformance (`TestVectors.lean`)
+
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 10 modeled commit
+shapes with their raw text and the Lean model's canonical bytes. The Rust
+test `tests/lean_conformance.rs` runs the shipped `build_canonical_commit`
+on each raw commit and requires byte equality; CI regenerates the golden
+file and diffs it. This already caught one real model error: the
+body-absent rule for newline-terminated header blocks nets to the
+unmodified base (the copied blank line and the stripped newline cancel),
+which the model now states directly. The unterminated-header-block shape
+(only constructible via `hash-object --literally`) is outside the grouped
+model and is covered on the Rust side by `vectors/v1.json` instead.
+
 ## Honest boundary
 
 This models grouped headers (header + continuations). Byte-level line

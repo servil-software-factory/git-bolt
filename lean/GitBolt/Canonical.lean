@@ -46,12 +46,19 @@ def renderHeaders (hs : List Header) : String :=
 present-but-empty body, and the two are deliberately distinct (SPEC §2.3.5). -/
 def canonicalCommit (treeLine : String) (parentLines : List String)
     (hs : List Header) (body : Option String) : String :=
-  "tree " ++ treeLine ++ "\n"
+  let base := "tree " ++ treeLine ++ "\n"
     ++ String.join (parentLines.map (fun p => "parent " ++ p ++ "\n"))
     ++ renderHeaders hs
-    ++ match body with
-       | some b => "\n" ++ b
-       | none => ""
+  match body with
+  | some b => base ++ "\n" ++ b
+  | none =>
+    -- Shipped rule (SPEC §2.3 step 5) for a newline-terminated header block
+    -- (the only shape Git itself produces): the split yields a final empty
+    -- line that is copied as one blank line, and exactly one trailing
+    -- newline is then stripped — the two cancel, leaving `base`. The
+    -- unterminated-header-block shape (only constructible via
+    -- `hash-object --literally`) is outside this grouped model.
+    base
 
 /-- Stripping is idempotent: keeping already-kept headers changes nothing. -/
 theorem keepHeaders_idempotent (hs : List Header) :
