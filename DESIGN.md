@@ -61,3 +61,16 @@ The trade-off is equally clear: `git-bolt` is an overlay, not an upstream Git fo
 - Annotated tag objects are never modified, because `git -c fsck.extraHeaderEntry=error fsck` rejects custom headers on tags. Instead, annotated tags are peeled (up to depth 64, checking each declared target type and rejecting cycles) to verify the target commit.
 - Commits with pre-existing `gpgsig` or `gpgsig-sha256` headers are left untouched so GPG, SSH, and X.509 signatures remain valid.
 - Repeating `<tree_sha1>` inside `bolt-tree blake3 <tree_sha1> <b3_tree>` lets verifiers tell a stale header (for example, from a `git commit --amend` run while the hook was disabled) apart from a tampered tree.
+
+## Frozen decisions for 1.0 (`git-bolt-blake3-v1`)
+
+Recorded at the 1.0 design freeze. Changing any of these after 1.0 requires a new profile identifier, not a silent reinterpretation:
+
+1. **Profile and headers.** The profile is `git-bolt-blake3-v1` (header token `blake3`). `bolt-tree`/`bolt-parent`/`bolt-gitlink` header grammar is as in `SPEC.md`; headers with any other algorithm token make the commit `Unsupported` under v1 — never partially verified.
+2. **Canonical encodings.** Blob/tree/commit canonical bytes are exactly `SPEC.md` §2 (domain-separated `derive_key` contexts for file/directory/commit). Two different object graphs must never share canonical bytes; one graph must never yield two digests.
+3. **Gitlink matching (C4).** Every `bolt-gitlink` header must match a gitlink entry in the commit's *root* tree; the check runs once, after the root tree is fully walked (never at intermediate subtrees). Unmatched headers are `Malformed`. Canonical tree entries keep the `0x01` (legacy SHA-1) vs `0x02` (asserted BLAKE3) tag distinction.
+4. **Shallow semantics (I1).** `.git/shallow` grafts bound only the ancestry of plain tips verified without an expected digest; a graft never swallows a missing blob/tree/object, and `--no-shallow` refuses shallow histories outright.
+5. **`bolt.missing` default.** Default is `ignore` (transparent adoption: plain commits never block local work). `error` is an opt-in coverage/hygiene policy for incoming tips — explicitly *not* an authentication boundary; authenticity comes only from out-of-band pins (`+blake3-<64-hex>` ref names or `--expect`).
+6. **SHA-256 repositories.** v1 operates on SHA-1 object-format repositories only; `extensions.objectFormat = sha256` repositories are refused at open (`src/git.rs`), never reinterpreted.
+7. **`git-signet` boundary.** `signet-*` headers are stripped from canonical bytes exactly like signature headers; signer identity is a separate layer (`SPEC.md` §5) and no part of v1 commitments.
+8. **Outcome determinism.** A verification outcome is a function of the stored objects, the shallow set, and the expected digest alone — never of walk order, caching, or session state.
