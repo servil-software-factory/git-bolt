@@ -10,10 +10,7 @@ use git_bolt::hex::decode_lower_hex;
 use std::fs;
 
 fn unescape(s: &str) -> Vec<u8> {
-    let inner = s
-        .strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .expect("quoted string");
+    let inner = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')).expect("quoted string");
     let mut out = Vec::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -35,8 +32,7 @@ fn unescape(s: &str) -> Vec<u8> {
 #[test]
 fn lean_model_canonical_bytes_match_rust() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/lean/test-vectors.txt");
-    let text = fs::read_to_string(path)
-        .expect("lean/test-vectors.txt (generate: cd lean && lake env lean --run TestVectors.lean > test-vectors.txt)");
+    let text = fs::read_to_string(path).expect("lean/test-vectors.txt (generate: cd lean && lake env lean --run TestVectors.lean > test-vectors.txt)");
     let mut cases = 0usize;
     let mut id = String::new();
     let mut tree = [0u8; 32];
@@ -48,22 +44,13 @@ fn lean_model_canonical_bytes_match_rust() {
         } else if let Some(rest) = line.strip_prefix("TREE ") {
             tree = decode_lower_hex::<32>(rest).unwrap();
         } else if let Some(rest) = line.strip_prefix("PARENTS ") {
-            parents = if rest == "-" {
-                Vec::new()
-            } else {
-                rest.split(',')
-                    .map(|h| decode_lower_hex::<32>(h).unwrap())
-                    .collect()
-            };
+            parents = if rest == "-" { Vec::new() } else { rest.split(',').map(|h| decode_lower_hex::<32>(h).unwrap()).collect() };
         } else if let Some(rest) = line.strip_prefix("RAW ") {
             raw = unescape(rest);
         } else if let Some(rest) = line.strip_prefix("EXPECTED ") {
             let expected = unescape(rest);
             let actual = build_canonical_commit(&tree, &parents, &raw);
-            assert_eq!(
-                actual, expected,
-                "L3 case {id}: Lean model and Rust build_canonical_commit disagree"
-            );
+            assert_eq!(actual, expected, "L3 case {id}: Lean model and Rust build_canonical_commit disagree");
             cases += 1;
         }
     }
