@@ -106,6 +106,27 @@ install_cargo_vet() {
   "$DEST/cargo-vet" --version
 }
 
+install_elan() {
+  ver=4.5.0
+  case "$(uname -sm)" in
+    "Linux x86_64")
+      asset=elan-x86_64-unknown-linux-gnu.tar.gz
+      sha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+      b3=a3c5b7f50adb30d2450ef2d50eff3984b98e6d102c57ea1e0d16b3d3dc425a90
+      ;;
+    *) echo "ci-tools: no elan binary named for $(uname -sm)" >&2; exit 1 ;;
+  esac
+  archive="$tmp/$asset"
+  curl --proto '=https' --tlsv1.2 -sSfL -o "$archive" \
+    "https://github.com/leanprover/elan/releases/download/v${ver}/${asset}"
+  verify_sha256 "$sha" "$archive"
+  verify_blake3 "$b3" "$archive"
+  mkdir -p "$DEST"
+  tar -xzf "$archive" -C "$tmp" elan-init
+  install -m 755 "$tmp/elan-init" "$DEST/elan-init"
+  "$DEST/elan-init" --version
+}
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -114,6 +135,7 @@ for tool in "$@"; do
     nextest) install_nextest ;;
     cargo-deny) install_cargo_deny ;;
     cargo-vet) install_cargo_vet ;;
-    *) echo "ci-tools: unknown tool $tool (nextest, cargo-deny, cargo-vet)" >&2; exit 2 ;;
+    elan) install_elan ;;
+    *) echo "ci-tools: unknown tool $tool (nextest, cargo-deny, cargo-vet, elan)" >&2; exit 2 ;;
   esac
 done
