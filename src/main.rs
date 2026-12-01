@@ -10,7 +10,7 @@ use std::env;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-git-bolt — transparent BLAKE3 integrity overlay for Git (pre-1.0 experimental)
+git-bolt — transparent BLAKE3 integrity overlay for Git
 
 Commands:
   git bolt enable [--global | --local]           install native Git hooks (default: --global)
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(&args[1..]),
         "-V" | "--version" | "version" => {
-            println!("git-bolt {} (pre-1.0 experimental)", env!("CARGO_PKG_VERSION"));
+            println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         other => Err(format!("unknown subcommand {other:?}\n\n{USAGE}")),

@@ -1,9 +1,28 @@
 # Changelog
 
 All notable changes to `git-bolt` are documented in this file.
-Until `1.0.0`, `Cargo.toml` carries the pre-release version `0.5.0` and no crates.io release or Git release tag has been published yet.
 
-## Unreleased
+## 1.0.0 — 2026-12-01
+
+First crates.io release and first Git release tag (`v1.0.0+blake3-<64-hex>`, digest-bound).
+Promoted to **Official** under the Servil Software Factory promotion checklist:
+
+- **Design frozen:** the `git-bolt-blake3-v1` profile, canonical encodings, gitlink matching,
+  shallow semantics, `bolt.missing` default, SHA-256 refusal, and git-signet boundary are
+  recorded as frozen decisions in `DESIGN.md`; any change requires a new profile identifier.
+- **Audit rounds closed:** the Fable 5.2 audit backlog (#21-#24), the C9 conformance-vector
+  expansion (14 positive + 6 reject vectors), and a fresh cross-family audit round (#41)
+  with confirmed items fixed (truncated-pin rejection, Git-env scrubbing) are all landed.
+- **Parser fuzzing:** deterministic mutation fuzzing (20k seeded cases) covers every public
+  parser in CI; all parsers fail closed without panicking.
+- **Formal verification:** Lean 4 proofs of the canonical/commitment core (L1 canonical
+  invariance, L2 commitment binding and chain soundness under an explicit BLAKE3
+  collision-resistance assumption) plus L3 Rust↔Lean differential conformance, all built
+  in CI with a pinned toolchain.
+- **Landing integrity:** multi-commit carrying PRs are landed by fast-forward replay only
+  (GitHub rebase-merge rewrites committer timestamps and breaks `bolt-parent` chains, #36).
+
+## Pre-1.0 (0.5.0, unpublished)
 
 ### Added
 - **Normative commitment specification & standalone conformance vectors (`#11`, `#14`):**

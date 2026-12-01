@@ -1,4 +1,4 @@
-//! `git-bolt` — transparent BLAKE3 integrity overlay for stock Git (pre-1.0 experimental).
+//! `git-bolt` — transparent BLAKE3 integrity overlay for stock Git.
 //!
 //! Architecture (six small, single-responsibility modules: five library modules + `main.rs` CLI):
 //! - [`hex`]: strict lowercase hex codecs and optional `+blake3-<64>` refname pin parsing.

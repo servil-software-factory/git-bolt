@@ -38,7 +38,7 @@ Run by `tools/land.py` and CI (not by `cargo build`). It strips comments, string
 
 ## Hazards, protections, and limits
 
-| Hazard | Protection in 0.5.0 | What remains outside it |
+| Hazard | Protection in 1.0.0 | What remains outside it |
 |---|---|---|
 | Repository redirects `git cat-file` via replace refs or lazy promisor fetches | Every Git subprocess sets `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. | Malicious `.git/config` hooks or a compromised `git` binary on `PATH` are outside scope. |
 | Poisoned on-disk digest cache | Verification uses a fresh, memory-only map per run and never reads cached digests from disk. | Costs extra hashing time on every hook invocation (~61 ms on a 50-commit repo, ~108 ms on a 64 MiB repo). |
