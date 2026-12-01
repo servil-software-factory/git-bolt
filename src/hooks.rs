@@ -537,10 +537,13 @@ pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result
             }
         }
     }
-    if carrying_tips == 0 {
-        Ok(format!("git-bolt fsck: {checked} ref(s) checked (0 carrying BLAKE3 headers — no BLAKE3 commitments verified)."))
+    let carrying_commits = session.verified_carrying_commits();
+    if carrying_commits == 0 {
+        Ok(format!("git-bolt fsck: {checked} ref(s) checked (0 carrying tips, 0 carrying commits — no BLAKE3 commitments verified)."))
+    } else if carrying_tips == 0 {
+        Ok(format!("git-bolt fsck: {checked} ref(s) checked (0 carrying tips; {carrying_commits} carrying commit(s) verified in history)."))
     } else {
-        Ok(format!("git-bolt fsck: {checked} ref(s) checked ({carrying_tips} carrying BLAKE3 headers verified)."))
+        Ok(format!("git-bolt fsck: {checked} ref(s) checked ({carrying_tips} carrying tip(s); {carrying_commits} carrying commit(s) verified)."))
     }
 }
 

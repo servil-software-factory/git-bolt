@@ -146,7 +146,7 @@ fn overlay_hooks_policy_and_tamper_detection() {
     // Stock `git fsck --strict` and `git bolt fsck` both pass cleanly.
     run_git_ok(&repo_dir, &home, &["fsck", "--strict"]);
     let fsck_out = run_bolt_ok(&repo_dir, &home, &["fsck"]);
-    assert!(fsck_out.contains("1 carrying BLAKE3 headers verified"));
+    assert!(fsck_out.contains("1 carrying tip(s); 2 carrying commit(s) verified"), "unexpected fsck output: {fsck_out}");
 
     // Coverage and check with ordinary branch names.
     let cov = run_bolt_ok(&repo_dir, &home, &["coverage"]);
@@ -609,7 +609,7 @@ fn shared_session_fsck_coverage_truncation_work_tree_and_strict_local_ops() {
     // M5/#6: fsck_repo with shared VerifySession passes cleanly across all 15 refs,
     // and MUST STILL fail closed if a tampered branch is added!
     let fsck_ok = fsck_repo(&mut repo).unwrap();
-    assert!(fsck_ok.contains("15 ref(s) checked (0 carrying BLAKE3 headers"), "unexpected fsck output: {fsck_ok}");
+    assert!(fsck_ok.contains("15 ref(s) checked (0 carrying tips, 0 carrying commits — no BLAKE3 commitments verified)"), "unexpected fsck output: {fsck_ok}");
 
     let head_oid = repo.rev_parse("HEAD").unwrap();
     let (_, raw_head) = repo.read_object(&head_oid).unwrap();
@@ -641,6 +641,54 @@ fn shared_session_fsck_coverage_truncation_work_tree_and_strict_local_ops() {
         verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/stash".into(), target: RefTarget::Object(tampered_oid) }]).is_err(),
         "tampered commit on refs/stash must STILL fail closed"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fsck_counts_carrying_ancestors_under_plain_tips() {
+    let root = temp_dir("fsck-plain-tips");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+
+    // Plain base commit on main.
+    fs::write(repo_dir.join("base.txt"), b"base\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "base.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "plain base"]);
+
+    // Two carrying commits on a feature branch (stamped directly via add_blake3_headers_to_commit).
+    run_git_ok(&repo_dir, &home, &["checkout", "-b", "feature"]);
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    for (name, body) in [("f1.txt", b"one\n"), ("f2.txt", b"two\n")] {
+        fs::write(repo_dir.join(name), body).unwrap();
+        run_git_ok(&repo_dir, &home, &["add", name]);
+        run_git_ok(&repo_dir, &home, &["commit", "-m", name]);
+        let oid = repo.rev_parse("HEAD").unwrap();
+        let stamped = add_blake3_headers_to_commit(&mut repo, &oid).unwrap();
+        run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/feature", &to_hex(&stamped)]);
+    }
+
+    // Merge feature into main as a plain GitHub-style merge commit and delete the feature ref so
+    // EVERY remaining ref tip is plain while 2 carrying commits live in verified ancestry (#53).
+    run_git_ok(&repo_dir, &home, &["checkout", "main"]);
+    run_git_ok(&repo_dir, &home, &["merge", "--no-ff", "feature", "-m", "plain merge"]);
+    run_git_ok(&repo_dir, &home, &["branch", "-D", "feature"]);
+    // Add a second plain ref sharing the same carrying ancestors to check deduplication.
+    fs::write(repo_dir.join("extra.txt"), b"extra\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["checkout", "-b", "other"]);
+    run_git_ok(&repo_dir, &home, &["add", "extra.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "plain tip on other"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let out = fsck_repo(&mut repo).expect("fsck must succeed with carrying ancestors under plain tips");
+    assert!(!out.contains("no BLAKE3 commitments verified"), "fsck falsely claimed zero commitments verified: {out}");
+    assert!(out.contains("2 ref(s) checked (0 carrying tips; 2 carrying commit(s) verified in history)"), "unexpected fsck summary: {out}");
 
     let _ = fs::remove_dir_all(&root);
 }

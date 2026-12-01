@@ -714,6 +714,11 @@ impl VerifySession {
     pub fn new(allow_shallow: bool) -> Self {
         Self { cache: DigestCache::memory_only(), verified: HashMap::new(), allow_shallow }
     }
+
+    /// Count distinct carrying commits whose BLAKE3 headers passed verification in this session.
+    pub fn verified_carrying_commits(&self) -> usize {
+        self.verified.values().filter(|info| info.status == CommitmentStatus::Verified).count()
+    }
 }
 
 fn ancestry_from_grafts(grafts: &BTreeSet<Oid>) -> AncestryCoverage {
