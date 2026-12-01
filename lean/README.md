@@ -27,6 +27,22 @@ changes an entry's canonical bytes (the `0x01`/`0x02` tag byte), hence
 changes `b3_tree`/`b3_commit` (SPEC §5.1; contrast commit overlay headers,
 which provably do not).
 
+## L2 — commitment binding & chain soundness (`GitBolt/Chain.lean`)
+
+Token-level model of commit digests and chain verification (byte rendering
+assumed injective; L1 covers how the kept remainder is produced). BLAKE3 is
+an abstract `hash`; all results are conditional on the explicit
+collision-resistance assumption `Function.Injective hash` (SPEC §0.2).
+Proved (`lake build`; axioms: `propext`/`Quot.sound` only):
+
+- `canonTokens_injective` — the canonical token encoding is injective.
+- `digest_eq_iff_components` — under collision resistance, equal
+  `b3_commit` digests hold *iff* tree digest, ordered parent digests, and
+  kept remainder are all equal: nothing in a commit can be substituted
+  without changing its digest (SPEC §5.1).
+- `verifyChain_sound` / `verifyChain_complete` — accepted chains are
+  genuinely digest-linked; honestly linked chains are accepted.
+
 ## Honest boundary
 
 This models grouped headers (header + continuations). Byte-level line
