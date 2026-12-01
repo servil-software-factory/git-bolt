@@ -42,7 +42,7 @@ git bolt fsck [--no-shallow]                               # verify all refs in 
 - `--no-shallow` fails if verification encounters any commit listed in `.git/shallow` whose parent history is truncated.
 - `--verify-submodules` independently verifies locally checked-out submodules referenced by `bolt-gitlink` headers.
 - `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage.
-- `git bolt id` only *computes* an ID: the output is meaningful solely when compared against an expectation obtained through a channel you rely on (a `+blake3-` pin, `--expect`, or a release note). An ID printed for a plain or unsupported commit vouches for nothing by itself.
+- `git bolt id` only *computes* an ID: the output is meaningful solely when compared against an expectation obtained through a channel you can verify (a `+blake3-` pin, `--expect`, or a release note). An ID printed for a plain or unsupported commit attests to nothing by itself.
 - Hook limitation: `post-commit` stamps the commit synchronously inside `git commit`. An external process rewriting refs concurrently with a commit is outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
 
 ## 3. Bound identifiers

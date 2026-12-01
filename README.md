@@ -13,7 +13,7 @@ Status: experimental, version 0.5.0, unsupported. Written mostly by AI agents un
 
 Suppose three engineers work on a repository hosted on GitHub.
 
-Monday — Maya installs git-bolt on her own:
+### Monday — Maya installs git-bolt on her own
 
 ```sh
 git bolt enable
@@ -21,11 +21,11 @@ git bolt enable
 
 Nobody else on the team has installed it or even heard of it. Maya changes nothing about how she works: she keeps running plain `git add`, `git commit`, `git merge`, and `git push` to `main`, with ordinary branch and tag names. When she creates an unsigned commit, git-bolt quietly attaches `bolt-tree` and `bolt-parent` headers holding 256-bit BLAKE3 hashes of the commit's files, directories, and parent chain. Stock Git preserves and ignores these extra headers.
 
-Tuesday — Sam pulls Maya's code without installing anything:
+### Tuesday — Sam pulls Maya's code without installing anything
 
 Sam runs plain `git pull`, reviews Maya's pull request on GitHub, pushes his own commits, and merges. He sees zero errors, zero warnings, and zero workflow changes.
 
-Wednesday — Dana installs git-bolt:
+### Wednesday — Dana installs git-bolt
 
 ```sh
 git bolt enable
@@ -33,7 +33,7 @@ git bolt enable
 
 Nothing changes in the repository, yet the moment Dana runs `git fetch`, git-bolt automatically checks every commit Maya wrote since Monday — hashing every file, subtree, and parent link with BLAKE3. Sam's plain commits pass silently under the default policy, so Dana is never blocked by teammates who have not installed git-bolt yet. When Dana pushes her own commits, Maya's next `git fetch` checks Dana's commits automatically too.
 
-Months later — a Tuesday morning bombshell:
+### Months later — a Tuesday morning bombshell
 
 On an ordinary Tuesday morning, no cryptographer publishes a polite academic paper. Instead, forensic investigators disclose that they have caught SHA1DC-evading SHA-1 collisions already being exploited in the wild — slipping straight past Git's collision-detecting SHA-1 defense without triggering a single alarm. Nobody knows how the attackers are generating them, and nobody knows how long they have had the capability. Engineering teams everywhere scramble to answer the same sickening question: did anyone sneak a colliding file or swapped tree into our history months ago, and how could we even tell now?
 
@@ -77,15 +77,15 @@ Additional commands for strict policies, coverage tracking, and manual digest ch
 
 Read these limits before using git-bolt:
 
-- Commit and fetch latency: on Apple Silicon, `git commit` with the hook enabled took about 70 ms instead of 9 ms on a 50-commit source repo (+61 ms), and 118 ms instead of 10 ms on a 64 MiB repo (+108 ms), because git-bolt hashes the committed tree in memory without relying on an unverified on-disk digest cache. Fetching one new carrying commit added about 24 ms.
-- Changed commit hash after `git commit`: `git commit` prints its summary line (with the original SHA-1 hash) before running `post-commit`. The hook then writes the carrying commit and moves `HEAD` to it. Any script that parses the hash printed by `git commit` sees the pre-hook SHA-1; `git rev-parse HEAD` immediately afterward gives the final commit.
-- Operations without hooks: `git bolt enable` hooks `post-commit`, `post-merge` (for non-fast-forward, non-squash local merges), and `post-rewrite` (amend and rebase). Commands that do not fire those hooks, such as `git cherry-pick`, `git am`, `git stash`, and intermediate commits of a multi-commit rebase, produce plain commits without headers. Setting `GIT_BOLT_SKIP_HOOK=1` also bypasses hooks on the local machine. If wiring `.git/hooks/reference-transaction` manually on Git < 2.56, forward the phase argument (`"$1"`) and stdin (`exec git-bolt __hook-reference-transaction "$1"`).
-- Signed commits and annotated tags: commits that already carry a GPG, SSH, or X.509 signature (`gpgsig` / `gpgsig-sha256`) are left untouched so git-bolt does not invalidate the existing signature. Teams that sign every commit get no `bolt-*` header coverage. Annotated tags cannot carry custom headers (Git's `fsck` rejects them); git-bolt peels each tag to its target commit and verifies that commit.
-- Commits created on GitHub: pull-request merges, squash merges, web edits, and bot commits carry no headers. They pass silently in default mode and fail only if you opt into `bolt.missing = error`.
-- Unpinned tips and strict mode: `bolt-*` headers are unauthenticated — anyone can compute valid headers over arbitrary content. "Verified" means the commit's tree and ancestor chain are internally consistent with its `bolt-*` headers, **not** that an unpinned tip is authentic. `bolt.missing = error` is a coverage/hygiene policy ensuring incoming tips carry consistent headers; preventing a malicious mirror from substituting an unpinned branch tip requires an out-of-band BLAKE3 pin (`+blake3-<64-hex>` or `--expect <64-hex>`) or an honest carrying descendant already held locally.
-- Partial and shallow clones: partial clones (`--filter=...`) are incompatible with `git-bolt` because `GIT_NO_LAZY_FETCH=1` refuses on-demand blob fetches. Shallow clones cannot verify plain ancestry past `.git/shallow` grafts (use `--no-shallow` to require full history).
-- Client-side verification only: checks run only on machines with git-bolt installed. GitHub and other Git hosts check nothing.
-- Unmigrated submodules: if a submodule is not checked out locally at commit time, its tree entry embeds its 20-byte SHA-1 commit ID, so a SHA-1 collision inside that submodule is not detected.
+- **Commit and fetch latency:** on Apple Silicon, `git commit` with the hook enabled took about 70 ms instead of 9 ms on a 50-commit source repo (+61 ms), and 118 ms instead of 10 ms on a 64 MiB repo (+108 ms), because git-bolt hashes the committed tree in memory without relying on an unverified on-disk digest cache. Fetching one new carrying commit added about 24 ms.
+- **Changed commit hash after `git commit`:** `git commit` prints its summary line (with the original SHA-1 hash) before running `post-commit`. The hook then writes the carrying commit and moves `HEAD` to it. Any script that parses the hash printed by `git commit` sees the pre-hook SHA-1; `git rev-parse HEAD` immediately afterward gives the final commit.
+- **Operations without hooks:** `git bolt enable` hooks `post-commit`, `post-merge` (for non-fast-forward, non-squash local merges), and `post-rewrite` (amend and rebase). Commands that do not fire those hooks, such as `git cherry-pick`, `git am`, `git stash`, and intermediate commits of a multi-commit rebase, produce plain commits without headers. Setting `GIT_BOLT_SKIP_HOOK=1` also bypasses hooks on the local machine. If wiring `.git/hooks/reference-transaction` manually on Git < 2.56, forward the phase argument (`"$1"`) and stdin (`exec git-bolt __hook-reference-transaction "$1"`).
+- **Signed commits and annotated tags:** commits that already carry a GPG, SSH, or X.509 signature (`gpgsig` / `gpgsig-sha256`) are left untouched so git-bolt does not invalidate the existing signature. Teams that sign every commit get no `bolt-*` header coverage. Annotated tags cannot carry custom headers (Git's `fsck` rejects them); git-bolt peels each tag to its target commit and verifies that commit.
+- **Commits created on GitHub:** pull-request merges, squash merges, web edits, and bot commits carry no headers. They pass silently in default mode and fail only if you opt into `bolt.missing = error`.
+- **Unpinned tips and strict mode:** `bolt-*` headers are unauthenticated — anyone can compute valid headers over arbitrary content. "Verified" means the commit's tree and ancestor chain are internally consistent with its `bolt-*` headers, **not** that an unpinned tip is authentic. `bolt.missing = error` is a coverage/hygiene policy ensuring incoming tips carry consistent headers; preventing a malicious mirror from substituting an unpinned branch tip requires an out-of-band BLAKE3 pin (`+blake3-<64-hex>` or `--expect <64-hex>`) or an honest carrying descendant already held locally.
+- **Partial and shallow clones:** partial clones (`--filter=...`) are incompatible with `git-bolt` because `GIT_NO_LAZY_FETCH=1` refuses on-demand blob fetches. Shallow clones cannot verify plain ancestry past `.git/shallow` grafts (use `--no-shallow` to require full history).
+- **Client-side verification only:** checks run only on machines with git-bolt installed. GitHub and other Git hosts check nothing.
+- **Unmigrated submodules:** if a submodule is not checked out locally at commit time, its tree entry embeds its 20-byte SHA-1 commit ID, so a SHA-1 collision inside that submodule is not detected.
 
 ## Documentation
 

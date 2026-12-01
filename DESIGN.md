@@ -40,7 +40,7 @@ That gives three useful properties:
 
 For the exact commitment-binding and reliance boundaries — including what a digest does not bind (repository, branch, tag identity, review approvals, and host claims) and how to pair `b3_commit` with digest-bound tags (`<tag>+blake3-<64-hex>`) or external attestations — see [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
 
-The experimental pure-BLAKE3 storage prototype and its benchmarks live in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) rather than inside `git-bolt`. Keeping the two separate lets `git-bolt` stay tiny and legible (about 1,830 lines of shipped Rust across six single-responsibility modules: `hex.rs`, `canonical.rs`, `git.rs`, `chain.rs`, `hooks.rs`, and `main.rs`, with one direct runtime dependency) and avoids exposing overlay users to unfinished storage experiments.
+The experimental pure-BLAKE3 storage prototype and its benchmarks live in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) rather than inside `git-bolt`. Keeping the two separate lets `git-bolt` stay small and legible (about 1,830 lines of shipped Rust across six single-responsibility modules: `hex.rs`, `canonical.rs`, `git.rs`, `chain.rs`, `hooks.rs`, and `main.rs`, with one direct runtime dependency) and avoids exposing overlay users to unfinished storage experiments.
 
 One exception exists for submodules: if a submodule is not checked out locally at commit time (or if its local commit chain fails verification), its tree entry embeds its 20-byte legacy SHA-1 commit ID with a distinct tag byte (`0x01` instead of `0x02`). A SHA-1 collision inside an unmigrated submodule is therefore not detected.
 
@@ -50,8 +50,8 @@ Git already ships an `objectFormat = sha256` repository format and an interopera
 
 Two reasons:
 
-1. No waiting for host support. Git's SHA-256 repositories cannot push to or pull from ordinary SHA-1 remotes (including GitHub) without bidirectional translation on both sides, which major forges have still not deployed years after the format shipped. `git-bolt` works on ordinary GitHub repositories today with stock `git`.
-2. Hash speed and clean domain separation. BLAKE3 hashes several times faster than SHA-256 and SHA1DC on a single core (and scales cleanly across cores in a pure-BLAKE3 store) while providing native `derive_key` context separation for blobs, trees, and commits without ad hoc prefixes.
+1. **No waiting for host support.** Git's SHA-256 repositories cannot push to or pull from ordinary SHA-1 remotes (including GitHub) without bidirectional translation on both sides, which major forges have still not deployed years after the format shipped. `git-bolt` works on ordinary GitHub repositories today with stock `git`.
+2. **Hash speed and clean domain separation.** BLAKE3 hashes several times faster than SHA-256 and SHA1DC on a single core (and scales cleanly across cores in a pure-BLAKE3 store) while providing native `derive_key` context separation for blobs, trees, and commits without ad hoc prefixes.
 
 The trade-off is equally clear: `git-bolt` is an overlay, not an upstream Git format. Stock Git continues hashing objects with SHA1DC underneath, verification runs only on machines where `git-bolt` is installed, and externally signed commits (`gpgsig` / `gpgsig-sha256`) cannot receive `bolt-*` headers without invalidating their signatures.
 
