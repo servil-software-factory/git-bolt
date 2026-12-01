@@ -10,7 +10,10 @@ use git_bolt::hex::decode_lower_hex;
 use std::fs;
 
 fn unescape(s: &str) -> Vec<u8> {
-    let inner = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')).expect("quoted string");
+    let inner = s
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .expect("quoted string");
     let mut out = Vec::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -48,14 +51,19 @@ fn lean_model_canonical_bytes_match_rust() {
             parents = if rest == "-" {
                 Vec::new()
             } else {
-                rest.split(',').map(|h| decode_lower_hex::<32>(h).unwrap()).collect()
+                rest.split(',')
+                    .map(|h| decode_lower_hex::<32>(h).unwrap())
+                    .collect()
             };
         } else if let Some(rest) = line.strip_prefix("RAW ") {
             raw = unescape(rest);
         } else if let Some(rest) = line.strip_prefix("EXPECTED ") {
             let expected = unescape(rest);
             let actual = build_canonical_commit(&tree, &parents, &raw);
-            assert_eq!(actual, expected, "L3 case {id}: Lean model and Rust build_canonical_commit disagree");
+            assert_eq!(
+                actual, expected,
+                "L3 case {id}: Lean model and Rust build_canonical_commit disagree"
+            );
             cases += 1;
         }
     }
