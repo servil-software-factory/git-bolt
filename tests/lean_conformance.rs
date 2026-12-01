@@ -32,7 +32,8 @@ fn unescape(s: &str) -> Vec<u8> {
 #[test]
 fn lean_model_canonical_bytes_match_rust() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/lean/test-vectors.txt");
-    let text = fs::read_to_string(path).expect("lean/test-vectors.txt (generate: cd lean && lake env lean --run TestVectors.lean > test-vectors.txt)");
+    let text = fs::read_to_string(path)
+        .expect("lean/test-vectors.txt (generate: cd lean && lake env lean --run TestVectors.lean > test-vectors.txt)");
     let mut cases = 0usize;
     let mut id = String::new();
     let mut tree = [0u8; 32];
