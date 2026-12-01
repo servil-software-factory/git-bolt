@@ -414,6 +414,10 @@ fn audit_i2_nonstrict_check_and_fsck_output_and_exit_parity() {
 
     let strict = run_bolt_raw(&repo_dir, &home, &["check", "HEAD", "--strict"]);
     assert!(!strict.status.success(), "--strict must reject absent commit");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Audit I3 + I6 + I8 (#23):
 /// - I3: missing/unknown `reference-transaction` phase arg fails closed instead of silently succeeding.
 /// - I6: `GitRepo::open(Some(&other_dir))` scrubs inherited `GIT_DIR` so submodule opens never resolve to superproject.
