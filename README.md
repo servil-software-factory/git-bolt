@@ -1,13 +1,18 @@
 # git-bolt
 
-git-bolt adds 256-bit BLAKE3 integrity hashes to your stock Git commits today, safely and without friction.
+SHA-1 is broken. In 2017, researchers published two different PDFs with the same SHA-1 hash, and later work made chosen-prefix collisions practical. Git still names every commit with SHA-1.
 
-- Adopt it today without disrupting anyone: install once (`git bolt enable`), keep typing plain `git`, and keep using GitHub, CI, and your existing tools. Teammates who never install git-bolt see ordinary commits, ordinary branch and tag names, zero warnings, and zero workflow changes.
-- Strengthen your history immediately against a future SHA1DC break: every commit you create carries BLAKE3 hashes of its files, directories, and parent chain, and every teammate with git-bolt installed verifies those chains automatically on `git fetch` and `git bolt fsck`.
-- Keep stronger options ready whenever you want them: strict missing-header enforcement, digest-bound (`+blake3-<64>`) and signet-bound (`.blincs-<52>`) identifiers, and SHA-1 shutdown are documented separately in [ADVANCED.md](ADVANCED.md) so they stay out of your way until you need them.
-- Upgrade to a faster, SHA-1-free Git whenever your team is ready: because every commit already has a SHA-1-free BLAKE3 identity, a team that someday chooses to drop SHA-1 backwards compatibility can move to a pure-BLAKE3 store for large performance gains on top of git-bolt's security — see the companion benchmark prototype [git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3), where `zstd -3` + BLAKE3 runs initial commits 10–24× faster and full `fsck` 6–23× faster than stock Git across `ripgrep`, `git/git`, `cpython`, and `torvalds/linux`.
+Git leans on a detector for known collision techniques. SHA-256 repositories exist, but GitHub won't host them.
 
-Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` header format and BLAKE3 context strings are frozen as of 1.0 (see `DESIGN.md`, "Frozen decisions for 1.0"); commit IDs recorded now remain valid across future 1.x releases. Written mostly by AI agents under the direction of Jason Hadler and audited in repeated cross-family AI audit rounds with Lean machine-checked proofs of the canonical core — but not yet by a human security auditor (see `QUALITY.md`).
+**git-bolt** is a set of native Git hooks that fit your workflow and stamp every commit you create with a 256-bit BLAKE3 commitment over its full tree and prior history.
+
+- **Works on ordinary GitHub repos.** Install with `cargo install git-bolt`, run `git bolt enable`, and keep typing plain `git` with your existing GitHub, CI, and tools.
+- **Verifies on fetch and fsck.** Anchored history and BLAKE3-pinned releases are checked on `git fetch` and `git bolt fsck`. A SHA-1 collision that slips past the detector still has to match the BLAKE3 commitment.
+- **Adopt solo; teammates opt in individually.** Teammates who skip git-bolt see ordinary commits, branch names, and tag names. Every teammate who installs it verifies BLAKE3 chains automatically, so one adopter's commits anchor shared history for all of them.
+- **Stronger options when you want them.** Strict missing-header enforcement, digest-bound (`+blake3-<64>`) and signet-bound (`.blincs-<52>`) identifiers, and SHA-1 shutdown are documented in [ADVANCED.md](ADVANCED.md).
+- **A path to a faster, SHA-1-free Git.** Every commit already carries a BLAKE3 identity, so a team that chooses to drop SHA-1 compatibility can move to a pure-BLAKE3 store. In the companion benchmark prototype [git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3), `zstd -3` + BLAKE3 runs initial commits 10–24× faster and full `fsck` 6–23× faster than stock Git across `ripgrep`, `git/git`, `cpython`, and `torvalds/linux`.
+
+Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` header format and BLAKE3 context strings are frozen as of 1.0 (see `DESIGN.md`, "Frozen decisions for 1.0"). Commit IDs recorded now remain valid across future 1.x releases. git-bolt was written mostly by AI agents under the direction of Jason Hadler. It has been audited in repeated cross-family AI audit rounds, with Lean machine-checked proofs of the canonical core. It has not yet been audited by a human security auditor (see `QUALITY.md`).
 
 ## How it works on a real team: Maya, Sam, and Dana
 

@@ -1,6 +1,6 @@
 # Quality
 
-> Status: experimental, unsupported, pre-1.0. No human has audited this codebase. See [README.md](README.md).
+> Status: **Official 1.0** (Servil Software Factory). Audited by repeated cross-family AI audit rounds and Lean proofs of the canonical core; no human security audit yet. See [README.md](README.md).
 
 Following the Servil Software Factory manual, every protection layer below is stated beside what remains outside it.
 

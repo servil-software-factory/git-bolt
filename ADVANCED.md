@@ -1,6 +1,6 @@
 # Advanced use patterns
 
-> Status: experimental, unsupported, pre-1.0. See [README.md](README.md) for status, caveats, and stability warnings.
+> Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen; see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
 
 You do not need anything on this page to get immediate value from `git-bolt`. Default transparent mode (`git bolt enable`) already anchors every carrying commit and its ancestry under 256-bit BLAKE3 with zero workflow changes.
 

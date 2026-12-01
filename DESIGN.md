@@ -1,6 +1,6 @@
 # Design
 
-> Status: experimental, unsupported, pre-1.0. See [README.md](README.md) for status, caveats, and stability warnings.
+> Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen (see "Frozen decisions for 1.0" below); see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
 
 ## Problem statement
 

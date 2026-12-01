@@ -1,10 +1,10 @@
 # Security
 
-> Status: experimental, unsupported, pre-1.0. No human has audited this codebase. See [README.md](README.md).
+> Status: **Official 1.0** (Servil Software Factory). `git-bolt-blake3-v1` is frozen; audited by repeated cross-family AI audit rounds and Lean proofs of the canonical core, not yet by a human security auditor. See [README.md](README.md) and [QUALITY.md](QUALITY.md).
 
 ## Reporting vulnerabilities
 
-If you find a security issue, please open a private advisory through GitHub's security advisory form for this repository (Security tab -> Advisories -> New draft security advisory) or contact Jason Hadler directly. Because this is an unsupported experimental project, reports are handled on a best-effort basis with no guaranteed response window or fix timeline.
+If you find a security issue, please open a private advisory through GitHub's security advisory form for this repository (Security tab -> Advisories -> New draft security advisory) or contact Jason Hadler directly. Confirmed vulnerabilities receive fixes, public advisories, crate yanks where unsafe, and public after-action reports for serious released defects.
 
 ## Threat model
 
