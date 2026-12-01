@@ -50,7 +50,7 @@ pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>
                 if payload.len() == BLAKE3_HEX_LEN && payload.bytes().all(|b| b.is_ascii_hexdigit()) {
                     let dig = decode_lower_hex::<32>(payload)?;
                     found = agree(found, Some(dig), |_, _| format!("conflicting blake3 digest pins in refname {refname:?}"))?;
-                } else if payload.len() >= 40 || payload.contains(['~', '^', '@', ':']) {
+                } else if (payload.len() >= 8 && payload.bytes().all(|b| b.is_ascii_hexdigit())) || payload.contains(['~', '^', '@', ':']) {
                     return Err(format!("malformed blake3 digest pin token {token:?}"));
                 }
             }

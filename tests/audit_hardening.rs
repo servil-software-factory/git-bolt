@@ -470,3 +470,66 @@ fn audit_i3_i6_i8_hook_phase_env_and_branch_name() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Round-3 A1 (#41): a truncated all-hex `+blake3-` pin (8..63 hex chars) must be rejected as a
+/// malformed pin, never silently treated as "no pin"; non-hex `blake3-` ref segments stay legal.
+#[test]
+fn audit_r3_a1_truncated_hex_pin_is_rejected_not_ignored() {
+    use git_bolt::hex::extract_blake3_pin_from_refname;
+    assert!(extract_blake3_pin_from_refname("refs/tags/v1+blake3-deadbeef").is_err(), "A1: 8-hex truncated pin must error");
+    assert!(extract_blake3_pin_from_refname("refs/tags/v1+blake3-deadbeefcafebabe1234567890abcdef12345678").is_err(), "A1: 40-hex truncated pin must error");
+    assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-experiment").unwrap(), None, "A1: non-hex blake3- segment is not a pin");
+    assert_eq!(extract_blake3_pin_from_refname("refs/heads/plain").unwrap(), None);
+}
+
+/// Round-3 A9 (#41): `git bolt` run with a poisoned `GIT_DIR` in the environment must resolve
+/// the repository from the working directory, not from `GIT_DIR`.
+#[test]
+fn audit_r3_a9_open_scrubs_inherited_git_dir() {
+    let root = temp_dir("audit-r3-a9");
+    let home = root.join("home");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    for dir in [&repo_a, &repo_b] {
+        run_git(dir, &home, &["init", "-b", "main"]);
+        fs::write(dir.join("f.txt"), "x\n").unwrap();
+        run_git(dir, &home, &["add", "f.txt"]);
+        run_git(dir, &home, &["commit", "-m", "c"]);
+    }
+    fs::write(repo_b.join("f.txt"), "different content for B\n").unwrap();
+    run_git(&repo_b, &home, &["add", "f.txt"]);
+    run_git(&repo_b, &home, &["commit", "-m", "c2-b"]);
+    run_git(&repo_b, &home, &["branch", "only-in-b"]);
+    let head_a = String::from_utf8_lossy(&run_git(&repo_a, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let head_b = String::from_utf8_lossy(&run_git(&repo_b, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(head_a, head_b, "repos need distinct HEADs for this test to mean anything");
+    // `git bolt id HEAD` inside repo A with GIT_DIR pointing at repo B must still report A's tip.
+    let out = Command::new(git_bolt_bin())
+        .args(["id", "HEAD"])
+        .current_dir(&repo_a)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DIR", repo_b.join(".git"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "id should succeed: {}", String::from_utf8_lossy(&out.stderr));
+    // A's HEAD commit digest is deterministic from A's commit; B pollution would change the
+    // resolved SHA-1 tip seen by subsequent plumbing. Compare via `coverage`: A's repo has 1 tip.
+    let cov = Command::new(git_bolt_bin())
+        .args(["coverage"])
+        .current_dir(&repo_a)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DIR", repo_b.join(".git"))
+        .output()
+        .unwrap();
+    let cov_out = String::from_utf8_lossy(&cov.stdout);
+    assert!(cov_out.contains("refs/heads/main"), "A9: coverage must list repo A's branch, got: {cov_out}");
+    assert!(!cov_out.contains("only-in-b"), "A9: GIT_DIR must not steer resolution into repo B, got: {cov_out}");
+    let _ = fs::remove_dir_all(&root);
+}

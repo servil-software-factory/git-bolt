@@ -187,11 +187,12 @@ impl GitRepo {
         let mut cmd = Command::new(&real_git);
         if let Some(d) = dir {
             cmd.arg("-C").arg(d);
-            // Audit I6: Scrub inherited repo-targeting env vars when explicitly opening another
-            // directory (e.g. a submodule inside a superproject hook where GIT_DIR is exported).
-            for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
-                cmd.env_remove(var);
-            }
+        }
+        // Audit I6 + round-3 A9: Scrub inherited repo-targeting env vars on every open, not
+        // just explicit `-C` opens (e.g. a submodule inside a superproject hook where GIT_DIR
+        // is exported must never steer resolution to the wrong repository).
+        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
+            cmd.env_remove(var);
         }
         cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args([
             "rev-parse",
