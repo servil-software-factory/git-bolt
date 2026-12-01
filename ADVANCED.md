@@ -44,6 +44,7 @@ git bolt fsck [--no-shallow]                               # verify all refs in 
 - `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage.
 - `git bolt id` only *computes* an ID: the output is meaningful solely when compared against an expectation obtained through a channel you can verify (a `+blake3-` pin, `--expect`, or a release note). An ID printed for a plain or unsupported commit attests to nothing by itself.
 - Hook limitation: `post-commit` stamps the commit synchronously inside `git commit`. An external process rewriting refs concurrently with a commit is outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
+- Rejected-fetch cleanup: `git fetch` writes received objects into `.git/objects` before `reference-transaction` aborts the ref update; run `git gc --prune=now --no-cruft` (or re-clone) to purge dangling objects from a rejected fetch — see [SECURITY.md](SECURITY.md#clearing-objects-from-a-rejected-fetch).
 
 ## 3. Bound identifiers
 

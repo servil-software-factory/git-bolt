@@ -969,7 +969,7 @@ pub fn inspect_commit_chain_in_session(
                     return Ok(fail_report(
                         CommitmentStatus::DigestMismatch {
                             message: format!(
-                                "bolt-tree mismatch at commit {}: header {}, computed {}",
+                                "bolt-tree mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
                                 to_hex(&oid),
                                 to_hex(expected_tree),
                                 to_hex(&actual_tree)
@@ -1006,7 +1006,7 @@ pub fn inspect_commit_chain_in_session(
                             return Ok(fail_report(
                                 CommitmentStatus::DigestMismatch {
                                     message: format!(
-                                        "bolt-parent #{idx} mismatch at commit {}: header {}, computed {}",
+                                        "bolt-parent #{idx} mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
                                         to_hex(&oid),
                                         to_hex(exp_p),
                                         to_hex(&actual_p)

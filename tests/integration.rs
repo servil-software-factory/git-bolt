@@ -692,3 +692,53 @@ fn fsck_counts_carrying_ancestors_under_plain_tips() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mismatch_errors_explain_non_collision_causes() {
+    let root = temp_dir("mismatch-wording");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+
+    fs::write(repo_dir.join("a.txt"), b"one\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "a.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "c1"]);
+    fs::write(repo_dir.join("a.txt"), b"two\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "a.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "c2"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let ctx = ContextKeys::new();
+    let head = repo.rev_parse("HEAD").unwrap();
+    let (_, raw_head) = repo.read_object(&head).unwrap();
+    let parsed = parse_commit(raw_head.clone()).unwrap();
+    let mut cache = DigestCache::memory_only();
+    let real_tree = compute_tree_digest(&mut repo, &ctx, &parsed.tree, &GitlinkMap::new(), &mut cache).unwrap();
+
+    // Forged bolt-tree header.
+    let bad_tree_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0u8; 32], &[[0u8; 32]], &GitlinkMap::new());
+    let bad_tree_oid = repo.hash_object_write(ObjKind::Commit, &bad_tree_bytes).unwrap();
+    let err_tree = verify_commit_chain(&mut repo, &ctx, &bad_tree_oid, None, true, false).unwrap_err();
+    assert!(
+        err_tree.message.contains("forged header, tool/rebase bug, or collision"),
+        "bolt-tree mismatch should explain non-collision causes, got: {}",
+        err_tree.message
+    );
+
+    // Valid bolt-tree, forged bolt-parent header.
+    let bad_parent_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &real_tree, &[[0u8; 32]], &GitlinkMap::new());
+    let bad_parent_oid = repo.hash_object_write(ObjKind::Commit, &bad_parent_bytes).unwrap();
+    let err_parent = verify_commit_chain(&mut repo, &ctx, &bad_parent_oid, None, true, false).unwrap_err();
+    assert!(
+        err_parent.message.contains("forged header, tool/rebase bug, or collision"),
+        "bolt-parent mismatch should explain non-collision causes, got: {}",
+        err_parent.message
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

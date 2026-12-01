@@ -22,6 +22,7 @@ If you find a security issue, please open a private advisory through GitHub's se
 ### What git-bolt does NOT stop
 
 - **Unpinned tip substitution:** `bolt-*` headers are unauthenticated. Without an out-of-band BLAKE3 pin (`+blake3-<64-hex>` or `--expect <64-hex>`) or an honest carrying descendant already held locally, an attacker with chosen-prefix SHA-1 collisions (or a malicious mirror) can serve a different commit carrying self-consistent `bolt-*` headers, even under `bolt.missing = error`.
+- **Fetch blocking via forged or broken `bolt-*` headers (denial of service):** because `bolt-*` headers are unauthenticated, any contributor with push access (or a malicious mirror, or a history-rewriting tool such as GitHub's "Rebase and merge" on a multi-commit carrying PR) can introduce a commit whose `bolt-*` headers disagree with its content or parents. Plain Git accepts the commit silently, while `git-bolt` fails closed and refuses `git fetch` / `git pull` on that branch until the broken commit is replaced. This is a denial-of-service vector rather than an integrity bypass; inspect the disagreeing commit before using `GIT_BOLT_SKIP_HOOK=1` so routine false alarms do not train contributors to disable verification.
 - **Fetch paths without ref updates:** objects arriving without triggering `reference-transaction` (e.g., `git pull <url> <branch>`, `FETCH_HEAD`, bundles, `git am`) are not checked until a later `git bolt check` or `git bolt fsck`.
 - Externally signed commits and annotated tags: commits carrying `gpgsig` or `gpgsig-sha256` headers are not modified by git-bolt hooks, so teams signing every commit with GPG or SSH receive no `bolt-*` header coverage. Annotated tags never carry `bolt-*` headers (only their target commits are checked).
 - Commits created on a forge web UI or by bots without git-bolt: these carry no headers and are rejected under `bolt.missing = error`.
@@ -34,6 +35,20 @@ If you find a security issue, please open a private advisory through GitHub's se
 Every stock `git` command launched by git-bolt passes `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. Without these flags, a hostile repository could use `refs/replace/*` or a promisor remote to feed the verifier different objects from the ones recorded in history.
 
 Verification builds a fresh, memory-only digest map on each invocation so an attacker cannot poison an on-disk digest cache. Metadata object reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; if an object or hook input exceeds 64 MiB, git-bolt returns an error and aborts verification rather than allocating unbounded memory.
+
+## Clearing objects from a rejected fetch
+
+Stock `git fetch` writes received objects (loose or packed) into `.git/objects` before the `reference-transaction` hook aborts the ref update. Because `git fetch` has no object quarantine, rejected objects stay dangling in `.git/objects` even though no ref moved.
+
+In a collision scenario — where a malicious mirror served a colliding object under an honest SHA-1 that you did not yet hold locally — a subsequent `git fetch` from an honest remote would reuse that dangling local object and continue to fail verification until the local object store is cleared.
+
+To purge unreachable loose and packed objects left behind by a rejected fetch:
+
+```sh
+git gc --prune=now --no-cruft
+```
+
+If the repository has `.keep` packs or you are uncertain whether any local ref or reflog already reaches the rejected objects, discard the clone and re-clone from an honest remote.
 
 ## Commitment scope and reliance boundaries
 
