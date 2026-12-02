@@ -52,6 +52,18 @@ CONTROLS = [
         "if compute_cache_mac(body).as_slice() != stored_mac {",
         "if false && compute_cache_mac(body).as_slice() != stored_mac {",
     ),
+    (
+        "skip_ssh_pubkey_match",
+        "src/sign.rs",
+        "if orig_pk != new_pk {",
+        "if false && orig_pk != new_pk {",
+    ),
+    (
+        "skip_gpg_like_signer_match",
+        "src/sign.rs",
+        "if orig_signer != new_signer {",
+        "if false && orig_signer != new_signer {",
+    ),
 ]
 
 

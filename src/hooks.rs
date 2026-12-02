@@ -2,8 +2,8 @@
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    AncestryCoverage, ChainErrorKind, CommitClass, CommitmentStatus, DigestCache, VerifyReport, VerifySession, add_blake3_headers_to_commit_in_cache,
-    inspect_commit_chain, parse_commit, peel_to_commit, verify_checked_out_submodules_with_options, verify_commit_chain_in_session,
+    AncestryCoverage, ChainErrorKind, CommitClass, CommitmentStatus, DigestCache, StampOutcome, VerifyReport, VerifySession, inspect_commit_chain,
+    parse_commit, peel_to_commit, stamp_commit_in_cache, verify_checked_out_submodules_with_options, verify_commit_chain_in_session,
 };
 use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -156,17 +156,42 @@ fn is_explicit_sha256_repo() -> bool {
     }
 }
 
+fn load_resign_enabled(repo: &GitRepo) -> Result<bool, String> {
+    match repo.config_get_checked("bolt.resign")? {
+        None => Ok(true),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(true),
+            "false" | "no" | "off" | "0" => Ok(false),
+            _ => Err(format!("invalid bolt.resign value {raw:?} (expected true or false)")),
+        },
+    }
+}
+
 pub fn run_post_commit_hook() -> Result<(), String> {
     if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse("HEAD")?;
+    let resign_enabled = load_resign_enabled(&repo)?;
     let mut cache = DigestCache::open_disk(&repo.common_dir);
-    let (new_oid, b3_commit) = add_blake3_headers_to_commit_in_cache(&mut repo, &head_oid, &mut cache)?;
-    if new_oid == head_oid {
-        return Ok(());
-    }
+    let (new_oid, b3_commit, resigned) = match stamp_commit_in_cache(&mut repo, &head_oid, &mut cache, resign_enabled)? {
+        StampOutcome::Unchanged => return Ok(()),
+        StampOutcome::SkippedSigned => {
+            let sha1_hex = to_hex(&head_oid);
+            eprintln!("git-bolt: skipped signed commit {} (bolt.resign=false; existing signature preserved)", &sha1_hex[..7]);
+            return Ok(());
+        }
+        StampOutcome::ResignFailed(reason) => {
+            let sha1_hex = to_hex(&head_oid);
+            eprintln!(
+                "git-bolt: warning: could not re-sign commit {} ({reason}); kept original signed commit without bolt-* headers (set `git config bolt.resign false` to disable)",
+                &sha1_hex[..7]
+            );
+            return Ok(());
+        }
+        StampOutcome::Stamped { new_oid, b3_commit, resigned } => (new_oid, b3_commit, resigned),
+    };
     let sym = repo.run_output(["symbolic-ref", "-q", "HEAD"])?;
     let target_ref = if sym.status.success() { String::from_utf8_lossy(&sym.stdout).trim().to_owned() } else { "HEAD".to_owned() };
     let out = repo
@@ -179,9 +204,11 @@ pub fn run_post_commit_hook() -> Result<(), String> {
         return Err(format!("update-ref after adding BLAKE3 headers failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     cache.persist();
-    if let Some(b3) = b3_commit {
-        let sha1_hex = to_hex(&new_oid);
-        eprintln!("git-bolt: blake3 {} (sha1 {})", to_hex(&b3), &sha1_hex[..7]);
+    let sha1_hex = to_hex(&new_oid);
+    if resigned {
+        eprintln!("git-bolt: blake3 {} (sha1 {}, re-signed)", to_hex(&b3_commit), &sha1_hex[..7]);
+    } else {
+        eprintln!("git-bolt: blake3 {} (sha1 {})", to_hex(&b3_commit), &sha1_hex[..7]);
     }
     Ok(())
 }

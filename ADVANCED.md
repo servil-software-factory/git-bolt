@@ -25,7 +25,7 @@ Note: `bolt.missing = error` is a **coverage policy, not an authentication bound
 Limits to keep in mind before enabling `bolt.missing = error`:
 
 - Pull-request merges, squash merges, web edits, and bot commits created on GitHub carry no `bolt-*` headers and will be rejected on fetch.
-- Commits already carrying `gpgsig` or `gpgsig-sha256` headers are left untouched by git-bolt hooks and will also be rejected under `bolt.missing = error`.
+- Signed commits where `bolt.resign = false` (or where re-signing fails/cannot match the original signing key) are left untouched without `bolt-*` headers and will be rejected under `bolt.missing = error`. With the default `bolt.resign = true`, locally signed SSH/OpenPGP/X.509 commits are automatically re-signed with `bolt-*` headers and pass `bolt.missing = error`.
 - Annotated tags cannot carry custom headers; under `bolt.missing = error`, git-bolt peels each incoming tag to its target commit and requires that commit to carry verified `bolt-*` headers.
 
 ## 2. Manual digest lookup and verification

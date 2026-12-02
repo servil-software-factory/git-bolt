@@ -53,13 +53,13 @@ Two reasons:
 1. **No waiting for host support.** Git's SHA-256 repositories cannot push to or pull from ordinary SHA-1 remotes (including GitHub) without bidirectional translation on both sides, which major forges have still not deployed years after the format shipped. `git-bolt` works on ordinary GitHub repositories today with stock `git`.
 2. **Hash speed and clean domain separation.** BLAKE3 hashes several times faster than SHA-256 and SHA1DC on a single core (and scales cleanly across cores in a pure-BLAKE3 store) while providing native `derive_key` context separation for blobs, trees, and commits without ad hoc prefixes.
 
-The trade-off is equally clear: `git-bolt` is an overlay, not an upstream Git format. Stock Git continues hashing objects with SHA1DC underneath, verification runs only on machines where `git-bolt` is installed, and externally signed commits (`gpgsig` / `gpgsig-sha256`) cannot receive `bolt-*` headers without invalidating their signatures.
+The trade-off is equally clear: `git-bolt` is an overlay, not an upstream Git format. Stock Git continues hashing objects with SHA1DC underneath, verification runs only on machines where `git-bolt` is installed, and locally signed commits (`gpgsig`) require re-signing in `post-commit` (`bolt.resign = true` by default) to carry `bolt-*` headers without invalidating their signatures.
 
 ## Compatibility constraints
 
 - Native Git 2.56+ `[hook]` entries (`hook.bolt-*`) are used instead of `core.hooksPath`, so existing repository hooks, Husky, and pre-commit continue working undisturbed.
 - Annotated tag objects are never modified, because `git -c fsck.extraHeaderEntry=error fsck` rejects custom headers on tags. Instead, annotated tags are peeled (up to depth 64, checking each declared target type and rejecting cycles) to verify the target commit.
-- Commits with pre-existing `gpgsig` or `gpgsig-sha256` headers are left untouched so GPG, SSH, and X.509 signatures remain valid.
+- Locally created signed commits (`gpgsig`) are re-signed with Git's configured backend (`bolt.resign = true` by default; `bolt.resign = false` opts out), verifying signer key/certificate equality across SSH, OpenPGP, and X.509 and falling back to preserving the original signed commit untouched if re-signing fails; commits with `gpgsig-sha256` and calls to the low-level library helper `add_blake3_headers_to_commit` leave existing signatures untouched.
 - Repeating `<tree_sha1>` inside `bolt-tree blake3 <tree_sha1> <b3_tree>` lets verifiers tell a stale header (for example, from a `git commit --amend` run while the hook was disabled) apart from a tampered tree.
 
 ## Frozen decisions for 1.0 (`git-bolt-blake3-v1`)

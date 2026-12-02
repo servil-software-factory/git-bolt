@@ -1465,33 +1465,60 @@ fn append_bolt_header_lines(dst: &mut Vec<Vec<u8>>, tree_oid: &Oid, tree_dig: &B
     }
 }
 
+/// Outcome of stamping a commit during hook execution.
+pub(crate) enum StampOutcome {
+    /// Already carrying or non-commit object; left untouched silently.
+    Unchanged,
+    /// Signed commit skipped because `bolt.resign = false`.
+    SkippedSigned,
+    /// Signed commit left untouched because re-signing failed (caller warns on stderr).
+    ResignFailed(String),
+    /// Rewritten carrying commit written to the object store (caller runs `update-ref`).
+    Stamped { new_oid: Oid, b3_commit: B3Digest, resigned: bool },
+}
+
 /// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale.
 /// Commits carrying a `gpgsig` or `gpgsig-sha256` signature are left untouched.
 pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid, String> {
     let mut cache = DigestCache::open_disk(&repo.common_dir);
-    let (new_oid, _) = add_blake3_headers_to_commit_in_cache(repo, oid, &mut cache)?;
-    if new_oid != *oid {
-        cache.persist();
+    let outcome = stamp_commit_in_cache(repo, oid, &mut cache, false)?;
+    match outcome {
+        StampOutcome::Stamped { new_oid, .. } => {
+            cache.persist();
+            Ok(new_oid)
+        }
+        StampOutcome::Unchanged | StampOutcome::SkippedSigned | StampOutcome::ResignFailed(_) => Ok(*oid),
     }
-    Ok(new_oid)
 }
 
 /// Stamp commit `oid` with `bolt-*` headers using `cache` (without persisting it yet so hook
-/// callers can commit the cache to disk strictly after `git update-ref` succeeds), returning the
-/// rewritten commit OID and its canonical 32-byte `b3_commit` digest when a carrying commit was
-/// written (or `None` when left untouched).
-pub(crate) fn add_blake3_headers_to_commit_in_cache(repo: &mut GitRepo, oid: &Oid, cache: &mut DigestCache) -> Result<(Oid, Option<B3Digest>), String> {
+/// callers can commit the cache to disk strictly after `git update-ref` succeeds).
+/// When `resign_signed` is `true` and the commit carries `gpgsig`, strips `gpgsig`, inserts
+/// `bolt-*` headers, and re-signs using Git's configured signing backend so the signature
+/// covers the BLAKE3 headers too; on any re-signing error, returns `ResignFailed` without
+/// touching the original commit.
+pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &Oid, cache: &mut DigestCache, resign_signed: bool) -> Result<StampOutcome, String> {
     let (kind, raw) = repo.read_object(oid).map_err(|e| e.message)?;
     if kind != ObjKind::Commit {
-        return Ok((*oid, None));
+        return Ok(StampOutcome::Unchanged);
     }
     let parsed = parse_commit(raw).map_err(|e| e.message)?;
     if matches!(parsed.class, CommitClass::Carrying { .. }) {
-        return Ok((*oid, None));
+        return Ok(StampOutcome::Unchanged);
     }
-    if has_gpgsig_header(&parsed.raw) {
-        return Ok((*oid, None));
-    }
+
+    let stripped_sig = if has_gpgsig_header(&parsed.raw) {
+        if !resign_signed {
+            return Ok(StampOutcome::SkippedSigned);
+        }
+        match crate::sign::extract_and_strip_gpgsig(&parsed.raw) {
+            Ok(Some(s)) => Some(s),
+            Ok(None) => None,
+            Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
+        }
+    } else {
+        None
+    };
 
     let ctx = ContextKeys::new();
     let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache).map_err(|e| e.message)?;
@@ -1503,7 +1530,28 @@ pub(crate) fn add_blake3_headers_to_commit_in_cache(repo: &mut GitRepo, oid: &Oi
 
     let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
     let b3_commit = ctx.hash_commit(&canon);
-    let final_bytes = insert_bolt_headers(&parsed.raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
+
+    let (final_bytes, resigned) = match stripped_sig {
+        Some(stripped) => {
+            let unsigned_carrying = insert_bolt_headers(&stripped.unsigned_raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
+            let armor = match crate::sign::resign_payload(repo, &stripped, &unsigned_carrying) {
+                Ok(a) => a,
+                Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
+            };
+            let signed_carrying = match crate::sign::attach_gpgsig_header(&unsigned_carrying, &armor) {
+                Ok(b) => b,
+                Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
+            };
+            // Self-check before writing to object store: must parse as Carrying + signed!
+            let check = parse_commit(signed_carrying.clone()).map_err(|e| e.message)?;
+            if !matches!(check.class, CommitClass::Carrying { .. }) || !has_gpgsig_header(&check.raw) {
+                return Ok(StampOutcome::ResignFailed("re-signed commit failed self-check".into()));
+            }
+            (signed_carrying, true)
+        }
+        None => (insert_bolt_headers(&parsed.raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks), false),
+    };
+
     let new_oid = repo.hash_object_write(ObjKind::Commit, &final_bytes)?;
-    Ok((new_oid, Some(b3_commit)))
+    Ok(StampOutcome::Stamped { new_oid, b3_commit, resigned })
 }
