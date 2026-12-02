@@ -34,7 +34,7 @@ If you find a security issue, please open a private advisory through GitHub's se
 
 Every stock `git` command launched by git-bolt passes `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. Without these flags, a hostile repository could use `refs/replace/*` or a promisor remote to feed the verifier different objects from the ones recorded in history.
 
-Verification builds a fresh, memory-only digest map on each invocation so an attacker cannot poison an on-disk digest cache. Metadata object reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; if an object or hook input exceeds 64 MiB, git-bolt returns an error and aborts verification rather than allocating unbounded memory.
+Explicit verification commands (`git bolt fsck`, `git bolt check`, `git bolt id`, `git bolt coverage`) always build a fresh, memory-only digest map and never read or write any on-disk cache. Hook paths (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`) use a strictly local, BLAKE3-checksummed `<common_dir>/bolt-cache` where every cached entry is bound to its immutable packfile hash and file fingerprint (`dev, ino, size, mtime, ctime`, or loose-object fingerprint with a 1-second racy-git smudge guard); any newly fetched packfile or loose object, any duplicate OID across packs/loose files, or any corrupted cache file is a guaranteed cache miss, and rejected fetches never write to the cache (set `GIT_BOLT_NO_CACHE=1` to force memory-only hooks). Metadata object reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; if an object or hook input exceeds 64 MiB, git-bolt returns an error and aborts verification rather than allocating unbounded memory.
 
 ## Clearing objects from a rejected fetch
 

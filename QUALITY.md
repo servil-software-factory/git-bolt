@@ -41,7 +41,7 @@ Run by `tools/land.py` and CI (not by `cargo build`). It strips comments, string
 | Hazard | Protection in 1.0.0 | What remains outside it |
 |---|---|---|
 | Repository redirects `git cat-file` via replace refs or lazy promisor fetches | Every Git subprocess sets `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. | Malicious `.git/config` hooks or a compromised `git` binary on `PATH` are outside scope. |
-| Poisoned on-disk digest cache | Verification uses a fresh, memory-only map per run and never reads cached digests from disk. | Costs extra hashing time on every hook invocation (~61 ms on a 50-commit repo, ~108 ms on a 64 MiB repo). |
+| Poisoned or stale on-disk digest cache | Explicit audit commands (`git bolt fsck`, `git bolt check`, `git bolt id`, `git bolt coverage`) remain strictly raw-byte memory-only and never read or write `.git/bolt-cache`. Hook paths (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) use a strictly local, BLAKE3-checksummed `<common_dir>/bolt-cache` bound to immutable packfile hashes and `(dev, ino, size, mtime, ctime)` fingerprints (plus loose-object fingerprints with a 1-second racy-git smudge boundary), requiring whole-store OID disjointness for composite tree and verified-commit entries and persisting only on success (`GIT_BOLT_NO_CACHE=1` disables it). | Relies on local `.git/` directory integrity (already out of scope alongside `.git/config` hooks) and absence of silent in-place bit-rot inside an existing packfile without changing its file fingerprint (caught by `git bolt fsck` or `git fsck`). |
 | Oversized metadata object or hook stdin causes unbounded allocation | Metadata reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; larger inputs return an error. | Streaming blobs are hashed in 16 KiB chunks, but very large single trees under 64 MiB can still allocate several times their raw size when parsed. |
 | Deeply nested or cyclic trees exhaust the stack | Tree walks are iterative with an explicit depth limit of 4,096; tag peeling stops at depth 64 and rejects cycles. | Extremely wide single directories (millions of entries) can still consume substantial RAM. |
 | Forged submodule carrying commit copied into `bolt-gitlink` | `resolve_local_gitlinks` runs `verify_commit_chain` on each checked-out submodule commit before recording its digest. | Unchecked-out submodules still fall back to legacy 20-byte SHA-1 gitlinks (`0x01`). |
@@ -59,7 +59,7 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 
 ## Planted-fault controls (`tools/controls.py`)
 
-`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 6 planted faults:
+`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 7 planted faults:
 
 1. `skip_bolt_tree_compare` (`src/chain.rs`) — disables `bolt-tree` mismatch check.
 2. `skip_bolt_parent_compare` (`src/chain.rs`) — disables `bolt-parent` mismatch check.
@@ -67,8 +67,9 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 4. `ignore_malformed_ref_tx_line` (`src/hooks.rs`) — skips malformed `reference-transaction` stdin lines.
 5. `disable_no_shallow_enforcement` (`src/hooks.rs`) — ignores `--no-shallow` in `git bolt check`.
 6. `allow_conflicting_expect_pin` (`src/hooks.rs`) — lets `--expect` silently override a conflicting `+blake3-` refname pin.
+7. `ignore_cache_mac_check` (`src/cache.rs`) — bypasses the BLAKE3 integrity checksum on `.git/bolt-cache`.
 
-Limit: these 6 controls confirm that the core verification checks are exercised by integration tests; they do not cover every branch in the codebase.
+Limit: these 7 controls confirm that the core verification checks are exercised by integration tests; they do not cover every branch in the codebase.
 
 ## Tested platforms and CI
 

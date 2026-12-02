@@ -46,6 +46,12 @@ CONTROLS = [
         '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
         "    let want_dig = expected_digest.copied().or(pin_dig);",
     ),
+    (
+        "ignore_cache_mac_check",
+        "src/cache.rs",
+        "if compute_cache_mac(body).as_slice() != stored_mac {",
+        "if false && compute_cache_mac(body).as_slice() != stored_mac {",
+    ),
 ]
 
 

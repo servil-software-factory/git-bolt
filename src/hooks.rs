@@ -311,7 +311,7 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
-    let mut session = VerifySession::new(true);
+    let mut session = VerifySession::new_with_disk_cache(true, &repo.common_dir, !repo.shallow.is_empty());
 
     for u in updates {
         let new_oid = match &u.target {
@@ -320,6 +320,7 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
         };
         let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, &missing_policy, true, &mut session)?;
     }
+    session.persist_cache();
     Ok(())
 }
 
