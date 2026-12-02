@@ -383,6 +383,19 @@ fn hash_blob_streaming_with_deps(
     Ok((dig, deps))
 }
 
+/// Verify that an opened submodule's `git_dir` sits inside either the submodule's own checkout
+/// (`child_path`, standalone `.git/`) or the superproject's `<common_dir>/modules/` directory
+/// (standard Git submodule layout). Blocks `.git`-file `gitdir:` steering to arbitrary outside
+/// repositories (Audit round-3 A14).
+fn submodule_git_dir_is_contained(super_common_dir: &std::path::Path, child_path: &std::path::Path, sub_git_dir: &std::path::Path) -> bool {
+    let Ok(canon_sub) = std::fs::canonicalize(sub_git_dir) else {
+        return false;
+    };
+    let in_child = std::fs::canonicalize(child_path).is_ok_and(|c| canon_sub.starts_with(&c));
+    let in_modules = std::fs::canonicalize(super_common_dir.join("modules")).is_ok_and(|m| canon_sub.starts_with(&m));
+    in_child || in_modules
+}
+
 /// Resolve any locally checked-out submodule gitlinks inside `root_tree` into a `GitlinkMap`.
 /// Verifies each submodule commit chain before recording its BLAKE3 digest so forged submodule
 /// headers are never copied into `bolt-gitlink`.
@@ -396,6 +409,7 @@ fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tre
     let Some(work_tree) = repo.work_tree() else {
         return Ok(out);
     };
+    let super_common_dir = repo.common_dir.clone();
     let mut stack: Vec<(Oid, std::path::PathBuf, usize)> = vec![(*root_tree, work_tree, 0)];
     let mut seen: HashSet<(Oid, std::path::PathBuf)> = HashSet::new();
     while let Some((tree_oid, dir_path, depth)) = stack.pop() {
@@ -422,6 +436,7 @@ fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tre
                 && !out.contains_key(&e.oid)
                 && child_path.join(".git").exists()
                 && let Ok(mut sub_repo) = GitRepo::open(Some(&child_path))
+                && submodule_git_dir_is_contained(&super_common_dir, &child_path, &sub_repo.git_dir)
                 && let Ok(rep) = verify_commit_chain(&mut sub_repo, ctx, &e.oid, None, true, true)
                 && let Some(sub_b3) = rep.digest
             {

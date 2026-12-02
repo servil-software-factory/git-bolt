@@ -533,3 +533,69 @@ fn audit_r3_a9_open_scrubs_inherited_git_dir() {
     assert!(!cov_out.contains("only-in-b"), "A9: GIT_DIR must not steer resolution into repo B, got: {cov_out}");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Audit round-3 A1 (#41): a 64-character `blake3-` payload with a non-hex character (e.g. a
+/// mistyped pin `v1+blake3-<63 hex>g`) must fail closed rather than be ignored as no pin, while
+/// non-64-char non-hex names like `blake3-experiment` stay non-pins.
+#[test]
+fn audit_a1_64char_non_hex_blake3_pin_fails_closed() {
+    let typo_pin = format!("refs/tags/v1+blake3-{}g", "a".repeat(63));
+    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&typo_pin).is_err(), "A1: 64-char blake3- payload with non-hex char must fail closed");
+    let upper_pin = format!("refs/tags/v1+blake3-{}A", "a".repeat(63));
+    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&upper_pin).is_err(), "A1: 64-char blake3- payload with uppercase hex must fail closed");
+    assert_eq!(
+        git_bolt::hex::extract_blake3_pin_from_refname("refs/heads/blake3-experiment").unwrap(),
+        None,
+        "non-64-char non-hex branch name stays a non-pin"
+    );
+}
+
+/// Audit round-3 A14 (#41): a submodule `.git` file pointing `gitdir:` outside both the submodule
+/// directory and `<super_common_dir>/modules/` must not be followed by `resolve_local_gitlinks`.
+#[test]
+fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
+    let root = temp_dir("audit-a14");
+    let home = root.join("home");
+    let external = root.join("external-repo");
+    let super_repo_dir = root.join("super");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    fs::create_dir_all(&super_repo_dir).unwrap();
+
+    // Create an external carrying repo with a valid bolt commit.
+    run_git(&external, &home, &["init", "-b", "main"]);
+    fs::write(external.join("ext.txt"), "external\n").unwrap();
+    run_git(&external, &home, &["add", "ext.txt"]);
+    run_git(&external, &home, &["commit", "-m", "ext-c1"]);
+    let mut ext_repo = GitRepo::open(Some(&external)).unwrap();
+    let ext_plain = ext_repo.rev_parse("HEAD").unwrap();
+    let ext_carrying = add_blake3_headers_to_commit(&mut ext_repo, &ext_plain).unwrap();
+    run_git(&external, &home, &["reset", "--hard", "-q", &to_hex(&ext_carrying)]);
+
+    // Create superproject with a gitlink entry pointing to `ext_carrying`, and place a `.git`
+    // file in `sub/` steering `gitdir:` to the outside `external/.git`.
+    run_git(&super_repo_dir, &home, &["init", "-b", "main"]);
+    run_git(&super_repo_dir, &home, &["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", to_hex(&ext_carrying))]);
+    run_git(&super_repo_dir, &home, &["commit", "-m", "add-gitlink"]);
+    let sub_dir = super_repo_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", external.join(".git").display())).unwrap();
+
+    let mut super_repo = GitRepo::open(Some(&super_repo_dir)).unwrap();
+    let tip = super_repo.rev_parse("HEAD").unwrap();
+    let (_, raw) = super_repo.read_object(&tip).unwrap();
+    let parsed = git_bolt::chain::parse_commit(raw).unwrap();
+    let ctx = ContextKeys::new();
+    let map = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &parsed.tree).unwrap();
+    assert!(map.is_empty(), "A14: .git file steering outside child_path and common_dir/modules must be ignored, got: {map:?}");
+
+    // Control: when the submodule's `.git` lives inside `<super_common_dir>/modules/sub`, it resolves.
+    let modules_sub = super_repo_dir.join(".git/modules/sub");
+    fs::create_dir_all(modules_sub.parent().unwrap()).unwrap();
+    run_git(&root, &home, &["clone", "--bare", external.to_str().unwrap(), modules_sub.to_str().unwrap()]);
+    fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", modules_sub.display())).unwrap();
+    let map_ok = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &parsed.tree).unwrap();
+    assert!(map_ok.contains_key(&ext_carrying), "control: legitimate <common_dir>/modules/sub gitdir must resolve");
+
+    let _ = fs::remove_dir_all(&root);
+}
