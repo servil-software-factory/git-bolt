@@ -315,6 +315,14 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     let one40 = "1".repeat(40);
     assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{zero64} {one40} refs/heads/main\n").as_bytes()).is_err());
     assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{one40} {zero64} refs/heads/main\n").as_bytes()).is_err());
+    // 4. SHA-256 VerifyReportOid JSON & human formatters report `legacy_sha256_gitlinks` / `legacy-sha256`.
+    let mut rep_with_gl = rep.clone();
+    rep_with_gl.submodules.legacy_sha1_gitlinks = 1;
+    let json_gl = git_bolt::hooks::format_verify_report_oid_json(&rep_with_gl);
+    assert!(json_gl.contains("\"legacy_sha256_gitlinks\": 1"), "expected legacy_sha256_gitlinks:\n{json_gl}");
+    assert!(!json_gl.contains("legacy_sha1_gitlinks"), "must not emit legacy_sha1_gitlinks for sha256:\n{json_gl}");
+    let human_gl = git_bolt::hooks::format_verify_report_oid_human("HEAD", &rep_with_gl).unwrap();
+    assert!(human_gl.contains("1 legacy-sha256"), "expected legacy-sha256:\n{human_gl}");
 
     let _ = fs::remove_dir_all(&root);
 }

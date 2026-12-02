@@ -594,12 +594,12 @@ pub fn format_verify_report_oid_json(report: &VerifyReportOid) -> String {
             ("shallow_boundary", items.join(", "))
         }
     };
-    let commit_key = match report.commit_oid.format() {
-        ObjectFormat::Sha1 => "commit_sha1",
-        ObjectFormat::Sha256 => "commit_sha256",
+    let (commit_key, legacy_gl_key) = match report.commit_oid.format() {
+        ObjectFormat::Sha1 => ("commit_sha1", "legacy_sha1_gitlinks"),
+        ObjectFormat::Sha256 => ("commit_sha256", "legacy_sha256_gitlinks"),
     };
     format!(
-        "{{\n  \"profile\": {},\n  \"{commit_key}\": {},\n  \"blake3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"legacy_sha1_gitlinks\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}\n}}",
+        "{{\n  \"profile\": {},\n  \"{commit_key}\": {},\n  \"blake3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"{legacy_gl_key}\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}\n}}",
         json_escape(CANONICAL_PROFILE_ID),
         json_escape(&report.commit_oid.to_hex()),
         json_escape(report.status.kind_name()),
@@ -633,10 +633,14 @@ pub fn format_verify_report_oid_human(rev: &str, report: &VerifyReportOid) -> Re
         AncestryCoverageOid::CompleteToRoots => "complete_to_roots".to_owned(),
         AncestryCoverageOid::ShallowBoundary { grafts } => format!("shallow_boundary ({} graft(s))", grafts.len()),
     };
+    let legacy_gl_label = match report.commit_oid.format() {
+        ObjectFormat::Sha1 => "legacy-sha1",
+        ObjectFormat::Sha256 => "legacy-sha256",
+    };
     let sub_line = if report.submodules.legacy_sha1_gitlinks > 0 || report.submodules.asserted_blake3_gitlinks > 0 || report.submodules.verified_submodules > 0
     {
         format!(
-            "\n  submodules: {} legacy-sha1, {} asserted-blake3, {} verified",
+            "\n  submodules: {} {legacy_gl_label}, {} asserted-blake3, {} verified",
             report.submodules.legacy_sha1_gitlinks, report.submodules.asserted_blake3_gitlinks, report.submodules.verified_submodules
         )
     } else {
