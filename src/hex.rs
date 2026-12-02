@@ -41,13 +41,14 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
 }
 
 /// Optional advanced feature: extract an immutable `+blake3-<64-hex>` commit digest pin from a ref name.
-/// Fails closed on damaged 40+-char `blake3-` tokens, conflicting pins, or walk operators (`^`, `~`, `..`).
+/// Fails closed on any 64-char `blake3-` token with non-lowercase-hex chars, all-hex tokens of
+/// length >= 8 and != 64, conflicting pins, or walk operators (`^`, `~`, `..`).
 pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>, String> {
     let mut found: Option<[u8; 32]> = None;
     for seg in refname.split('/') {
         for token in seg.split(['.', '+']) {
             if let Some(payload) = token.strip_prefix(BLAKE3_PREFIX) {
-                if payload.len() == BLAKE3_HEX_LEN && payload.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if payload.len() == BLAKE3_HEX_LEN {
                     let dig = decode_lower_hex::<32>(payload)?;
                     found = agree(found, Some(dig), |_, _| format!("conflicting blake3 digest pins in refname {refname:?}"))?;
                 } else if (payload.len() >= 8 && payload.bytes().all(|b| b.is_ascii_hexdigit())) || payload.contains(['~', '^', '@', ':']) {

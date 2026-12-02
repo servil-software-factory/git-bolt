@@ -181,6 +181,14 @@ pub struct GitRepo {
     batch: Option<BatchProc>,
 }
 
+fn scrub_git_env(cmd: &mut Command) {
+    // Audit I6 + round-3 A9/A14: Scrub inherited repo-targeting env vars on every open/toplevel
+    // probe so an exported GIT_DIR / GIT_WORK_TREE can never steer resolution to another repo.
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
+        cmd.env_remove(var);
+    }
+}
+
 impl GitRepo {
     pub fn open(dir: Option<&Path>) -> Result<Self, String> {
         let real_git = resolve_real_git()?;
@@ -188,12 +196,7 @@ impl GitRepo {
         if let Some(d) = dir {
             cmd.arg("-C").arg(d);
         }
-        // Audit I6 + round-3 A9: Scrub inherited repo-targeting env vars on every open, not
-        // just explicit `-C` opens (e.g. a submodule inside a superproject hook where GIT_DIR
-        // is exported must never steer resolution to the wrong repository).
-        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
-            cmd.env_remove(var);
-        }
+        scrub_git_env(&mut cmd);
         cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args([
             "rev-parse",
             "--path-format=absolute",
@@ -239,6 +242,7 @@ impl GitRepo {
             if let Some(d) = dir {
                 wt_cmd.arg("-C").arg(d);
             }
+            scrub_git_env(&mut wt_cmd);
             wt_cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args(["rev-parse", "--show-toplevel"]);
             match wt_cmd.output() {
                 Ok(o) if o.status.success() => String::from_utf8(o.stdout)
