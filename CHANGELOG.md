@@ -2,6 +2,73 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## 1.1.0 — 2026-12-02
+
+Driven directly by early user and dogfooding feedback after 1.0.0, backed by a 7-run
+three-family security/correctness/simplicity audit and a fresh-context two-family
+release-candidate delta audit (`openai/gpt-6.2-astra` + `anthropic/claude-fable-5.2`).
+Preserves the frozen `git-bolt-blake3-v1` format and 1.x public library API.
+
+### Added
+- **Signed-commit re-signing by default (`bolt.resign = true`, `#65`, `#66`):**
+  - Responds to real-world trial feedback from users with `commit.gpgsign = true`:
+    locally created SSH, OpenPGP, and X.509 signed commits are automatically stamped
+    with `bolt-*` headers and re-signed with the same key so `git verify-commit` and
+    GitHub "Verified" badges now cover 256-bit BLAKE3 commitments too.
+  - Cryptographically verifies BOTH the original signature over the stripped payload and
+    the replacement signature over the carrying payload (`ssh-keygen -Y check-novalidate`,
+    `gpg`/`gpgsm --verify` requiring a single `VALIDSIG` with zero error/expiry/revocation
+    statuses), enforces exact signer-key identity matching, rejects concatenated
+    multi-signature armor, and never invokes a shell for `gpg.ssh.defaultKeyCommand`.
+  - Users with hardware-touch keys who prefer single-touch signing can set
+    `git config bolt.resign false` (preserving existing signatures with a clear stderr notice).
+- **Pack- and loose-bound local digest cache for hooks (`#54`):**
+  - Responds to user feedback on a 1,114-commit monorepo where per-commit stamping took
+    1.2–1.6 s: adds a strictly local, BLAKE3-checksummed `<common_dir>/bolt-cache` bound to
+    immutable packfile hashes and file fingerprints (requiring whole-store OID disjointness
+    for composite tree/commit entries and persisting only on hook success; disable with
+    `GIT_BOLT_NO_CACHE=1`). Cuts warm monorepo commits by >30× while keeping explicit audit
+    commands (`fsck`, `check`, `id`, `coverage`) strictly raw-byte memory-only.
+- **Post-commit BLAKE3 + final SHA-1 stderr output (`#60`):**
+  - Responds to user feedback requesting immediate visibility of the stamped commit's
+    canonical 64-hex BLAKE3 ID and final SHA-1 right after `git commit`, while documenting
+    stock Git's pre-hook summary ordering in `README.md` (with upstream Git patch
+    `gitgitgadget/git#2347` submitted to refresh Git's summary OID natively).
+
+### Changed
+- **Two dedicated Simplicity Passes (`#64`, `#67`):** collapsed parallel `DigestCache`
+  maps, unified tree/header/batch/signing/CLI boilerplate, and added single-`rev-parse`
+  `GitRepo::open_if_sha1` + shared `stamp_head` hook execution (removing 1–2 `git`
+  subprocess spawns per hook) with zero 1.x public API breakage.
+- **Lean 4 formal verification (`lean/GitBolt/Chain.lean`):** replaced the list-based
+  chain relation with an explicit DAG store (`CommitStore`, `DagLinked`, executable
+  `verifyDag`/`verifyTip`), non-trivial soundness/completeness proofs, an end-to-end
+  collision-resistance composition theorem (`verified_tip_determines_commit_under_cr`),
+  and position-sensitive linear, merge-diamond, swapped-parent, and tampered-parent
+  witnesses (0 `sorry`, built in CI).
+- **Expanded planted-fault controls (`tools/controls.py`):** increased from 7 to 15
+  controls covering signing verification, signer-key equality, tip-pin comparison,
+  duplicate headers/tree entries, unmatched gitlinks, tag target types, and cache checksums.
+
+### Fixed
+- **User-reported bugs & docs (`#51`, `#53`, `#55`):** `git bolt fsck` now counts
+  verified carrying commits reachable beneath plain ref tips (`#53`); mismatch errors
+  explain non-collision causes and rejected-fetch cleanup (`#51`); `README.md` documents
+  Git 2.56 cherry-pick/rebase stamping and pre-hook summary ordering accurately (`#55`).
+- **Audit hardening (Round 3, Round 4, and RC 1.1.0 Delta Audits):**
+  - Scrubbed inherited Git environment variables across all subprocess opens; anchored
+    submodule containment to canonical superproject worktree + `common_dir`; added
+    memoized object-only `tree_has_gitlink` pruning so large 0-submodule repos never hit
+    the checkout scan budget.
+  - Bound `VerifySession` to `(common_dir, shallow)` to prevent cross-repo cache reuse;
+    staged commit digests until full verification passes; kept checking all sibling merge
+    arms above `.git/shallow` grafts so a graft on one arm never masks a missing blob on
+    another; made `verify_checked_out_submodules_with_options` idempotent/atomic.
+  - Rejected symbolic ref targets under `+blake3-<64-hex>` pinned refnames, conflicting
+    repeated `--expect` flags, malformed `blake3-` pin tokens (while allowing descriptive
+    hyphenated branch names), and detached corrupt `HEAD` in `fsck`; hardened `post-merge`
+    to require positive reflog evidence of a local merge commit.
+
 ## 1.0.0 — 2026-12-01
 
 First crates.io release and first Git release tag (`v1.0.0+blake3-<64-hex>`, digest-bound).

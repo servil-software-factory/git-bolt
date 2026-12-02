@@ -1,6 +1,6 @@
 # Quality
 
-> Status: **Official 1.0** (Servil Software Factory). Audited by repeated cross-family AI audit rounds and Lean proofs of the canonical core; no human security audit yet. See [README.md](README.md).
+> Status: **Official 1.1** (Servil Software Factory). Audited by repeated cross-family AI audit rounds (including a 7-run three-family audit and a fresh two-family 1.1.0 release-candidate delta audit) and Lean 4 DAG proofs of the canonical core; no human security audit yet. See [README.md](README.md).
 
 Following the Servil Software Factory manual, every protection layer below is stated beside what remains outside it.
 
@@ -8,7 +8,7 @@ Following the Servil Software Factory manual, every protection layer below is st
 
 `Cargo.lock` contains three entries total:
 
-- `git-bolt` (this crate, ~2,930 lines of shipped Rust across six focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `chain.rs`, `hooks.rs`, and `main.rs`)
+- `git-bolt` (this crate, ~4,075 lines of shipped Rust across eight focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain.rs`, `hooks.rs`, and `main.rs`)
 - `blake3-servil-core = "=0.12.0"` (the only direct runtime dependency, providing single-threaded BLAKE3 hashing)
 - `blake3-servil-version` (a small version-constant crate depended on by `blake3-servil-core`)
 
@@ -38,7 +38,7 @@ Run by `tools/land.py` and CI (not by `cargo build`). It strips comments, string
 
 ## Hazards, protections, and limits
 
-| Hazard | Protection in 1.0.0 | What remains outside it |
+| Hazard | Protection in 1.1.0 | What remains outside it |
 |---|---|---|
 | Repository redirects `git cat-file` via replace refs or lazy promisor fetches | Every Git subprocess sets `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. | Malicious `.git/config` hooks or a compromised `git` binary on `PATH` are outside scope. |
 | Poisoned or stale on-disk digest cache | Explicit audit commands (`git bolt fsck`, `git bolt check`, `git bolt id`, `git bolt coverage`) remain strictly raw-byte memory-only and never read or write `.git/bolt-cache`. Hook paths (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) use a strictly local, BLAKE3-checksummed `<common_dir>/bolt-cache` bound to immutable packfile hashes and `(dev, ino, size, mtime, ctime)` fingerprints (plus loose-object fingerprints with a 1-second racy-git smudge boundary), requiring whole-store OID disjointness for composite tree and verified-commit entries and persisting only on success (`GIT_BOLT_NO_CACHE=1` disables it). | Relies on local `.git/` directory integrity (already out of scope alongside `.git/config` hooks) and absence of silent in-place bit-rot inside an existing packfile without changing its file fingerprint (caught by `git bolt fsck` or `git fsck`). |
@@ -59,17 +59,25 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 
 ## Planted-fault controls (`tools/controls.py`)
 
-`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 7 planted faults:
+`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 15 planted faults:
 
 1. `skip_bolt_tree_compare` (`src/chain.rs`) — disables `bolt-tree` mismatch check.
 2. `skip_bolt_parent_compare` (`src/chain.rs`) — disables `bolt-parent` mismatch check.
 3. `ignore_missing_error_policy` (`src/hooks.rs`) — ignores `bolt.missing = error`.
 4. `ignore_malformed_ref_tx_line` (`src/hooks.rs`) — skips malformed `reference-transaction` stdin lines.
-5. `disable_no_shallow_enforcement` (`src/hooks.rs`) — ignores `--no-shallow` in `git bolt check`.
+5. `disable_no_shallow_enforcement` (`src/chain.rs`) — ignores `--no-shallow` in `git bolt check`.
 6. `allow_conflicting_expect_pin` (`src/hooks.rs`) — lets `--expect` silently override a conflicting `+blake3-` refname pin.
-7. `ignore_cache_mac_check` (`src/cache.rs`) — bypasses the BLAKE3 integrity checksum on `.git/bolt-cache`.
+7. `ignore_cache_checksum_check` (`src/cache.rs`) — bypasses the BLAKE3 integrity checksum on `.git/bolt-cache`.
+8. `skip_ssh_pubkey_match` (`src/sign.rs`) — disables SSH signer public-key equality check on re-sign.
+9. `skip_gpg_like_signer_match` (`src/sign.rs`) — disables OpenPGP/X.509 verified `VALIDSIG` fingerprint equality check on re-sign.
+10. `skip_orig_ssh_sig_verify` (`src/sign.rs`) — disables cryptographic verification of the original SSH signature before re-signing.
+11. `skip_tip_digest_compare` (`src/chain.rs`) — disables tip-pin expected BLAKE3 digest comparison.
+12. `skip_unmatched_gitlink_reject` (`src/chain.rs`) — disables `C4` unmatched `bolt-gitlink` header rejection.
+13. `skip_dup_tree_entry_reject` (`src/canonical.rs`) — disables duplicate tree entry name rejection.
+14. `skip_tag_type_check` (`src/chain.rs`) — disables annotated tag declared-vs-actual target type validation.
+15. `skip_dup_bolt_tree_reject` (`src/chain.rs`) — disables duplicate `bolt-tree blake3` header rejection.
 
-Limit: these 7 controls confirm that the core verification checks are exercised by integration tests; they do not cover every branch in the codebase.
+Limit: these 15 controls confirm that the core verification and signing checks are exercised by integration tests; they do not cover every branch in the codebase.
 
 ## Tested platforms and CI
 
