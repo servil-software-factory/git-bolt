@@ -1232,14 +1232,9 @@ pub fn inspect_commit_chain_in_session(
     // own `reachable_grafts` and `tip_submodules`, while merging into `session.cache`
     // ONLY if the entire walk passes cleanly.
     struct Pending {
-        status: CommitmentStatus,
-        unknown_companion_algorithms: Vec<String>,
+        info: VerifiedCommitInfo,
         parents: Vec<Oid>,
         is_graft: bool,
-        extra_shallow_grafts: Vec<Oid>,
-        tip_submodules: SubmoduleCoverage,
-        self_deps: Option<PackDeps>,
-        can_cache_verified: bool,
     }
 
     let mut stack: Vec<(Oid, Option<Pending>)> = vec![(*tip, None)];
@@ -1248,38 +1243,33 @@ pub fn inspect_commit_chain_in_session(
     let mut local_commit_digests: HashMap<Oid, (B3Digest, Option<PackDeps>)> = HashMap::new();
     let mut tip_unknown_cache: Vec<String> = Vec::new();
 
+    macro_rules! fail {
+        ($status:expr) => {
+            return Ok(make_fail_report(*tip, $status, tip_unknown_cache, (carrying_commits, plain_commits)))
+        };
+    }
+
     while let Some((oid, pending_opt)) = stack.pop() {
-        if let Some(pending) = pending_opt {
+        if let Some(mut pending) = pending_opt {
             active.remove(&oid);
-            let mut reachable_grafts = BTreeSet::new();
-            reachable_grafts.extend(pending.extra_shallow_grafts.iter().copied());
-            let mut pack_deps = if pending.is_graft || repo_has_shallow { None } else { pending.self_deps };
+            let mut pack_deps = if pending.is_graft || repo_has_shallow { None } else { pending.info.pack_deps.take() };
             if pending.is_graft {
-                reachable_grafts.insert(oid);
+                pending.info.reachable_grafts.insert(oid);
             } else {
                 for p in &pending.parents {
                     if let Some(pinfo) = session.cache.get_verified(p).or_else(|| local_verified.get(p)) {
-                        reachable_grafts.extend(pinfo.reachable_grafts.iter().copied());
+                        pending.info.reachable_grafts.extend(pinfo.reachable_grafts.iter().copied());
                         pack_deps = merge_pack_deps(pack_deps, pinfo.pack_deps.as_ref());
                     } else {
                         pack_deps = None;
                     }
                 }
             }
-            if !reachable_grafts.is_empty() {
+            if !pending.info.reachable_grafts.is_empty() {
                 pack_deps = None;
             }
-            local_verified.insert(
-                oid,
-                VerifiedCommitInfo {
-                    status: pending.status,
-                    unknown_companion_algorithms: pending.unknown_companion_algorithms,
-                    reachable_grafts,
-                    tip_submodules: pending.tip_submodules,
-                    pack_deps,
-                    can_cache_verified: pending.can_cache_verified,
-                },
-            );
+            pending.info.pack_deps = pack_deps;
+            local_verified.insert(oid, pending.info);
             continue;
         }
 
@@ -1287,22 +1277,12 @@ pub fn inspect_commit_chain_in_session(
             continue;
         }
         if !active.insert(oid) {
-            return Ok(make_fail_report(
-                *tip,
-                CommitmentStatus::DigestMismatch { message: format!("commit graph cycle at {}", to_hex(&oid)) },
-                tip_unknown_cache,
-                (carrying_commits, plain_commits),
-            ));
+            fail!(CommitmentStatus::DigestMismatch { message: format!("commit graph cycle at {}", to_hex(&oid)) });
         }
 
         let (kind, raw) = repo.read_object(&oid)?;
         if kind != ObjKind::Commit {
-            return Ok(make_fail_report(
-                *tip,
-                CommitmentStatus::Malformed { message: format!("expected commit for {}, got {}", to_hex(&oid), kind.as_str()) },
-                tip_unknown_cache,
-                (carrying_commits, plain_commits),
-            ));
+            fail!(CommitmentStatus::Malformed { message: format!("expected commit for {}, got {}", to_hex(&oid), kind.as_str()) });
         }
 
         let parsed = match parse_commit_detailed(raw) {
@@ -1316,18 +1296,18 @@ pub fn inspect_commit_chain_in_session(
                 if oid == *tip {
                     tip_unknown_cache = unknowns;
                 }
-                return Ok(make_fail_report(*tip, chain_err_to_status(e)?, tip_unknown_cache, (carrying_commits, plain_commits)));
+                fail!(chain_err_to_status(e)?);
             }
         };
         let is_graft = allow_shallow && repo.shallow.contains(&oid);
-        let mut extra_shallow_grafts: Vec<Oid> = Vec::new();
+        let mut reachable_grafts: BTreeSet<Oid> = BTreeSet::new();
 
-        let (commit_status, unknown_companions, tip_submodules, self_deps, can_cache_verified) = match &parsed.class {
+        let (status, unknown_companion_algorithms, tip_submodules, pack_deps, can_cache_verified) = match &parsed.class {
             CommitClass::Carrying { expected_tree, expected_parents, gitlinks } => {
                 carrying_commits += 1;
                 let (actual_tree, sub_cov, tree_deps) = match compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, gitlinks, &mut session.cache) {
                     Ok(v) => v,
-                    Err(e) => return Ok(make_fail_report(*tip, chain_err_to_status(e)?, tip_unknown_cache, (carrying_commits, plain_commits))),
+                    Err(e) => fail!(chain_err_to_status(e)?),
                 };
                 if actual_tree != *expected_tree {
                     let msg = format!(
@@ -1336,7 +1316,7 @@ pub fn inspect_commit_chain_in_session(
                         to_hex(expected_tree),
                         to_hex(&actual_tree)
                     );
-                    return Ok(make_fail_report(*tip, CommitmentStatus::DigestMismatch { message: msg }, tip_unknown_cache, (carrying_commits, plain_commits)));
+                    fail!(CommitmentStatus::DigestMismatch { message: msg });
                 }
                 let canon = build_canonical_commit(expected_tree, expected_parents, &parsed.raw);
                 let commit_own_deps = pack_deps_for_object(session.cache.disk.as_ref(), &oid);
@@ -1355,12 +1335,12 @@ pub fn inspect_commit_chain_in_session(
                                     if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary {
                                         let grafts = plain_shallow_grafts(repo, p_oid)?;
                                         if !grafts.is_empty() {
-                                            extra_shallow_grafts.extend(grafts);
+                                            reachable_grafts.extend(grafts);
                                             agg_deps = None;
                                             continue;
                                         }
                                     }
-                                    return Ok(make_fail_report(*tip, chain_err_to_status(e)?, tip_unknown_cache, (carrying_commits, plain_commits)));
+                                    fail!(chain_err_to_status(e)?);
                                 }
                             };
                         if actual_p != *exp_p {
@@ -1370,12 +1350,7 @@ pub fn inspect_commit_chain_in_session(
                                 to_hex(exp_p),
                                 to_hex(&actual_p)
                             );
-                            return Ok(make_fail_report(
-                                *tip,
-                                CommitmentStatus::DigestMismatch { message: msg },
-                                tip_unknown_cache,
-                                (carrying_commits, plain_commits),
-                            ));
+                            fail!(CommitmentStatus::DigestMismatch { message: msg });
                         }
                         agg_deps = merge_pack_deps(agg_deps, p_digest_deps.as_ref());
                     }
@@ -1390,7 +1365,7 @@ pub fn inspect_commit_chain_in_session(
                 let empty_gl = GitlinkMap::new();
                 let (_, sub_cov, _) = match walk_tree(repo, None, &parsed.tree, &empty_gl, &mut session.cache) {
                     Ok(v) => v,
-                    Err(e) => return Ok(make_fail_report(*tip, chain_err_to_status(e)?, tip_unknown_cache, (carrying_commits, plain_commits))),
+                    Err(e) => fail!(chain_err_to_status(e)?),
                 };
                 match parsed.class {
                     CommitClass::Plain => {
@@ -1410,14 +1385,9 @@ pub fn inspect_commit_chain_in_session(
         stack.push((
             oid,
             Some(Pending {
-                status: commit_status,
-                unknown_companion_algorithms: unknown_companions,
+                info: VerifiedCommitInfo { status, unknown_companion_algorithms, reachable_grafts, tip_submodules, pack_deps, can_cache_verified },
                 parents: parsed.parents,
                 is_graft,
-                extra_shallow_grafts,
-                tip_submodules,
-                self_deps,
-                can_cache_verified,
             }),
         ));
         if !is_graft {
@@ -1447,29 +1417,17 @@ pub fn inspect_commit_chain_in_session(
         for (oid, (dig, deps)) in local_commit_digests {
             session.cache.put_commit_digest(oid, dig, deps);
         }
-        let newly_cacheable: Vec<(Oid, PackDeps, usize)> = if repo_has_shallow {
-            Vec::new()
-        } else {
-            local_verified
-                .iter()
-                .filter_map(|(&oid, info)| {
-                    if info.can_cache_verified && info.status == CommitmentStatus::Verified {
-                        info.pack_deps.as_ref().map(|d| (oid, d.clone(), info.tip_submodules.legacy_sha1_gitlinks))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
         for (oid, info) in local_verified {
-            session.cache.put_verified(oid, info);
-        }
-        for (oid, deps, legacy_gl) in newly_cacheable {
-            if let Some(dig) = session.cache.get_commit(&oid)
+            if !repo_has_shallow
+                && info.can_cache_verified
+                && info.status == CommitmentStatus::Verified
+                && let Some(ref deps) = info.pack_deps
+                && let Some(dig) = session.cache.get_commit(&oid)
                 && let Some(disk) = session.cache.disk.as_mut()
             {
-                disk.put_verified_commit(oid, repo_has_shallow, Some(&deps), dig, legacy_gl);
+                disk.put_verified_commit(oid, repo_has_shallow, Some(deps), dig, info.tip_submodules.legacy_sha1_gitlinks);
             }
+            session.cache.put_verified(oid, info);
         }
     }
 
@@ -1695,25 +1653,26 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &Oid, cache: &mut D
     let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
     let b3_commit = ctx.hash_commit(&canon);
 
+    let unsigned_base = stripped_sig.as_ref().map_or(parsed.raw.as_slice(), |s| s.unsigned_raw.as_slice());
+    let carrying_unsigned = insert_bolt_headers(unsigned_base, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
     let (final_bytes, resigned) = match stripped_sig {
         Some(stripped) => {
-            let unsigned_carrying = insert_bolt_headers(&stripped.unsigned_raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
-            let armor = match crate::sign::resign_payload(repo, &stripped, &unsigned_carrying) {
+            let armor = match crate::sign::resign_payload(repo, &stripped, &carrying_unsigned) {
                 Ok(a) => a,
                 Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
             };
-            let signed_carrying = match crate::sign::attach_gpgsig_header(&unsigned_carrying, &armor) {
+            let signed_carrying = match crate::sign::attach_gpgsig_header(&carrying_unsigned, &armor) {
                 Ok(b) => b,
                 Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
             };
             // Self-check before writing to object store: must parse as Carrying + signed!
-            let check = parse_commit(signed_carrying.clone()).map_err(|e| e.message)?;
+            let check = parse_commit(signed_carrying).map_err(|e| e.message)?;
             if !matches!(check.class, CommitClass::Carrying { .. }) || !has_gpgsig_header(&check.raw) {
                 return Ok(StampOutcome::ResignFailed("re-signed commit failed self-check".into()));
             }
-            (signed_carrying, true)
+            (check.raw, true)
         }
-        None => (insert_bolt_headers(&parsed.raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks), false),
+        None => (carrying_unsigned, false),
     };
 
     let new_oid = repo.hash_object_write(ObjKind::Commit, &final_bytes)?;

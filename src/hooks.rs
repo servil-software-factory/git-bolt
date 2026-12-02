@@ -41,12 +41,7 @@ impl MissingPolicy {
     }
 }
 
-const HOOKS: [(&str, &str, &str); 4] = [
-    ("bolt-post-commit", "post-commit", "__hook-post-commit"),
-    ("bolt-post-merge", "post-merge", "__hook-post-merge"),
-    ("bolt-post-rewrite", "post-rewrite", "__hook-post-rewrite"),
-    ("bolt-reference-transaction", "reference-transaction", "__hook-reference-transaction"),
-];
+const HOOK_EVENTS: [&str; 4] = ["post-commit", "post-merge", "post-rewrite", "reference-transaction"];
 
 fn current_exe_str() -> Result<String, String> {
     let exe = env::current_exe().map_err(|e| format!("locate git-bolt executable: {e}"))?;
@@ -59,38 +54,18 @@ fn global_git_cmd() -> Result<Command, String> {
     Ok(scrubbed_git_cmd(&real_git, None))
 }
 
-fn git_config_set(global: bool, key: &str, value: &str) -> Result<(), String> {
+fn run_git_config(global: bool, args: &[&str], ok_codes: &[i32]) -> Result<(), String> {
     let mut cmd = global_git_cmd()?;
     cmd.arg("config").arg(if global { "--global" } else { "--local" });
-    let out = cmd.args([key, value]).output().map_err(|e| format!("git config {key}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("git config {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(())
-}
-
-fn git_config_unset_all(global: bool, key: &str) -> Result<(), String> {
-    let mut cmd = global_git_cmd()?;
-    cmd.arg("config").arg(if global { "--global" } else { "--local" });
-    let out = cmd.args(["--unset-all", key]).output().map_err(|e| format!("git config --unset-all {key}: {e}"))?;
-    if !out.status.success() && out.status.code() != Some(5) {
-        return Err(format!("git config --unset-all {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let out = cmd.args(args).output().map_err(|e| format!("git config {}: {e}", args.join(" ")))?;
+    if !out.status.success() && !out.status.code().is_some_and(|c| ok_codes.contains(&c)) {
+        return Err(format!("git config {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
 }
 
 fn posix_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn supports_native_config_hooks(real_git: &Path) -> bool {
@@ -111,18 +86,18 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
     }
     let exe = current_exe_str()?;
     let q_exe = posix_single_quote(&exe);
-    for (name, event, subcmd) in HOOKS {
-        git_config_set(global, &format!("hook.{name}.event"), event)?;
-        git_config_set(global, &format!("hook.{name}.command"), &format!("{q_exe} {subcmd}"))?;
+    for event in HOOK_EVENTS {
+        run_git_config(global, &[&format!("hook.bolt-{event}.event"), event], &[])?;
+        run_git_config(global, &[&format!("hook.bolt-{event}.command"), &format!("{q_exe} __hook-{event}")], &[])?;
     }
     Ok(())
 }
 
 /// Remove the four `hook.bolt-*` config entries.
 pub fn disable_bolt(global: bool) -> Result<(), String> {
-    for (name, _, _) in HOOKS {
-        git_config_unset_all(global, &format!("hook.{name}.event"))?;
-        git_config_unset_all(global, &format!("hook.{name}.command"))?;
+    for event in HOOK_EVENTS {
+        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
+        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
     }
     Ok(())
 }
@@ -130,7 +105,7 @@ pub fn disable_bolt(global: bool) -> Result<(), String> {
 /// Set the missing-header policy (`ignore` | `warn` | `error`) via `bolt.missing`.
 pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
     let parsed = MissingPolicy::parse(policy)?;
-    git_config_set(global, "bolt.missing", parsed.as_str())
+    run_git_config(global, &["bolt.missing", parsed.as_str()], &[])
 }
 
 fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
@@ -169,15 +144,14 @@ fn load_resign_enabled(repo: &GitRepo) -> Result<bool, String> {
     }
 }
 
-pub fn run_post_commit_hook() -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
-        return Ok(());
-    }
-    let mut repo = GitRepo::open(None)?;
-    let head_oid = repo.rev_parse("HEAD")?;
-    let resign_enabled = load_resign_enabled(&repo)?;
+fn hook_disabled() -> bool {
+    env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1")
+}
+
+fn stamp_head(repo: &mut GitRepo, head_oid: Oid) -> Result<(), String> {
+    let resign_enabled = load_resign_enabled(repo)?;
     let mut cache = DigestCache::open_disk(&repo.common_dir);
-    let (new_oid, b3_commit, resigned) = match stamp_commit_in_cache(&mut repo, &head_oid, &mut cache, resign_enabled)? {
+    let (new_oid, b3_commit, resigned) = match stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)? {
         StampOutcome::Unchanged => return Ok(()),
         StampOutcome::SkippedSigned => {
             let sha1_hex = to_hex(&head_oid);
@@ -221,23 +195,29 @@ pub fn run_post_commit_hook() -> Result<(), String> {
     }
     cache.persist();
     let sha1_hex = to_hex(&new_oid);
-    if resigned {
-        eprintln!("git-bolt: blake3 {} (sha1 {}, re-signed)", to_hex(&b3_commit), &sha1_hex[..7]);
-    } else {
-        eprintln!("git-bolt: blake3 {} (sha1 {})", to_hex(&b3_commit), &sha1_hex[..7]);
-    }
+    let suffix = if resigned { ", re-signed" } else { "" };
+    eprintln!("git-bolt: blake3 {} (sha1 {}{suffix})", to_hex(&b3_commit), &sha1_hex[..7]);
     Ok(())
 }
 
+pub fn run_post_commit_hook() -> Result<(), String> {
+    if hook_disabled() {
+        return Ok(());
+    }
+    let Some(mut repo) = GitRepo::open_if_sha1(None)? else {
+        return Ok(());
+    };
+    let head_oid = repo.rev_parse("HEAD")?;
+    stamp_head(&mut repo, head_oid)
+}
+
 pub fn run_post_merge_hook() -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
+    if hook_disabled() || env::args().nth(2).as_deref() == Some("1") {
         return Ok(());
     }
-    // Git passes "1" as the first hook argument for squash merges (where HEAD is unchanged).
-    if env::args().nth(2).as_deref() == Some("1") {
+    let Some(mut repo) = GitRepo::open_if_sha1(None)? else {
         return Ok(());
-    }
-    let mut repo = GitRepo::open(None)?;
+    };
     let head_oid = repo.rev_parse("HEAD")?;
     let (kind, raw) = repo.read_object(&head_oid).map_err(|e| e.message)?;
     if kind != ObjKind::Commit {
@@ -258,17 +238,20 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     if on_remote.status.success() && !on_remote.stdout.is_empty() {
         return Ok(());
     }
-    run_post_commit_hook()
+    stamp_head(&mut repo, head_oid)
 }
 
 pub fn run_post_rewrite_hook() -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") || is_explicit_sha256_repo() {
+    if hook_disabled() {
         return Ok(());
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| "post-rewrite stdin is not valid UTF-8".to_string())?;
-    let repo = GitRepo::open(None)?;
-    let head_hex = to_hex(&repo.rev_parse("HEAD")?);
+    let Some(mut repo) = GitRepo::open_if_sha1(None)? else {
+        return Ok(());
+    };
+    let head_oid = repo.rev_parse("HEAD")?;
+    let head_hex = to_hex(&head_oid);
     let mut saw_any = false;
     let mut head_was_rewritten = false;
     for line in text.lines() {
@@ -284,7 +267,7 @@ pub fn run_post_rewrite_hook() -> Result<(), String> {
     if saw_any && !head_was_rewritten {
         return Ok(());
     }
-    run_post_commit_hook()
+    stamp_head(&mut repo, head_oid)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

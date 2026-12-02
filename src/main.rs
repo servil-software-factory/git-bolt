@@ -30,15 +30,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let first = args[0].as_str();
-    let res: Result<i32, String> = match first {
-        "__hook-post-commit" => run_post_commit_hook().map(|()| 0),
-        "__hook-post-merge" => run_post_merge_hook().map(|()| 0),
-        "__hook-post-rewrite" => run_post_rewrite_hook().map(|()| 0),
-        "__hook-reference-transaction" => {
-            let phase = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            run_reference_transaction_hook(phase).map(|()| 0)
-        }
+    let res: Result<(), String> = match args[0].as_str() {
+        "__hook-post-commit" => run_post_commit_hook(),
+        "__hook-post-merge" => run_post_merge_hook(),
+        "__hook-post-rewrite" => run_post_rewrite_hook(),
+        "__hook-reference-transaction" => run_reference_transaction_hook(args.get(1).map_or("", String::as_str)),
         "enable" => cmd_enable_disable(&args[1..], true),
         "disable" => cmd_enable_disable(&args[1..], false),
         "policy" => cmd_policy(&args[1..]),
@@ -48,14 +44,13 @@ fn main() -> ExitCode {
         "fsck" => cmd_fsck(&args[1..]),
         "-V" | "--version" | "version" => {
             println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
+            Ok(())
         }
         other => Err(format!("unknown subcommand {other:?}\n\n{USAGE}")),
     };
 
     match res {
-        Ok(0) => ExitCode::SUCCESS,
-        Ok(c) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
+        Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("git-bolt: error: {msg}");
             ExitCode::from(1)
@@ -63,7 +58,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_enable_disable(args: &[String], enable: bool) -> Result<i32, String> {
+fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
     let (mut global, mut local) = (false, false);
     for a in args {
         match a.as_str() {
@@ -75,9 +70,7 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> Result<i32, String> {
     if global && local {
         return Err("cannot pass both --global and --local".into());
     }
-    if !global && !local {
-        global = true;
-    }
+    let global = !local;
     if enable {
         enable_bolt(global)?;
         let scope = if global { "global" } else { "repository" };
@@ -86,35 +79,31 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> Result<i32, String> {
         disable_bolt(global)?;
         println!("Disabled git-bolt ({}).", if global { "global" } else { "local" });
     }
-    Ok(0)
+    Ok(())
 }
 
-fn cmd_policy(args: &[String]) -> Result<i32, String> {
-    let mut missing: Option<String> = None;
+fn cmd_policy(args: &[String]) -> Result<(), String> {
+    let mut missing: Option<&str> = None;
     let (mut global, mut local) = (false, false);
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--missing" => {
-                i += 1;
-                missing = Some(args.get(i).ok_or("--missing requires ignore, warn, or error")?.clone());
-            }
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--missing" => missing = Some(it.next().ok_or("--missing requires ignore, warn, or error")?.as_str()),
             "--global" => global = true,
             "--local" => local = true,
             other => return Err(format!("unknown option for policy: {other}")),
         }
-        i += 1;
     }
     if global && local {
         return Err("cannot pass both --global and --local".into());
     }
     let pol = missing.ok_or("usage: git bolt policy --missing ignore|warn|error [--global | --local]")?;
-    set_missing_policy(global, &pol)?;
+    set_missing_policy(global, pol)?;
     println!("Set bolt.missing = {pol} ({}).", if global { "global" } else { "local" });
-    Ok(0)
+    Ok(())
 }
 
-fn cmd_coverage(args: &[String]) -> Result<i32, String> {
+fn cmd_coverage(args: &[String]) -> Result<(), String> {
     let mut verbose = false;
     for a in args {
         match a.as_str() {
@@ -124,14 +113,14 @@ fn cmd_coverage(args: &[String]) -> Result<i32, String> {
     }
     let mut repo = GitRepo::open(None)?;
     println!("{}", coverage_report_verbose(&mut repo, verbose)?);
-    Ok(0)
+    Ok(())
 }
 
-fn cmd_id(args: &[String]) -> Result<i32, String> {
+fn cmd_id(args: &[String]) -> Result<(), String> {
     if args.len() > 1 {
         return Err("usage: git bolt id [<rev>]".into());
     }
-    let rev = args.first().map(|s| s.as_str()).unwrap_or("HEAD");
+    let rev = args.first().map_or("HEAD", String::as_str);
     let mut repo = GitRepo::open(None)?;
     let oid = repo.rev_parse(rev)?;
     let commit_oid = peel_to_commit(&mut repo, &oid).map_err(|e| e.message)?;
@@ -139,22 +128,18 @@ fn cmd_id(args: &[String]) -> Result<i32, String> {
     let report = verify_commit_chain(&mut repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
     let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
     println!("{}", to_hex(&dig));
-    Ok(0)
+    Ok(())
 }
 
-fn cmd_check(args: &[String]) -> Result<i32, String> {
-    let mut rev: Option<String> = None;
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    let mut rev: Option<&str> = None;
     let mut expected: Option<[u8; 32]> = None;
-    let mut no_shallow = false;
-    let mut strict = false;
-    let mut verify_submodules = false;
-    let mut json = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let (mut no_shallow, mut strict, mut verify_submodules, mut json) = (false, false, false, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
             "--expect" => {
-                i += 1;
-                let h = args.get(i).ok_or("--expect requires 64-hex BLAKE3 digest")?;
+                let h = it.next().ok_or("--expect requires 64-hex BLAKE3 digest")?;
                 let dig = decode_lower_hex::<32>(h)?;
                 expected = git_bolt::hex::agree(expected, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
             }
@@ -167,12 +152,11 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
                 if rev.is_some() {
                     return Err("usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]".into());
                 }
-                rev = Some(other.to_owned());
+                rev = Some(other);
             }
         }
-        i += 1;
     }
-    let target = rev.as_deref().unwrap_or("HEAD");
+    let target = rev.unwrap_or("HEAD");
     let mut repo = GitRepo::open(None)?;
     let report = inspect_revision(&mut repo, target, expected.as_ref(), no_shallow, verify_submodules)?;
     if json {
@@ -192,10 +176,10 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     if !json {
         println!("{}", format_verify_report_human(target, &report)?);
     }
-    Ok(0)
+    Ok(())
 }
 
-fn cmd_fsck(args: &[String]) -> Result<i32, String> {
+fn cmd_fsck(args: &[String]) -> Result<(), String> {
     let mut no_shallow = false;
     for a in args {
         match a.as_str() {
@@ -205,5 +189,5 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
     }
     let mut repo = GitRepo::open(None)?;
     println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
-    Ok(0)
+    Ok(())
 }

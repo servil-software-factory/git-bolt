@@ -60,8 +60,6 @@ pub struct FileFingerprint {
 }
 
 impl FileFingerprint {
-    const BYTE_LEN: usize = 56;
-
     #[cfg(unix)]
     fn from_regular_file(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -122,9 +120,9 @@ impl PackDeps {
         if other.0.is_empty() {
             return;
         }
-        let mut set: BTreeSet<u32> = self.0.iter().copied().collect();
-        set.extend(other.0.iter().copied());
-        self.0 = set.into_iter().collect();
+        self.0.extend_from_slice(&other.0);
+        self.0.sort_unstable();
+        self.0.dedup();
     }
 }
 
@@ -146,34 +144,19 @@ struct PackInfo {
 }
 
 impl PackInfo {
-    fn object_count(&self) -> usize {
-        usize::try_from(self.fanout[255]).unwrap_or(0)
+    fn oids_slice(&self) -> &[[u8; 20]] {
+        self.oids.as_chunks::<20>().0
     }
 
-    fn oid_at(&self, idx: usize) -> &[u8; 20] {
-        let start = idx * 20;
-        self.oids[start..start + 20].try_into().unwrap()
+    fn object_count(&self) -> usize {
+        self.oids_slice().len()
     }
 
     fn contains(&self, oid: &Oid) -> bool {
         let b = usize::from(oid[0]);
         let lo = if b == 0 { 0 } else { usize::try_from(self.fanout[b - 1]).unwrap_or(0) };
         let hi = usize::try_from(self.fanout[b]).unwrap_or(0);
-        if lo >= hi {
-            return false;
-        }
-        let mut left = lo;
-        let mut right = hi;
-        while left < right {
-            let mid = left + (right - left) / 2;
-            let entry = self.oid_at(mid);
-            match entry.cmp(oid) {
-                std::cmp::Ordering::Equal => return true,
-                std::cmp::Ordering::Less => left = mid + 1,
-                std::cmp::Ordering::Greater => right = mid,
-            }
-        }
-        false
+        self.oids_slice().get(lo..hi).is_some_and(|bucket| bucket.binary_search(oid).is_ok())
     }
 
     /// Strictly parse a Git pack `.idx` v2 file and verify its header, fanout table,
@@ -214,24 +197,19 @@ impl PackInfo {
             return None;
         }
         let oid_slice = &bytes[1032..1032 + oid_bytes_len];
+        let (oid_table, rem) = oid_slice.as_chunks::<20>();
+        if !rem.is_empty() {
+            return None;
+        }
         // Verify every fanout bucket's first byte and strict ascending OID order so binary
         // search is guaranteed sound even on a malformed `.idx`.
         let mut start = 0usize;
         for (b, &end_u32) in fanout.iter().enumerate() {
             let end = usize::try_from(end_u32).ok()?;
             let b_u8 = u8::try_from(b).ok()?;
-            let mut prev_oid: Option<&[u8]> = None;
-            for i in start..end {
-                let cur = &oid_slice[i * 20..(i + 1) * 20];
-                if cur[0] != b_u8 {
-                    return None;
-                }
-                if let Some(prev) = prev_oid
-                    && prev >= cur
-                {
-                    return None;
-                }
-                prev_oid = Some(cur);
+            let bucket = oid_table.get(start..end)?;
+            if bucket.iter().any(|cur| cur[0] != b_u8) || bucket.windows(2).any(|w| w[0] >= w[1]) {
+                return None;
             }
             start = end;
         }
@@ -398,11 +376,8 @@ impl ObjectIndex {
                 }
             }
         }
-        for i in 0..packs.len() {
-            let pi = &packs[i];
-            let count_i = pi.object_count();
-            for k in 0..count_i {
-                let oid = pi.oid_at(k);
+        for (i, pi) in packs.iter().enumerate() {
+            for oid in pi.oids_slice() {
                 for pj in &packs[i + 1..] {
                     probes += 1;
                     if probes > MAX_OVERLAP_PROBES {
@@ -556,37 +531,31 @@ impl DiskCache {
     }
 
     fn load_existing(&mut self) {
-        let Ok(meta) = fs::symlink_metadata(&self.cache_path) else {
-            return;
-        };
-        let Ok(file_len) = usize::try_from(meta.len()) else {
-            return;
-        };
+        let _ = self.try_load_existing();
+    }
+
+    fn try_load_existing(&mut self) -> Option<()> {
+        let meta = fs::symlink_metadata(&self.cache_path).ok()?;
+        let file_len = usize::try_from(meta.len()).ok()?;
         if !meta.file_type().is_file() || file_len > MAX_CACHE_FILE_BYTES {
-            return;
+            return None;
         }
-        let Ok(bytes) = fs::read(&self.cache_path) else {
-            return;
-        };
+        let bytes = fs::read(&self.cache_path).ok()?;
         if bytes.len() < CACHE_MAGIC.len() + 32 || &bytes[..CACHE_MAGIC.len()] != CACHE_MAGIC {
-            return;
+            return None;
         }
         let body = &bytes[..bytes.len() - 32];
         let stored_mac = &bytes[bytes.len() - 32..];
         if compute_cache_mac(body).as_slice() != stored_mac {
-            return;
+            return None;
         }
 
         let mut r = Reader::new(&body[CACHE_MAGIC.len()..]);
-        let Some(pack_count) = r.count(MAX_PACKS) else {
-            return;
-        };
+        let pack_count = r.count(MAX_PACKS)?;
         let mut old_to_new: Vec<Option<u32>> = Vec::with_capacity(pack_count);
         let mut dropped_any = false;
         for _ in 0..pack_count {
-            let (Some(pack_hash), Some(pack_fp), Some(idx_fp)) = (r.arr::<20>(), FileFingerprint::decode(&mut r), FileFingerprint::decode(&mut r)) else {
-                return;
-            };
+            let (pack_hash, pack_fp, idx_fp) = (r.arr::<20>()?, FileFingerprint::decode(&mut r)?, FileFingerprint::decode(&mut r)?);
             let mapped = self.index.pack_by_hash.get(&pack_hash).copied().filter(|&live_idx| {
                 usize::try_from(live_idx).ok().and_then(|i| self.index.packs.get(i)).is_some_and(|live| live.pack_fp == pack_fp && live.idx_fp == idx_fp)
             });
@@ -595,44 +564,34 @@ impl DiskCache {
         }
 
         // 1. Pack-only verified carrying commits (highest leverage first in entry budget)
-        let Some(verified_commits) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+        let verified_commits = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, deps_opt, dig, legacy_gl) = (r.arr::<20>()?, decode_mapped_deps(r, &old_to_new)?, r.arr::<32>()?, usize::try_from(r.u32()?).ok()?);
             Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|d| (oid, (d, dig, legacy_gl))))
-        }) else {
-            return;
-        };
+        })?;
 
         // 2. Pack-only plain trees
-        let Some(trees_pack) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+        let trees_pack = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, deps_opt, dig, height, legacy_gl) =
                 (r.arr::<20>()?, decode_mapped_deps(r, &old_to_new)?, r.arr::<32>()?, usize::try_from(r.u32()?).ok()?, usize::try_from(r.u32()?).ok()?);
             Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|d| (oid, (d, dig, height, legacy_gl))))
-        }) else {
-            return;
-        };
+        })?;
 
         // 3. Loose blobs
-        let Some(blobs_loose) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+        let blobs_loose = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, fp, dig) = (r.arr::<20>()?, FileFingerprint::decode(r)?, r.arr::<32>()?);
-            let live = self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp)
-                && fp.mtime_sec < self.index.scan_started_sec
-                && fp.ctime_sec < self.index.scan_started_sec;
+            let live = self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp) && self.fp_is_racily_clean(&fp);
             Some(live.then_some((oid, (fp, dig))))
-        }) else {
-            return;
-        };
+        })?;
 
         // 4. Packed blobs
-        let Some(blobs_pack) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+        let blobs_pack = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, old_idx, dig) = (r.arr::<20>()?, usize::try_from(r.u32()?).ok()?, r.arr::<32>()?);
             let mapped = old_to_new.get(old_idx).copied().flatten().filter(|&live_idx| self.index.locate(&oid) == ObjectLocation::UniquePack(live_idx));
             Some(mapped.map(|live_idx| (oid, (live_idx, dig))))
-        }) else {
-            return;
-        };
+        })?;
 
         if !r.is_eof() {
-            return;
+            return None;
         }
         self.blobs_pack = blobs_pack;
         self.blobs_loose = blobs_loose;
@@ -641,6 +600,7 @@ impl DiskCache {
         if dropped_any {
             self.dirty = true;
         }
+        Some(())
     }
 
     /// Atomically persist the validated cache to `<common_dir>/bolt-cache`.
@@ -650,7 +610,6 @@ impl DiskCache {
         if !self.dirty {
             return;
         }
-        // Compute capped section counts first so capacity calculation is strictly bounded.
         let mut budget = MAX_CACHE_ENTRIES;
         let vc_n = self.verified_commits.len().min(budget);
         budget -= vc_n;
@@ -660,14 +619,7 @@ impl DiskCache {
         budget -= bl_n;
         let bp_n = self.blobs_pack.len().min(budget);
 
-        let cap = CACHE_MAGIC.len()
-            + 32
-            + self.index.packs.len().saturating_mul(20 + 2 * FileFingerprint::BYTE_LEN)
-            + vc_n.saturating_mul(68)
-            + tp_n.saturating_mul(72)
-            + bl_n.saturating_mul(108)
-            + bp_n.saturating_mul(56);
-        let mut out = Vec::with_capacity(cap.min(MAX_CACHE_FILE_BYTES));
+        let mut out = Vec::new();
         out.extend_from_slice(CACHE_MAGIC);
 
         let Ok(pack_len_u32) = u32::try_from(self.index.packs.len()) else {

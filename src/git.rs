@@ -79,27 +79,15 @@ impl StoreError {
 
 /// Locate the stock `git` executable (`GIT_BOLT_REAL_GIT`, `PATH`, or standard system paths).
 pub fn resolve_real_git() -> Result<PathBuf, String> {
-    if let Ok(explicit) = env::var("GIT_BOLT_REAL_GIT") {
-        let p = PathBuf::from(&explicit);
-        if is_executable_file(&p) {
-            return Ok(fs::canonicalize(&p).unwrap_or(p));
-        }
-    }
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            let candidate = dir.join("git");
-            if is_executable_file(&candidate) {
-                return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
-        }
-    }
-    for fallback in ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"] {
-        let p = PathBuf::from(fallback);
-        if is_executable_file(&p) {
-            return Ok(fs::canonicalize(&p).unwrap_or(p));
-        }
-    }
-    Err("could not locate `git` executable on PATH".into())
+    let explicit = env::var("GIT_BOLT_REAL_GIT").ok().map(PathBuf::from).into_iter();
+    let on_path = env::var_os("PATH").into_iter().flat_map(|p| env::split_paths(&p).map(|d| d.join("git")).collect::<Vec<_>>());
+    let fallbacks = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].into_iter().map(PathBuf::from);
+    explicit
+        .chain(on_path)
+        .chain(fallbacks)
+        .find(|p| is_executable_file(p))
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .ok_or_else(|| "could not locate `git` executable on PATH".into())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -138,13 +126,9 @@ impl BatchProc {
 
     fn send_cmd(&mut self, verb: &str, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
         let hex = to_hex(oid);
-        self.stdin.write_all(verb.as_bytes()).map_err(|e| StoreError::failed(format!("cat-file write: {e}")))?;
-        self.stdin.write_all(b" ").map_err(|e| StoreError::failed(format!("cat-file write: {e}")))?;
-        self.stdin.write_all(hex.as_bytes()).map_err(|e| StoreError::failed(format!("cat-file write: {e}")))?;
-        self.stdin.write_all(b"\n").map_err(|e| StoreError::failed(format!("cat-file write: {e}")))?;
-        self.stdin.flush().map_err(|e| StoreError::failed(format!("cat-file flush: {e}")))?;
+        writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
         let line = read_bounded_batch_line(&mut self.stdout)?;
-        parse_batch_header(&line, oid)
+        parse_batch_header(&line, oid, &hex)
     }
 
     fn read_trailing_lf(&mut self) -> Result<(), StoreError> {
@@ -192,6 +176,12 @@ pub(crate) fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Comma
 
 impl GitRepo {
     pub fn open(dir: Option<&Path>) -> Result<Self, String> {
+        Self::open_if_sha1(dir)?.ok_or_else(|| "unsupported git object format \"sha256\"; git-bolt requires sha1".into())
+    }
+
+    /// Open a repository using a single `git rev-parse` probe, returning `Ok(None)` ONLY when
+    /// `git rev-parse --show-object-format` explicitly succeeds and reports `"sha256"` (M7).
+    pub(crate) fn open_if_sha1(dir: Option<&Path>) -> Result<Option<Self>, String> {
         let real_git = resolve_real_git()?;
         let mut cmd = scrubbed_git_cmd(&real_git, None);
         if let Some(d) = dir {
@@ -210,6 +200,9 @@ impl GitRepo {
         let git_dir = PathBuf::from(lines[0]);
         let common_dir = PathBuf::from(lines[1]);
         let is_bare = lines[2] == "true";
+        if lines[3] == "sha256" {
+            return Ok(None);
+        }
         if lines[3] != "sha1" {
             return Err(format!("unsupported git object format {:?}; git-bolt requires sha1", lines[3]));
         }
@@ -247,7 +240,7 @@ impl GitRepo {
             }
         };
 
-        Ok(Self { real_git, git_dir, common_dir, is_bare, work_tree_path, shallow, batch: None })
+        Ok(Some(Self { real_git, git_dir, common_dir, is_bare, work_tree_path, shallow, batch: None }))
     }
 
     pub fn cmd(&self) -> Command {
@@ -452,21 +445,24 @@ fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String
     String::from_utf8(raw).map_err(|_| StoreError::failed("non-UTF-8 cat-file header"))
 }
 
-fn parse_batch_header(header: &str, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
-    let hex = to_hex(oid);
-    if header == format!("{hex} missing") || header == format!("{hex} ambiguous") {
+fn parse_batch_header(header: &str, oid: &Oid, hex: &str) -> Result<(ObjKind, u64), StoreError> {
+    let Some((got_hex, rest)) = header.split_once(' ') else {
+        return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
+    };
+    if got_hex != hex {
+        return Err(StoreError::failed(format!("cat-file oid mismatch: expected {hex}, got {got_hex}")));
+    }
+    if rest == "missing" || rest == "ambiguous" {
         return Err(StoreError::missing(oid));
     }
-    let parts: Vec<&str> = header.split(' ').collect();
-    if parts.len() != 3 {
+    let Some((kind_s, size_s)) = rest.split_once(' ') else {
+        return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
+    };
+    if size_s.contains(' ') {
         return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
     }
-    let got_oid = decode_lower_hex::<20>(parts[0]).map_err(|e| StoreError::failed(format!("bad cat-file oid: {e}")))?;
-    if got_oid != *oid {
-        return Err(StoreError::failed(format!("cat-file oid mismatch: expected {hex}, got {}", parts[0])));
-    }
-    let kind = ObjKind::from_bytes(parts[1].as_bytes()).map_err(StoreError::failed)?;
-    let size = parts[2].parse::<u64>().map_err(|e| StoreError::failed(format!("bad cat-file size: {e}")))?;
+    let kind = ObjKind::from_bytes(kind_s.as_bytes()).map_err(StoreError::failed)?;
+    let size = size_s.parse::<u64>().map_err(|e| StoreError::failed(format!("bad cat-file size: {e}")))?;
     Ok((kind, size))
 }
 

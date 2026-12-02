@@ -345,9 +345,13 @@ fn verify_ssh_sig(program: &str, tmp_dir: &Path, label: &str, payload: &[u8], ar
     Ok(())
 }
 
+fn cfg_nonempty(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
+    Ok(repo.config_get_checked(key)?.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+}
+
 fn sign_ssh(repo: &GitRepo, stripped: &StrippedSig, unsigned: &[u8]) -> Result<String, String> {
     let orig_pk = extract_ssh_sig_pubkey(&stripped.orig_armor)?;
-    let program = repo.config_get_checked("gpg.ssh.program")?.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh-keygen".to_owned());
+    let program = cfg_nonempty(repo, "gpg.ssh.program")?.unwrap_or_else(|| "ssh-keygen".to_owned());
     let (key_val, is_literal) = resolve_ssh_key(repo)?;
 
     let tmp_dir = create_private_temp_dir(&repo.git_dir)?;
@@ -424,16 +428,12 @@ fn sign_gpg_like(repo: &GitRepo, stripped: &StrippedSig, unsigned: &[u8]) -> Res
     let format = stripped.format;
     let orig_signer = extract_gpg_like_signer_id(format, &stripped.orig_armor)?;
     let program = match format {
-        SigFormat::OpenPgp => repo
-            .config_get_checked("gpg.openpgp.program")?
-            .filter(|s| !s.trim().is_empty())
-            .or(repo.config_get_checked("gpg.program")?.filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "gpg".to_owned()),
-        SigFormat::X509 => repo.config_get_checked("gpg.x509.program")?.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "gpgsm".to_owned()),
+        SigFormat::OpenPgp => cfg_nonempty(repo, "gpg.openpgp.program")?.or(cfg_nonempty(repo, "gpg.program")?).unwrap_or_else(|| "gpg".to_owned()),
+        SigFormat::X509 => cfg_nonempty(repo, "gpg.x509.program")?.unwrap_or_else(|| "gpgsm".to_owned()),
         SigFormat::Ssh => return Err("internal error: ssh passed to sign_gpg_like".into()),
     };
-    let key = match repo.config_get_checked("user.signingkey")?.filter(|s| !s.trim().is_empty()) {
-        Some(k) => k.trim().to_owned(),
+    let key = match cfg_nonempty(repo, "user.signingkey")? {
+        Some(k) => k,
         None => extract_committer_ident(unsigned)?,
     };
     if key.starts_with('-') {
@@ -486,22 +486,20 @@ fn extract_gpg_like_signer_id(format: SigFormat, armor: &str) -> Result<Vec<u8>,
     }
 }
 
-/// Extract canonical signer identity (Issuer Fingerprint if present, else Issuer Key ID)
-/// from an ASCII-armored OpenPGP signature packet (RFC 4880 / RFC 9580).
-pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> {
+fn dearmor(armor: &str, labels: &[&str], pgp_headers: bool, kind: &str) -> Result<Vec<u8>, String> {
     let norm = normalize_armor(armor);
     let mut b64 = Vec::new();
     let mut saw_begin = false;
-    let mut in_body = false;
+    let mut in_body = !pgp_headers;
     let mut saw_end = false;
     for line in norm.lines() {
         if !saw_begin {
-            if line == "-----BEGIN PGP SIGNATURE-----" {
+            if labels.iter().any(|l| line == format!("-----BEGIN {l}-----")) {
                 saw_begin = true;
             }
             continue;
         }
-        if line == "-----END PGP SIGNATURE-----" {
+        if labels.iter().any(|l| line == format!("-----END {l}-----")) {
             saw_end = true;
             break;
         }
@@ -512,15 +510,44 @@ pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> 
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with('=') {
+        if pgp_headers && trimmed.starts_with('=') {
             continue;
         }
         b64.extend_from_slice(trimmed.as_bytes());
     }
     if !saw_begin || !in_body || !saw_end || b64.is_empty() {
-        return Err("malformed OpenPGP signature armor".into());
+        return Err(format!("malformed {kind} signature armor"));
     }
-    let pkt = decode_base64(&b64)?;
+    decode_base64(&b64)
+}
+
+fn take_bytes<'a>(input: &mut &'a [u8], n: usize, err: &str) -> Result<&'a [u8], String> {
+    let (head, tail) = input.split_at_checked(n).ok_or_else(|| err.to_owned())?;
+    *input = tail;
+    Ok(head)
+}
+
+fn take_len_prefixed<'a>(input: &mut &'a [u8], width: usize, err: &str) -> Result<&'a [u8], String> {
+    let len_bytes = take_bytes(input, width, err)?;
+    let len = match width {
+        2 => usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]])),
+        4 => usize::try_from(u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])).map_err(|_| err.to_owned())?,
+        _ => return Err(err.to_owned()),
+    };
+    take_bytes(input, len, err)
+}
+
+fn tagged_id(tag: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut id = Vec::with_capacity(1 + bytes.len());
+    id.push(tag);
+    id.extend_from_slice(bytes);
+    id
+}
+
+/// Extract canonical signer identity (Issuer Fingerprint if present, else Issuer Key ID)
+/// from an ASCII-armored OpenPGP signature packet (RFC 4880 / RFC 9580).
+pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> {
+    let pkt = dearmor(armor, &["PGP SIGNATURE"], true, "OpenPGP")?;
     let (tag, body) = parse_openpgp_packet(&pkt)?;
     if tag != 2 || body.is_empty() {
         return Err("expected OpenPGP signature packet (tag 2)".into());
@@ -530,55 +557,13 @@ pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> 
             if body.len() < 15 || body[1] != 5 {
                 return Err("truncated OpenPGP v3 signature packet".into());
             }
-            let mut id = Vec::with_capacity(9);
-            id.push(16);
-            id.extend_from_slice(&body[7..15]);
-            Ok(id)
+            Ok(tagged_id(16, &body[7..15]))
         }
         4 | 6 => {
-            let (hashed, rest) = if body[0] == 4 {
-                if body.len() < 6 {
-                    return Err("truncated OpenPGP v4 signature packet".into());
-                }
-                let hlen = usize::from(u16::from_be_bytes([body[4], body[5]]));
-                let hend = 6usize.checked_add(hlen).ok_or("OpenPGP hashed length overflow")?;
-                if hend > body.len() {
-                    return Err("truncated OpenPGP v4 hashed subpackets".into());
-                }
-                (&body[6..hend], &body[hend..])
-            } else {
-                if body.len() < 8 {
-                    return Err("truncated OpenPGP v6 signature packet".into());
-                }
-                let hlen = usize::try_from(u32::from_be_bytes([body[4], body[5], body[6], body[7]])).map_err(|_| "OpenPGP v6 length overflow")?;
-                let hend = 8usize.checked_add(hlen).ok_or("OpenPGP v6 hashed length overflow")?;
-                if hend > body.len() {
-                    return Err("truncated OpenPGP v6 hashed subpackets".into());
-                }
-                (&body[8..hend], &body[hend..])
-            };
-            let unhashed = if body[0] == 4 {
-                if rest.len() < 2 {
-                    return Err("truncated OpenPGP v4 unhashed length".into());
-                }
-                let ulen = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
-                let uend = 2usize.checked_add(ulen).ok_or("OpenPGP unhashed length overflow")?;
-                if uend > rest.len() {
-                    return Err("truncated OpenPGP v4 unhashed subpackets".into());
-                }
-                &rest[2..uend]
-            } else {
-                if rest.len() < 4 {
-                    return Err("truncated OpenPGP v6 unhashed length".into());
-                }
-                let ulen = usize::try_from(u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]])).map_err(|_| "OpenPGP v6 unhashed length overflow")?;
-                let uend = 4usize.checked_add(ulen).ok_or("OpenPGP v6 unhashed length overflow")?;
-                if uend > rest.len() {
-                    return Err("truncated OpenPGP v6 unhashed subpackets".into());
-                }
-                &rest[4..uend]
-            };
-
+            let width = if body[0] == 4 { 2 } else { 4 };
+            let mut cur = body.get(4..).ok_or("truncated OpenPGP signature packet")?;
+            let hashed = take_len_prefixed(&mut cur, width, "truncated OpenPGP hashed subpackets")?;
+            let unhashed = take_len_prefixed(&mut cur, width, "truncated OpenPGP unhashed subpackets")?;
             let mut fp: Option<Vec<u8>> = None;
             let mut key_id: Option<Vec<u8>> = None;
             // Only accept Issuer Fingerprint (subpacket 33) from the authenticated `hashed`
@@ -589,15 +574,9 @@ pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> 
                 scan_openpgp_subpackets(unhashed, &mut fp, &mut key_id, false)?;
             }
             if let Some(f) = fp {
-                let mut id = Vec::with_capacity(1 + f.len());
-                id.push(33);
-                id.extend_from_slice(&f);
-                Ok(id)
+                Ok(tagged_id(33, &f))
             } else if let Some(k) = key_id {
-                let mut id = Vec::with_capacity(1 + k.len());
-                id.push(16);
-                id.extend_from_slice(&k);
-                Ok(id)
+                Ok(tagged_id(16, &k))
             } else {
                 Err("OpenPGP signature packet lacks issuer fingerprint or key ID".into())
             }
@@ -706,51 +685,28 @@ fn scan_openpgp_subpackets(mut area: &[u8], fp: &mut Option<Vec<u8>>, key_id: &m
 
 const MAX_ASN1_DEPTH: usize = 16;
 
+fn take_asn1_tag<'a>(input: &mut &'a [u8], expected: u8, depth: usize, err: &str) -> Result<&'a [u8], String> {
+    let (tag, val, rest) = read_asn1_tlv(input, depth)?;
+    if tag != expected {
+        return Err(err.to_owned());
+    }
+    *input = rest;
+    Ok(val)
+}
+
 /// Extract the exact raw DER `SignerIdentifier` (`sid`) from an X.509 CMS `SignedData` signature.
 pub(crate) fn extract_x509_signer_id(armor: &str) -> Result<Vec<u8>, String> {
-    let norm = normalize_armor(armor);
-    let mut b64 = Vec::new();
-    let mut in_body = false;
-    let mut saw_end = false;
-    for line in norm.lines() {
-        if line == "-----BEGIN SIGNED MESSAGE-----" || line == "-----BEGIN SIGNATURE-----" {
-            in_body = true;
-            continue;
-        }
-        if line == "-----END SIGNED MESSAGE-----" || line == "-----END SIGNATURE-----" {
-            saw_end = true;
-            break;
-        }
-        if in_body {
-            b64.extend_from_slice(line.trim().as_bytes());
-        }
+    let der = dearmor(armor, &["SIGNED MESSAGE", "SIGNATURE"], false, "X.509")?;
+    let mut root = der.as_slice();
+    let mut ci = take_asn1_tag(&mut root, 0x30, 0, "X.509 CMS ContentInfo is not a SEQUENCE")?;
+    if !root.is_empty() {
+        return Err("X.509 CMS ContentInfo has trailing bytes".into());
     }
-    if !in_body || !saw_end || b64.is_empty() {
-        return Err("malformed X.509 signature armor".into());
-    }
-    let der = decode_base64(&b64)?;
-    let (t, content_info, ci_tail) = read_asn1_tlv(&der, 0)?;
-    if t != 0x30 || !ci_tail.is_empty() {
-        return Err("X.509 CMS ContentInfo is not a single SEQUENCE".into());
-    }
-    let (oid_t, _, rest) = read_asn1_tlv(content_info, 1)?;
-    if oid_t != 0x06 {
-        return Err("X.509 CMS missing contentType OID".into());
-    }
-    let (ctx_t, ctx_val, _) = read_asn1_tlv(rest, 1)?;
-    if ctx_t != 0xa0 {
-        return Err("X.509 CMS missing [0] SignedData wrapper".into());
-    }
-    let (sd_t, mut sd, _) = read_asn1_tlv(ctx_val, 2)?;
-    if sd_t != 0x30 {
-        return Err("X.509 CMS SignedData is not a SEQUENCE".into());
-    }
+    let _ = take_asn1_tag(&mut ci, 0x06, 1, "X.509 CMS missing contentType OID")?;
+    let mut ctx_val = take_asn1_tag(&mut ci, 0xa0, 1, "X.509 CMS missing [0] SignedData wrapper")?;
+    let mut sd = take_asn1_tag(&mut ctx_val, 0x30, 2, "X.509 CMS SignedData is not a SEQUENCE")?;
     for expected in [0x02u8, 0x31, 0x30] {
-        let (et, _, next) = read_asn1_tlv(sd, 3)?;
-        if et != expected {
-            return Err("unexpected X.509 CMS SignedData field".into());
-        }
-        sd = next;
+        let _ = take_asn1_tag(&mut sd, expected, 3, "unexpected X.509 CMS SignedData field")?;
     }
     while let Some(&b) = sd.first() {
         if b == 0xa0 || b == 0xa1 {
@@ -760,24 +716,18 @@ pub(crate) fn extract_x509_signer_id(armor: &str) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    let (si_set_t, si_set, _) = read_asn1_tlv(sd, 3)?;
-    if si_set_t != 0x31 {
-        return Err("X.509 CMS missing signerInfos SET".into());
-    }
-    let (si_t, si, si_tail) = read_asn1_tlv(si_set, 4)?;
-    if si_t != 0x30 || !si_tail.is_empty() {
+    let mut si_set = take_asn1_tag(&mut sd, 0x31, 3, "X.509 CMS missing signerInfos SET")?;
+    let mut si = take_asn1_tag(&mut si_set, 0x30, 4, "X.509 CMS must contain exactly one SignerInfo")?;
+    if !si_set.is_empty() {
         return Err("X.509 CMS must contain exactly one SignerInfo".into());
     }
-    let (ver_t, _, after_ver) = read_asn1_tlv(si, 5)?;
-    if ver_t != 0x02 {
-        return Err("X.509 CMS SignerInfo missing version".into());
-    }
-    let (sid_t, _, after_sid) = read_asn1_tlv(after_ver, 5)?;
+    let _ = take_asn1_tag(&mut si, 0x02, 5, "X.509 CMS SignerInfo missing version")?;
+    let (sid_t, _, after_sid) = read_asn1_tlv(si, 5)?;
     if sid_t != 0x30 && sid_t != 0x80 {
         return Err("unexpected X.509 CMS SignerIdentifier tag".into());
     }
-    let sid_len = after_ver.len().checked_sub(after_sid.len()).ok_or("X.509 sid length underflow")?;
-    Ok(after_ver[..sid_len].to_vec())
+    let sid_len = si.len().checked_sub(after_sid.len()).ok_or("X.509 sid length underflow")?;
+    Ok(si[..sid_len].to_vec())
 }
 
 fn read_asn1_tlv(input: &[u8], depth: usize) -> Result<(u8, &[u8], &[u8]), String> {
@@ -827,78 +777,52 @@ fn read_asn1_tlv(input: &[u8], depth: usize) -> Result<(u8, &[u8], &[u8]), Strin
 /// Extract the SSH public-key blob from an `SSHSIG` armored signature
 /// (`"SSHSIG" || u32be(1) || u32be(pk_len) || pk_bytes`).
 pub(crate) fn extract_ssh_sig_pubkey(armor: &str) -> Result<Vec<u8>, String> {
-    let norm = normalize_armor(armor);
-    let mut b64 = Vec::new();
-    let mut in_body = false;
-    let mut saw_end = false;
-    for line in norm.lines() {
-        if line == "-----BEGIN SSH SIGNATURE-----" {
-            in_body = true;
-            continue;
-        }
-        if line == "-----END SSH SIGNATURE-----" {
-            saw_end = true;
-            break;
-        }
-        if in_body {
-            b64.extend_from_slice(line.trim().as_bytes());
-        }
-    }
-    if !in_body || !saw_end || b64.is_empty() {
-        return Err("malformed SSH signature armor".into());
-    }
-    let blob = decode_base64(&b64)?;
-    if blob.len() < 14 || &blob[..6] != b"SSHSIG" {
+    let blob = dearmor(armor, &["SSH SIGNATURE"], false, "SSH")?;
+    let mut cur = blob.as_slice();
+    if take_bytes(&mut cur, 6, "invalid SSHSIG magic header")? != b"SSHSIG" {
         return Err("invalid SSHSIG magic header".into());
     }
-    let ver = u32::from_be_bytes([blob[6], blob[7], blob[8], blob[9]]);
+    let ver_b = take_bytes(&mut cur, 4, "truncated SSHSIG version")?;
+    let ver = u32::from_be_bytes([ver_b[0], ver_b[1], ver_b[2], ver_b[3]]);
     if ver != 1 {
         return Err(format!("unsupported SSHSIG version {ver}"));
     }
-    let pk_len = usize::try_from(u32::from_be_bytes([blob[10], blob[11], blob[12], blob[13]])).map_err(|_| "SSHSIG pubkey length overflow".to_string())?;
-    let end = 14usize.checked_add(pk_len).ok_or_else(|| "SSHSIG pubkey bounds overflow".to_string())?;
-    if pk_len == 0 || end > blob.len() {
+    let pk = take_len_prefixed(&mut cur, 4, "truncated SSHSIG public key blob")?;
+    if pk.is_empty() {
         return Err("truncated SSHSIG public key blob".into());
     }
-    Ok(blob[14..end].to_vec())
+    Ok(pk.to_vec())
+}
+
+fn b64_sextet(b: u8) -> Result<u8, String> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err("invalid base64 character".into()),
+    }
 }
 
 fn decode_base64(input: &[u8]) -> Result<Vec<u8>, String> {
-    if !input.len().is_multiple_of(4) {
-        return Err("invalid base64 length in SSHSIG".into());
+    let (chunks, rem) = input.as_chunks::<4>();
+    if !rem.is_empty() {
+        return Err("invalid base64 length".into());
     }
-    let mut out = Vec::with_capacity((input.len() / 4) * 3);
-    for (ci, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = (ci + 1) * 4 == input.len();
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                if !is_last || i < 2 {
-                    return Err("invalid base64 padding in SSHSIG".into());
-                }
-                pad += 1;
-                vals[i] = 0;
-            } else {
-                if pad > 0 {
-                    return Err("non-trailing base64 padding in SSHSIG".into());
-                }
-                vals[i] = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return Err("invalid base64 character in SSHSIG".into()),
-                };
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (ci, &[c0, c1, c2, c3]) in chunks.iter().enumerate() {
+        let is_last = ci + 1 == chunks.len();
+        let (v0, v1) = (b64_sextet(c0)?, b64_sextet(c1)?);
+        out.push((v0 << 2) | (v1 >> 4));
+        match (c2, c3) {
+            (b'=', b'=') if is_last => {}
+            (c2, b'=') if is_last => out.push((v1 << 4) | (b64_sextet(c2)? >> 2)),
+            (c2, c3) => {
+                let (v2, v3) = (b64_sextet(c2)?, b64_sextet(c3)?);
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
             }
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if pad < 2 {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        }
-        if pad == 0 {
-            out.push((vals[2] << 6) | vals[3]);
         }
     }
     Ok(out)
