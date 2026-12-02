@@ -54,5 +54,5 @@ fn lean_model_canonical_bytes_match_rust() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 10, "expected all 10 Lean L3 cases");
+    assert_eq!(cases, 11, "expected all 11 Lean L3 cases");
 }

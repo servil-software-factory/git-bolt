@@ -77,7 +77,13 @@ def cases : List Case := [
   ⟨"kept_continuation_mentioning_parent", treeHex, [],
     [author, committer,
      ⟨"x-note", ["x-note first", " parent not-a-header"]⟩],
-    some "tricky\n"⟩
+    some "tricky\n"⟩,
+  ⟨"sha256_carrying_bolt_and_gpgsig_sha256", treeHex, [parentHex1],
+    [author, committer,
+     ⟨"bolt-tree", ["bolt-tree blake3 " ++ treeHex ++ " " ++ treeHex]⟩,
+     ⟨"bolt-parent", ["bolt-parent blake3 " ++ parentHex1]⟩,
+     ⟨"gpgsig-sha256", ["gpgsig-sha256 -----BEGIN SSH SIGNATURE-----", " cont-line"]⟩],
+    some "sha256 carrying\n"⟩
 ]
 
 /-- Minimal JSON-style string escaping (backslash, quote, newline). -/
