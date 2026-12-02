@@ -37,8 +37,8 @@ CONTROLS = [
     (
         "disable_no_shallow_enforcement",
         "src/chain.rs",
-        "let is_graft = allow_shallow && repo.shallow.contains(&oid);",
-        "let is_graft = repo.shallow.contains(&oid);",
+        "let is_graft = allow_shallow && repo.shallow_oids.contains(&oid);",
+        "let is_graft = repo.shallow_oids.contains(&oid);",
     ),
     (
         "allow_conflicting_expect_pin",
@@ -97,8 +97,8 @@ CONTROLS = [
     (
         "skip_dup_bolt_tree_reject",
         "src/chain.rs",
-        "if tree_claim.is_some() {",
-        "if false && tree_claim.is_some() {",
+        "if st.tree_claim.is_some() {",
+        "if false && st.tree_claim.is_some() {",
     ),
 ]
 

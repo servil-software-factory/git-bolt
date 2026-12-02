@@ -174,10 +174,10 @@ fn m6_mixed_shallow_history_verifies_with_shallow_boundary_and_rejects_no_shallo
     let _ = fs::remove_dir_all(&root);
 }
 
-/// M7: Global hooks (`__hook-reference-transaction` and `__hook-post-commit`) stand
-/// aside cleanly inside a Git SHA-256 repository instead of aborting on 64-hex OIDs!
+/// M7: Global hooks (`__hook-reference-transaction` and `__hook-post-commit`) work
+/// natively inside a Git SHA-256 repository with 64-hex OIDs (stamping & verifying commits).
 #[test]
-fn m7_hooks_stand_aside_cleanly_in_sha256_repo() {
+fn m7_hooks_work_natively_in_sha256_repo() {
     let root = temp_dir("m7");
     let home = root.join("home");
     let sha256_repo = root.join("sha256");
@@ -191,7 +191,7 @@ fn m7_hooks_stand_aside_cleanly_in_sha256_repo() {
     let head64 = String::from_utf8_lossy(&run_git(&sha256_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
     assert_eq!(head64.len(), 64);
 
-    // Invoke `__hook-reference-transaction prepared` with real 64-hex SHA-256 OIDs!
+    // Invoke `__hook-reference-transaction prepared` with real 64-hex SHA-256 OIDs.
     let zeros64 = "0".repeat(64);
     let mut child = Command::new(git_bolt_bin())
         .args(["__hook-reference-transaction", "prepared"])
@@ -206,10 +206,14 @@ fn m7_hooks_stand_aside_cleanly_in_sha256_repo() {
         .unwrap();
     child.stdin.as_mut().unwrap().write_all(format!("{zeros64} {head64} refs/heads/main\n").as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "M7: reference-transaction hook must stand aside on SHA-256 repo: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "M7: reference-transaction hook must accept valid SHA-256 ref update: {}", String::from_utf8_lossy(&out.stderr));
 
     let pc = run_bolt_raw(&sha256_repo, &home, &["__hook-post-commit"]);
-    assert!(pc.status.success(), "M7: post-commit hook must stand aside on SHA-256 repo: {}", String::from_utf8_lossy(&pc.stderr));
+    assert!(pc.status.success(), "M7: post-commit hook must stamp SHA-256 commit: {}", String::from_utf8_lossy(&pc.stderr));
+    let stamped64 = String::from_utf8_lossy(&run_git(&sha256_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(stamped64, head64, "M7: post-commit must rewrite SHA-256 HEAD with bolt-* headers");
+    let chk = run_bolt_raw(&sha256_repo, &home, &["check", "HEAD", "--strict"]);
+    assert!(chk.status.success(), "M7: stamped SHA-256 commit must verify strictly: {}", String::from_utf8_lossy(&chk.stderr));
 
     let _ = fs::remove_dir_all(&root);
 }

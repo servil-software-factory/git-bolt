@@ -22,7 +22,7 @@ Unless stated otherwise:
 - Line endings in text headers and canonical commits are single ASCII line feeds (`0x0A`, `\n`).
 - `||` denotes byte concatenation.
 - `B3Digest` denotes a 32-byte BLAKE3 digest.
-- "Raw object bytes" means the exact bytes stored under an object ID (what its SHA-1 is computed over), never a pretty-printed rendering. This spec applies to **SHA-1 object-format repositories only**; behavior in `extensions.objectFormat = sha256` repositories is out of scope and must be refused, not reinterpreted.
+- "Raw object bytes" means the exact bytes stored under an object ID (what its SHA-1 or SHA-256 OID is computed over), never a pretty-printed rendering. This spec applies to both **SHA-1** (`extensions.objectFormat = sha1`) and **SHA-256** (`extensions.objectFormat = sha256`) Git object-format repositories; unrecognized object formats MUST be refused, not reinterpreted.
 
 ### 0.1 Canonicalization profile (`git-bolt-blake3-v1`)
 
@@ -83,10 +83,11 @@ Each encoded entry has the form:
 - Directory (`mode == 40000`):
   `mode_ascii || 0x20 || name_bytes || 0x00 || b3_tree[32]`
 - Gitlink (`mode == 160000`), carrying a 1-byte tag before the target ID:
-  - Unmigrated legacy submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x01 || sha1[20]`
+  - Unmigrated legacy SHA-1 submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x01 || sha1[20]`
   - Resolved BLAKE3 submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x02 || b3_commit[32]`
+  - Unmigrated SHA-256 submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x03 || sha256[32]`
 
-How a verifier selects `0x01` vs. `0x02`: when computing the tree digest of a carrying commit, if the commit includes a `bolt-gitlink blake3 <sub_sha1> <sub_b3>` header matching the gitlink's 20-byte `<sub_sha1>`, the verifier MUST encode that entry with tag `0x02 || sub_b3`. Otherwise (including for all plain commits), the verifier MUST encode it with tag `0x01 || sub_sha1`.
+How a verifier selects `0x01`/`0x03` vs. `0x02`: when computing the tree digest of a carrying commit, if the commit includes a `bolt-gitlink blake3 <sub_oid> <sub_b3>` header matching the gitlink's `<sub_oid>` (20-byte SHA-1 in SHA-1 repositories, 32-byte SHA-256 in SHA-256 repositories), the verifier MUST encode that entry with tag `0x02 || sub_b3`. Otherwise (including for all plain commits), the verifier MUST encode it with tag `0x01 || sha1[20]` in SHA-1 repositories or `0x03 || sha256[32]` in SHA-256 repositories.
 
 When writing `bolt-gitlink` headers for locally checked-out submodules, a writer MUST verify the submodule commit chain before recording `<sub_b3>` so a forged submodule header is never copied into the parent commit.
 

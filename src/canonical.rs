@@ -31,6 +31,7 @@ pub const CTX_COMMIT: &str = "git-bolt 2026-11-28 commit";
 
 pub const GITLINK_TAG_LEGACY_SHA1: u8 = 0x01;
 pub const GITLINK_TAG_BLAKE3: u8 = 0x02;
+pub const GITLINK_TAG_LEGACY_SHA256: u8 = 0x03;
 
 /// Prepared BLAKE3 `ContextKey`s for canonical object hashing (single-threaded).
 pub struct ContextKeys {
@@ -129,6 +130,7 @@ pub fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir:
 pub enum GitlinkTarget {
     LegacySha1([u8; 20]),
     Blake3(B3Digest),
+    LegacySha256([u8; 32]),
 }
 
 impl GitlinkTarget {
@@ -141,6 +143,10 @@ impl GitlinkTarget {
             Self::Blake3(b3) => {
                 dst.push(GITLINK_TAG_BLAKE3);
                 dst.extend_from_slice(b3);
+            }
+            Self::LegacySha256(sha256) => {
+                dst.push(GITLINK_TAG_LEGACY_SHA256);
+                dst.extend_from_slice(sha256);
             }
         }
     }

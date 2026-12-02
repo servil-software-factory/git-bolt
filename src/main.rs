@@ -1,10 +1,10 @@
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{CommitmentStatus, peel_to_commit, verify_commit_chain};
+use git_bolt::chain::{CommitmentStatus, peel_to_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    coverage_report_verbose, disable_bolt, enable_bolt, format_verify_report_human, format_verify_report_json, fsck_repo_with_options, inspect_revision,
-    run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy,
+    coverage_report_verbose, disable_bolt, enable_bolt, format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo_with_options,
+    inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy,
 };
 use std::env;
 use std::process::ExitCode;
@@ -122,10 +122,10 @@ fn cmd_id(args: &[String]) -> Result<(), String> {
     }
     let rev = args.first().map_or("HEAD", String::as_str);
     let mut repo = GitRepo::open(None)?;
-    let oid = repo.rev_parse(rev)?;
-    let commit_oid = peel_to_commit(&mut repo, &oid).map_err(|e| e.message)?;
+    let oid = repo.rev_parse_oid(rev)?;
+    let commit_oid = peel_to_commit_oid(&mut repo, &oid).map_err(|e| e.message)?;
     let ctx = ContextKeys::new();
-    let report = verify_commit_chain(&mut repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
+    let report = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
     let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
     println!("{}", to_hex(&dig));
     Ok(())
@@ -158,9 +158,9 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     }
     let target = rev.unwrap_or("HEAD");
     let mut repo = GitRepo::open(None)?;
-    let report = inspect_revision(&mut repo, target, expected.as_ref(), no_shallow, verify_submodules)?;
+    let report = inspect_revision_oid(&mut repo, target, expected.as_ref(), no_shallow, verify_submodules)?;
     if json {
-        println!("{}", format_verify_report_json(&report));
+        println!("{}", format_verify_report_oid_json(&report));
     }
     if strict {
         let _ = report.require_verified()?;
@@ -174,7 +174,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         return Err(message.clone());
     }
     if !json {
-        println!("{}", format_verify_report_human(target, &report)?);
+        println!("{}", format_verify_report_oid_human(target, &report)?);
     }
     Ok(())
 }

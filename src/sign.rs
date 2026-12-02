@@ -7,7 +7,7 @@
 //! BLAKE3 headers too, while `b3_commit` remains invariant under `gpgsig`.
 
 use crate::canonical::split_header_body;
-use crate::git::GitRepo;
+use crate::git::{GitRepo, ObjectFormat};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -51,10 +51,12 @@ pub(crate) struct StrippedSig {
     pub(crate) unsigned_raw: Vec<u8>,
 }
 
-/// Extract and strip a single `gpgsig` header block from `raw`.
+/// Extract and strip a single signature header block (`gpgsig` for SHA-1, `gpgsig-sha256` for SHA-256).
 /// Returns `Ok(None)` if the commit carries no signature header.
-/// Fails closed on `gpgsig-sha256`, duplicate `gpgsig`, non-UTF-8 armor, or unrecognized format.
-pub(crate) fn extract_and_strip_gpgsig(raw: &[u8]) -> Result<Option<StrippedSig>, String> {
+/// Fails closed on a foreign signature header, duplicate signature headers, non-UTF-8 armor, or unrecognized format.
+pub(crate) fn extract_and_strip_gpgsig(raw: &[u8], fmt: ObjectFormat) -> Result<Option<StrippedSig>, String> {
+    let expected_prefix = fmt.sig_header_prefix();
+    let foreign_prefix = fmt.foreign_sig_header_prefix();
     let (hdr, body_opt) = split_header_body(raw);
     let mut kept: Vec<&[u8]> = Vec::new();
     let mut sig_lines: Vec<&[u8]> = Vec::new();
@@ -71,12 +73,12 @@ pub(crate) fn extract_and_strip_gpgsig(raw: &[u8]) -> Result<Option<StrippedSig>
             continue;
         }
         in_sig = false;
-        if line.starts_with(b"gpgsig-sha256 ") {
-            return Err("commit carries gpgsig-sha256 (not re-signed)".into());
+        if line.starts_with(foreign_prefix) {
+            return Err(format!("commit carries {} in {} repository (not re-signed)", String::from_utf8_lossy(foreign_prefix).trim(), fmt.as_str()));
         }
-        if let Some(first) = line.strip_prefix(b"gpgsig ") {
+        if let Some(first) = line.strip_prefix(expected_prefix) {
             if saw_sig {
-                return Err("commit carries duplicate gpgsig headers".into());
+                return Err(format!("commit carries duplicate {} headers", String::from_utf8_lossy(expected_prefix).trim()));
             }
             saw_sig = true;
             in_sig = true;
@@ -122,9 +124,9 @@ pub(crate) fn extract_and_strip_gpgsig(raw: &[u8]) -> Result<Option<StrippedSig>
     Ok(Some(StrippedSig { format, orig_armor, unsigned_raw }))
 }
 
-/// Append a `gpgsig` header block at the end of `unsigned_carrying`'s header section
-/// (matching Git's `add_header_signature`), immediately before `\n\n`.
-pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str) -> Result<Vec<u8>, String> {
+/// Append a `gpgsig` (SHA-1) or `gpgsig-sha256` (SHA-256) header block at the end of
+/// `unsigned_carrying`'s header section (matching Git's `add_header_signature`), immediately before `\n\n`.
+pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str, fmt: ObjectFormat) -> Result<Vec<u8>, String> {
     let norm = normalize_armor(armor);
     let mut lines = norm.split('\n');
     let Some(first) = lines.next() else {
@@ -136,7 +138,8 @@ pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str) -> Res
     let (hdr, body_opt) = split_header_body(unsigned_carrying);
     let mut out = Vec::with_capacity(unsigned_carrying.len() + norm.len() + 32);
     out.extend_from_slice(hdr);
-    out.extend_from_slice(b"\ngpgsig ");
+    out.push(b'\n');
+    out.extend_from_slice(fmt.sig_header_prefix());
     out.extend_from_slice(first.as_bytes());
     for line in lines {
         out.extend_from_slice(b"\n ");

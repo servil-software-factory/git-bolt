@@ -1,7 +1,7 @@
 //! Hardened Git subprocess & single `git cat-file --batch-command` object-store interface.
 //!
 //! Security boundaries:
-//! - Rejects non-SHA-1 repositories (`extensions.objectFormat != sha1`).
+//! - Supports `sha1` and `sha256` Git object formats; rejects any unknown `extensions.objectFormat`.
 //! - Passes `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`
 //!   on every Git invocation so replacement refs or lazy promisor fetches cannot hijack reads.
 //! - Owns `cat-file --batch-command` response framing completely (exact body bytes + trailing LF),
@@ -25,6 +25,115 @@ pub type Dig = [u8; 32];
 
 pub const ZERO_OID: Oid = [0u8; 20];
 pub const MAX_METADATA_OBJECT_BYTES: usize = 64 << 20;
+
+/// Git repository object hash algorithm (`extensions.objectFormat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    pub const fn oid_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+
+    pub const fn hex_len(self) -> usize {
+        match self {
+            Self::Sha1 => 40,
+            Self::Sha256 => 64,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    pub const fn sig_header_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Sha1 => b"gpgsig ",
+            Self::Sha256 => b"gpgsig-sha256 ",
+        }
+    }
+
+    pub const fn foreign_sig_header_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Sha1 => b"gpgsig-sha256 ",
+            Self::Sha256 => b"gpgsig ",
+        }
+    }
+
+    pub const fn zero_oid(self) -> GitOid {
+        match self {
+            Self::Sha1 => GitOid::Sha1([0u8; 20]),
+            Self::Sha256 => GitOid::Sha256([0u8; 32]),
+        }
+    }
+}
+
+/// Format-tagged Git object ID (20-byte SHA-1 or 32-byte SHA-256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GitOid {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl GitOid {
+    pub const fn format(self) -> ObjectFormat {
+        match self {
+            Self::Sha1(_) => ObjectFormat::Sha1,
+            Self::Sha256(_) => ObjectFormat::Sha256,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha1(b) => b,
+            Self::Sha256(b) => b,
+        }
+    }
+
+    pub fn to_hex(&self) -> String {
+        to_hex(self.as_bytes())
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.as_bytes().iter().all(|&b| b == 0)
+    }
+
+    pub fn from_hex(s: &str, fmt: ObjectFormat) -> Result<Self, String> {
+        match fmt {
+            ObjectFormat::Sha1 => decode_lower_hex::<20>(s).map(Self::Sha1),
+            ObjectFormat::Sha256 => decode_lower_hex::<32>(s).map(Self::Sha256),
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8], fmt: ObjectFormat) -> Result<Self, String> {
+        match fmt {
+            ObjectFormat::Sha1 => bytes.try_into().map(Self::Sha1).map_err(|_| format!("expected 20-byte sha1 oid, got {} bytes", bytes.len())),
+            ObjectFormat::Sha256 => bytes.try_into().map(Self::Sha256).map_err(|_| format!("expected 32-byte sha256 oid, got {} bytes", bytes.len())),
+        }
+    }
+
+    pub fn as_sha1(self) -> Result<Oid, String> {
+        match self {
+            Self::Sha1(b) => Ok(b),
+            Self::Sha256(_) => Err("cannot convert sha256 GitOid to 20-byte sha1 Oid; use the *_oid API".into()),
+        }
+    }
+}
+
+impl From<Oid> for GitOid {
+    fn from(oid: Oid) -> Self {
+        Self::Sha1(oid)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjKind {
@@ -69,7 +178,11 @@ pub struct StoreError {
 
 impl StoreError {
     pub fn missing(oid: &Oid) -> Self {
-        Self { kind: StoreErrorKind::Missing, message: format!("missing git object {}", to_hex(oid)) }
+        Self::missing_oid(&GitOid::Sha1(*oid))
+    }
+
+    pub fn missing_oid(oid: &GitOid) -> Self {
+        Self { kind: StoreErrorKind::Missing, message: format!("missing git object {}", oid.to_hex()) }
     }
 
     pub fn failed(msg: impl Into<String>) -> Self {
@@ -124,8 +237,8 @@ impl BatchProc {
         Ok(Self { child, stdin, stdout })
     }
 
-    fn send_cmd(&mut self, verb: &str, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
-        let hex = to_hex(oid);
+    fn send_cmd(&mut self, verb: &str, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
+        let hex = oid.to_hex();
         writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
         let line = read_bounded_batch_line(&mut self.stdout)?;
         parse_batch_header(&line, oid, &hex)
@@ -152,8 +265,10 @@ pub struct GitRepo {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub is_bare: bool,
+    pub object_format: ObjectFormat,
     work_tree_path: Option<PathBuf>,
     pub shallow: HashSet<Oid>,
+    pub(crate) shallow_oids: HashSet<GitOid>,
     batch: Option<BatchProc>,
 }
 
@@ -176,12 +291,6 @@ pub(crate) fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Comma
 
 impl GitRepo {
     pub fn open(dir: Option<&Path>) -> Result<Self, String> {
-        Self::open_if_sha1(dir)?.ok_or_else(|| "unsupported git object format \"sha256\"; git-bolt requires sha1".into())
-    }
-
-    /// Open a repository using a single `git rev-parse` probe, returning `Ok(None)` ONLY when
-    /// `git rev-parse --show-object-format` explicitly succeeds and reports `"sha256"` (M7).
-    pub(crate) fn open_if_sha1(dir: Option<&Path>) -> Result<Option<Self>, String> {
         let real_git = resolve_real_git()?;
         let mut cmd = scrubbed_git_cmd(&real_git, None);
         if let Some(d) = dir {
@@ -200,14 +309,14 @@ impl GitRepo {
         let git_dir = PathBuf::from(lines[0]);
         let common_dir = PathBuf::from(lines[1]);
         let is_bare = lines[2] == "true";
-        if lines[3] == "sha256" {
-            return Ok(None);
-        }
-        if lines[3] != "sha1" {
-            return Err(format!("unsupported git object format {:?}; git-bolt requires sha1", lines[3]));
-        }
+        let object_format = match lines[3] {
+            "sha1" => ObjectFormat::Sha1,
+            "sha256" => ObjectFormat::Sha256,
+            other => return Err(format!("unsupported git object format {other:?}; git-bolt supports sha1 and sha256")),
+        };
 
         let mut shallow = HashSet::new();
+        let mut shallow_oids = HashSet::new();
         let shallow_file = common_dir.join("shallow");
         if shallow_file.exists() {
             let raw = fs::read_to_string(&shallow_file).map_err(|e| format!("read {}: {e}", shallow_file.display()))?;
@@ -216,8 +325,11 @@ impl GitRepo {
                 if s.is_empty() {
                     continue;
                 }
-                let oid = decode_lower_hex::<20>(s).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?;
-                shallow.insert(oid);
+                let oid = GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?;
+                if let GitOid::Sha1(b) = oid {
+                    shallow.insert(b);
+                }
+                shallow_oids.insert(oid);
             }
         }
 
@@ -240,7 +352,7 @@ impl GitRepo {
             }
         };
 
-        Ok(Some(Self { real_git, git_dir, common_dir, is_bare, work_tree_path, shallow, batch: None }))
+        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_oids, batch: None })
     }
 
     pub fn cmd(&self) -> Command {
@@ -255,13 +367,17 @@ impl GitRepo {
         self.cmd().args(args).output().map_err(|e| format!("run git: {e}"))
     }
 
-    pub fn rev_parse(&self, rev: &str) -> Result<Oid, String> {
+    pub fn rev_parse_oid(&self, rev: &str) -> Result<GitOid, String> {
         let out = self.run_output(["rev-parse", "--verify", "--end-of-options", rev])?;
         if !out.status.success() {
             return Err(format!("cannot resolve revision {rev:?}: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
         let s = String::from_utf8_lossy(&out.stdout);
-        decode_lower_hex::<20>(s.trim()).map_err(|e| format!("bad oid for {rev:?}: {e}"))
+        GitOid::from_hex(s.trim(), self.object_format).map_err(|e| format!("bad oid for {rev:?}: {e}"))
+    }
+
+    pub fn rev_parse(&self, rev: &str) -> Result<Oid, String> {
+        self.rev_parse_oid(rev)?.as_sha1()
     }
 
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
@@ -278,7 +394,7 @@ impl GitRepo {
         Err(format!("git config --get {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
 
-    pub fn hash_object_write(&self, kind: ObjKind, bytes: &[u8]) -> Result<Oid, String> {
+    pub fn hash_object_write_oid(&self, kind: ObjKind, bytes: &[u8]) -> Result<GitOid, String> {
         let mut child = self
             .cmd()
             .args(["hash-object", "-w", "-t", kind.as_str(), "--stdin"])
@@ -292,7 +408,11 @@ impl GitRepo {
         if !out.status.success() {
             return Err(format!("git hash-object failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        decode_lower_hex::<20>(String::from_utf8_lossy(&out.stdout).trim())
+        GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
+    }
+
+    pub fn hash_object_write(&self, kind: ObjKind, bytes: &[u8]) -> Result<Oid, String> {
+        self.hash_object_write_oid(kind, bytes)?.as_sha1()
     }
 
     pub fn work_tree(&self) -> Option<PathBuf> {
@@ -308,7 +428,7 @@ impl GitRepo {
         if s.is_empty() { Ok(None) } else { Ok(Some(s)) }
     }
 
-    pub fn for_each_ref(&self, pattern: Option<&str>) -> Result<Vec<(String, Oid)>, String> {
+    pub fn for_each_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
         let mut args: Vec<OsString> = vec!["for-each-ref".into(), "--format=%(objectname) %(refname)".into()];
         if let Some(p) = pattern {
             args.push(p.into());
@@ -327,10 +447,14 @@ impl GitRepo {
             };
             let hex = std::str::from_utf8(&raw_line[..sp]).map_err(|_| "non-UTF-8 oid in for-each-ref".to_string())?;
             let refname = std::str::from_utf8(&raw_line[sp + 1..]).map_err(|_| "non-UTF-8 refname in for-each-ref".to_string())?;
-            let oid = decode_lower_hex::<20>(hex)?;
+            let oid = GitOid::from_hex(hex, self.object_format)?;
             refs.push((refname.to_owned(), oid));
         }
         Ok(refs)
+    }
+
+    pub fn for_each_ref(&self, pattern: Option<&str>) -> Result<Vec<(String, Oid)>, String> {
+        self.for_each_ref_oid(pattern)?.into_iter().map(|(r, o)| Ok((r, o.as_sha1()?))).collect()
     }
 
     fn take_batch(&mut self) -> Result<BatchProc, StoreError> {
@@ -380,18 +504,22 @@ impl GitRepo {
     }
 
     /// Query `(ObjKind, byte_len)` for `oid` via `info <oid>` without transferring object contents.
-    pub fn object_info(&mut self, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
+    pub fn object_info_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
         self.with_batch(|proc| proc.send_cmd("info", oid))
+    }
+
+    pub fn object_info(&mut self, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
+        self.object_info_oid(&GitOid::Sha1(*oid))
     }
 
     /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or bounded small `Blob`),
     /// checking `size <= MAX_METADATA_OBJECT_BYTES` BEFORE allocating.
-    pub fn read_object(&mut self, oid: &Oid) -> Result<(ObjKind, Vec<u8>), StoreError> {
+    pub fn read_object_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
         self.with_batch(|proc| {
             let (kind, size) = proc.send_cmd("contents", oid)?;
             let len = usize::try_from(size).map_err(|_| StoreError::failed("object size exceeds usize"))?;
             if len > MAX_METADATA_OBJECT_BYTES {
-                return Err(StoreError::failed(format!("{} object {} exceeds 64 MiB limit ({len} bytes)", kind.as_str(), to_hex(oid))));
+                return Err(StoreError::failed(format!("{} object {} exceeds 64 MiB limit ({len} bytes)", kind.as_str(), oid.to_hex())));
             }
             let mut buf = vec![0u8; len];
             proc.stdout.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
@@ -400,14 +528,18 @@ impl GitRepo {
         })
     }
 
+    pub fn read_object(&mut self, oid: &Oid) -> Result<(ObjKind, Vec<u8>), StoreError> {
+        self.read_object_oid(&GitOid::Sha1(*oid))
+    }
+
     /// Stream an object of `expected_kind` to `consumer` with owned response framing.
     ///
     /// Takes ownership of the `cat-file --batch-command` session during the call and restores it
     /// ONLY if `consumer` succeeds, consumes all `size` bytes, and the trailing LF matches; any
     /// error, early exit, or type mismatch kills and reaps the child so streams never desynchronize.
-    pub(crate) fn stream_object<T, E>(
+    pub(crate) fn stream_object_oid<T, E>(
         &mut self,
-        oid: &Oid,
+        oid: &GitOid,
         expected_kind: ObjKind,
         map_store: impl Fn(StoreError) -> E,
         map_mismatch: impl FnOnce(ObjKind) -> E,
@@ -465,7 +597,7 @@ fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String
     String::from_utf8(raw).map_err(|_| StoreError::failed("non-UTF-8 cat-file header"))
 }
 
-fn parse_batch_header(header: &str, oid: &Oid, hex: &str) -> Result<(ObjKind, u64), StoreError> {
+fn parse_batch_header(header: &str, oid: &GitOid, hex: &str) -> Result<(ObjKind, u64), StoreError> {
     let Some((got_hex, rest)) = header.split_once(' ') else {
         return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
     };
@@ -473,7 +605,7 @@ fn parse_batch_header(header: &str, oid: &Oid, hex: &str) -> Result<(ObjKind, u6
         return Err(StoreError::failed(format!("cat-file oid mismatch: expected {hex}, got {got_hex}")));
     }
     if rest == "missing" || rest == "ambiguous" {
-        return Err(StoreError::missing(oid));
+        return Err(StoreError::missing_oid(oid));
     }
     let Some((kind_s, size_s)) = rest.split_once(' ') else {
         return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
@@ -486,7 +618,7 @@ fn parse_batch_header(header: &str, oid: &Oid, hex: &str) -> Result<(ObjKind, u6
     Ok((kind, size))
 }
 
-/// A parsed entry inside a raw Git tree object (`<mode> <name>\0<20-byte-oid>`).
+/// A parsed entry inside a raw Git tree object (`<mode> <name>\0<oid-bytes>`).
 #[derive(Clone, Debug)]
 pub struct TreeEntry {
     pub mode: Vec<u8>,
@@ -497,8 +629,20 @@ pub struct TreeEntry {
     pub is_gitlink: bool,
 }
 
-/// Strictly parse a raw Git tree object into canonicalized entries (validating octal mode, name, NUL framing, and 20-byte OID).
-pub fn parse_git_tree(raw: &[u8]) -> Result<Vec<TreeEntry>, String> {
+/// Format-aware parsed entry inside a raw Git tree object (`<mode> <name>\0<20|32-byte-oid>`).
+#[derive(Clone, Debug)]
+pub struct GitTreeEntry {
+    pub mode: Vec<u8>,
+    pub mode_val: u32,
+    pub name: Vec<u8>,
+    pub oid: GitOid,
+    pub is_dir: bool,
+    pub is_gitlink: bool,
+}
+
+/// Strictly parse a raw Git tree object for `fmt` (20-byte SHA-1 or 32-byte SHA-256 OIDs).
+pub fn parse_git_tree_oid(raw: &[u8], fmt: ObjectFormat) -> Result<Vec<GitTreeEntry>, String> {
+    let oid_len = fmt.oid_len();
     let mut entries = Vec::new();
     let mut off = 0usize;
     while off < raw.len() {
@@ -513,25 +657,33 @@ pub fn parse_git_tree(raw: &[u8]) -> Result<Vec<TreeEntry>, String> {
         let name = &raw[name_start..name_start + nul];
         validate_tree_entry_name(name)?;
         let oid_start = name_start + nul + 1;
-        if oid_start + 20 > raw.len() {
-            return Err("malformed git tree: truncated 20-byte oid".into());
+        if oid_start + oid_len > raw.len() {
+            return Err(format!("malformed git tree: truncated {oid_len}-byte oid"));
         }
-        let oid: Oid = raw[oid_start..oid_start + 20].try_into().unwrap();
-        entries.push(TreeEntry { mode: canon_mode, mode_val, name: name.to_vec(), oid, is_dir: mode_val == 0o040000, is_gitlink: mode_val == 0o160000 });
-        off = oid_start + 20;
+        let oid = GitOid::from_bytes(&raw[oid_start..oid_start + oid_len], fmt)?;
+        entries.push(GitTreeEntry { mode: canon_mode, mode_val, name: name.to_vec(), oid, is_dir: mode_val == 0o040000, is_gitlink: mode_val == 0o160000 });
+        off = oid_start + oid_len;
     }
     Ok(entries)
 }
 
-/// Parse the canonical `tree <40-hex>` (first header line) and contiguous `parent <40-hex>`
-/// headers of a raw Git commit. Rejects duplicate `tree` lines or out-of-order `parent` lines.
-pub fn parse_commit_tree_and_parents(raw: &[u8]) -> Result<(Oid, Vec<Oid>), String> {
+/// Strictly parse a raw SHA-1 Git tree object into canonicalized entries (1.x compatibility API).
+pub fn parse_git_tree(raw: &[u8]) -> Result<Vec<TreeEntry>, String> {
+    parse_git_tree_oid(raw, ObjectFormat::Sha1)?
+        .into_iter()
+        .map(|e| Ok(TreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, oid: e.oid.as_sha1()?, is_dir: e.is_dir, is_gitlink: e.is_gitlink }))
+        .collect()
+}
+
+/// Parse the canonical `tree <hex>` (first header line) and contiguous `parent <hex>`
+/// headers of a raw Git commit for `fmt`. Rejects duplicate `tree` or out-of-order `parent` lines.
+pub fn parse_commit_tree_and_parents_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, Vec<GitOid>), String> {
     let (header_bytes, _) = split_header_body(raw);
     let mut lines = header_bytes.split(|&b| b == b'\n');
     let first = lines.next().ok_or_else(|| "empty commit header".to_string())?;
     let tree_rest = first.strip_prefix(b"tree ").ok_or_else(|| "commit must begin with tree header".to_string())?;
     let tree_s = std::str::from_utf8(tree_rest).map_err(|_| "non-UTF-8 tree oid".to_string())?;
-    let tree = decode_lower_hex::<20>(tree_s)?;
+    let tree = GitOid::from_hex(tree_s, fmt)?;
 
     let mut parents = Vec::new();
     let mut parents_done = false;
@@ -544,7 +696,7 @@ pub fn parse_commit_tree_and_parents(raw: &[u8]) -> Result<(Oid, Vec<Oid>), Stri
                 return Err("commit has non-contiguous parent header".into());
             }
             let s = std::str::from_utf8(rest).map_err(|_| "non-UTF-8 parent oid".to_string())?;
-            parents.push(decode_lower_hex::<20>(s)?);
+            parents.push(GitOid::from_hex(s, fmt)?);
         } else {
             parents_done = true;
         }
@@ -552,10 +704,16 @@ pub fn parse_commit_tree_and_parents(raw: &[u8]) -> Result<(Oid, Vec<Oid>), Stri
     Ok((tree, parents))
 }
 
-/// Parse the `object <40-hex>` and `type <kind>` headers of a raw Git annotated tag.
-pub fn parse_tag_target(raw: &[u8]) -> Result<(Oid, ObjKind), String> {
+/// Parse the canonical `tree <40-hex>` and `parent <40-hex>` headers of a SHA-1 commit (1.x compatibility API).
+pub fn parse_commit_tree_and_parents(raw: &[u8]) -> Result<(Oid, Vec<Oid>), String> {
+    let (t, ps) = parse_commit_tree_and_parents_oid(raw, ObjectFormat::Sha1)?;
+    Ok((t.as_sha1()?, ps.into_iter().map(GitOid::as_sha1).collect::<Result<Vec<_>, _>>()?))
+}
+
+/// Parse the `object <hex>` and `type <kind>` headers of a raw Git annotated tag for `fmt`.
+pub fn parse_tag_target_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, ObjKind), String> {
     let (header_bytes, _) = split_header_body(raw);
-    let mut target: Option<Oid> = None;
+    let mut target: Option<GitOid> = None;
     let mut kind: Option<ObjKind> = None;
     for line in header_bytes.split(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"object ") {
@@ -563,7 +721,7 @@ pub fn parse_tag_target(raw: &[u8]) -> Result<(Oid, ObjKind), String> {
                 return Err("tag has duplicate object headers".into());
             }
             let s = std::str::from_utf8(rest).map_err(|_| "non-UTF-8 tag object oid".to_string())?;
-            target = Some(decode_lower_hex::<20>(s)?);
+            target = Some(GitOid::from_hex(s, fmt)?);
         } else if let Some(rest) = line.strip_prefix(b"type ") {
             if kind.is_some() {
                 return Err("tag has duplicate type headers".into());
@@ -572,4 +730,10 @@ pub fn parse_tag_target(raw: &[u8]) -> Result<(Oid, ObjKind), String> {
         }
     }
     Ok((target.ok_or("tag missing object header")?, kind.ok_or("tag missing type header")?))
+}
+
+/// Parse the `object <40-hex>` and `type <kind>` headers of a SHA-1 annotated tag (1.x compatibility API).
+pub fn parse_tag_target(raw: &[u8]) -> Result<(Oid, ObjKind), String> {
+    let (o, k) = parse_tag_target_oid(raw, ObjectFormat::Sha1)?;
+    Ok((o.as_sha1()?, k))
 }
