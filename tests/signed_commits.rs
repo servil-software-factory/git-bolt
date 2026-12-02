@@ -732,6 +732,7 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
     let fpr_hex = "42".repeat(20);
     let script = format!(
         "#!/bin/sh\n\
+         cat >/dev/null\n\
          for a in \"$@\"; do\n\
            if [ \"$a\" = \"--verify\" ]; then\n\
              echo \"[GNUPG:] VALIDSIG {fpr_hex} 2026-12-02 1796200000 0 4 0 1 8 00 {fpr_hex}\" >&2\n\
