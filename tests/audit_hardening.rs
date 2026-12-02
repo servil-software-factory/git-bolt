@@ -694,3 +694,121 @@ fn audit_poisoned_sha256_git_dir_cannot_bypass_post_commit_hook() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Round-4 multi-family audit regressions:
+/// 1. Long (>= 40 chars) non-hex `blake3-` pin tokens (e.g. 63/65-char typo or `-rc1` suffix) fail closed per SPEC §4.
+/// 2. `VerifySession` invalidates cached entries when reused across a different repository.
+/// 3. Conflicting repeated `--expect` flags on `git bolt check` fail closed.
+/// 4. `insert_bolt_headers` on a body-less commit without `committer` ending in `\n` keeps headers in the header block.
+/// 5. `bolt-parent <unknown>` without any `bolt-tree` header is rejected as `Malformed`.
+/// 6. `encode_canonical_tree` rejects mode/target mismatches (`160000` paired with `Blob`).
+/// 7. `fsck` checks detached `HEAD` commits not reachable from `refs/*`.
+#[test]
+fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
+    use git_bolt::canonical::{CanonicalTreeEntry, CanonicalTreeTarget, encode_canonical_tree};
+    use git_bolt::chain::{GitlinkMap, VerifySession, insert_bolt_headers, inspect_commit_chain_in_session};
+    use git_bolt::hex::extract_blake3_pin_from_refname;
+
+    // 1. Long non-hex malformed pins fail closed per SPEC §4.
+    let typo63 = format!("refs/tags/v1+blake3-{}g", "a".repeat(62));
+    assert!(extract_blake3_pin_from_refname(&typo63).is_err(), "63-char non-hex pin must error");
+    let suffix68 = format!("refs/tags/v1+blake3-{}-rc1", "a".repeat(64));
+    assert!(extract_blake3_pin_from_refname(&suffix68).is_err(), "64-hex-with-suffix pin must error");
+    let forty_z = format!("refs/tags/v1+blake3-{}", "z".repeat(40));
+    assert!(extract_blake3_pin_from_refname(&forty_z).is_err(), "40-char payload must error");
+    assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-v2").unwrap(), None);
+
+    // 4. Body-less commit without `committer` ending in single LF stays in header block.
+    let tree_oid = [0x11u8; 20];
+    let tree_dig = [0x22u8; 32];
+    let raw_no_committer = format!("tree {}\nauthor A <a@b> 0 +0000\n", to_hex(&tree_oid));
+    let stamped = insert_bolt_headers(raw_no_committer.as_bytes(), &tree_oid, &tree_dig, &[], &GitlinkMap::new());
+    let stamped_s = String::from_utf8(stamped).unwrap();
+    assert!(!stamped_s.contains("\n\n"), "headers must not spill into body: {stamped_s:?}");
+    assert!(stamped_s.ends_with('\n'));
+    assert!(parse_commit(stamped_s.into_bytes()).is_ok());
+
+    // 5. `bolt-parent <unknown>` without any `bolt-tree` header and duplicate `bolt-tree blake3` headers are `Malformed`.
+    let bad_unknown = format!("tree {}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\nbolt-parent future payload\n\nhi\n", to_hex(&tree_oid));
+    assert!(parse_commit(bad_unknown.into_bytes()).is_err(), "bolt-parent without bolt-tree must fail as malformed");
+    let dup_tree = format!(
+        "tree {}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\nbolt-tree blake3 {} {}\nbolt-tree blake3 {} {}\n\nhi\n",
+        to_hex(&tree_oid),
+        to_hex(&tree_oid),
+        to_hex(&tree_dig),
+        to_hex(&tree_oid),
+        to_hex(&tree_dig),
+    );
+    assert!(parse_commit(dup_tree.into_bytes()).is_err(), "duplicate bolt-tree blake3 headers must fail as malformed");
+
+    // 6. `encode_canonical_tree` rejects mode/target mismatch and non-canonical leading zero.
+    let bad_entry = CanonicalTreeEntry { mode: b"160000".to_vec(), mode_val: 0o160000, name: b"sub".to_vec(), target: CanonicalTreeTarget::Blob([0u8; 32]) };
+    assert!(encode_canonical_tree(&[bad_entry]).is_err(), "160000 with Blob target must be rejected");
+    let bad_mode = CanonicalTreeEntry { mode: b"040000".to_vec(), mode_val: 0o040000, name: b"dir".to_vec(), target: CanonicalTreeTarget::Tree([0u8; 32]) };
+    assert!(encode_canonical_tree(&[bad_mode]).is_err(), "leading-zero mode 040000 must be rejected");
+
+    // 2, 3, 7: Cross-repo VerifySession isolation, conflicting --expect, and detached HEAD fsck.
+    let root = temp_dir("audit-r4");
+    let home = root.join("home");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+
+    run_git(&repo_a, &home, &["init", "-b", "main"]);
+    fs::write(repo_a.join("f.txt"), "repo a\n").unwrap();
+    run_git(&repo_a, &home, &["add", "f.txt"]);
+    run_git(&repo_a, &home, &["commit", "-m", "a1"]);
+    let mut ra = GitRepo::open(Some(&repo_a)).unwrap();
+    let a1 = ra.rev_parse("HEAD").unwrap();
+    let sa1 = add_blake3_headers_to_commit(&mut ra, &a1).unwrap();
+    run_git(&repo_a, &home, &["update-ref", "refs/heads/main", &to_hex(&sa1)]);
+
+    run_git(&repo_b, &home, &["init", "-b", "main"]);
+    fs::write(repo_b.join("g.txt"), "repo b\n").unwrap();
+    run_git(&repo_b, &home, &["add", "g.txt"]);
+    run_git(&repo_b, &home, &["commit", "-m", "b1"]);
+    let mut rb = GitRepo::open(Some(&repo_b)).unwrap();
+
+    let ctx = ContextKeys::new();
+    let mut session = VerifySession::new(true);
+    let rep_a = inspect_commit_chain_in_session(&mut ra, &ctx, &sa1, None, true, &mut session).unwrap();
+    assert_eq!(rep_a.status, CommitmentStatus::Verified);
+    // Asking the SAME session about `sa1` inside `repo_b` (which does NOT contain `sa1`) MUST fail!
+    let rep_b = inspect_commit_chain_in_session(&mut rb, &ctx, &sa1, None, true, &mut session);
+    assert!(rep_b.is_err(), "VerifySession must NOT return repo A's cached Verified commit for repo B");
+
+    // 3. Conflicting repeated `--expect` flags must fail closed.
+    let dig_a = to_hex(&rep_a.digest.unwrap());
+    let dig_other = "0".repeat(64);
+    let chk = run_bolt_raw(&repo_a, &home, &["check", "HEAD", "--expect", &dig_other, "--expect", &dig_a]);
+    assert!(!chk.status.success(), "conflicting repeated --expect must fail closed");
+    assert!(String::from_utf8_lossy(&chk.stderr).contains("conflicting --expect"));
+
+    // 7. Detached HEAD carrying commit not reachable from any `refs/*` is still audited by `fsck`!
+    run_git(&repo_a, &home, &["checkout", "--detach", "HEAD"]);
+    fs::write(repo_a.join("f.txt"), "detached tampered\n").unwrap();
+    run_git(&repo_a, &home, &["add", "f.txt"]);
+    run_git(&repo_a, &home, &["commit", "-m", "detached"]);
+    let det_raw = String::from_utf8(run_git(&repo_a, &home, &["cat-file", "commit", "HEAD"]).stdout).unwrap();
+    let det_tree = det_raw.lines().next().unwrap().strip_prefix("tree ").unwrap();
+    let forged_det = det_raw.replacen("\n\n", &format!("\nbolt-tree blake3 {det_tree} {}\nbolt-parent blake3 {}\n\n", "0".repeat(64), "0".repeat(64)), 1);
+    let git = git_bolt::git::resolve_real_git().unwrap();
+    let mut ho = Command::new(&git)
+        .current_dir(&repo_a)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(ho.stdin.as_mut().unwrap(), forged_det.as_bytes()).unwrap();
+    let forged_oid = String::from_utf8(ho.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
+    run_git(&repo_a, &home, &["update-ref", "--no-deref", "HEAD", &forged_oid]);
+    let fsck = run_bolt_raw(&repo_a, &home, &["fsck"]);
+    assert!(!fsck.status.success(), "fsck must audit detached HEAD and reject forged carrying commit");
+
+    let _ = fs::remove_dir_all(&root);
+}

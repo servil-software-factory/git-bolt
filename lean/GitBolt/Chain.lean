@@ -1,27 +1,34 @@
 /-!
-# Commitment binding and chain soundness for `git-bolt-blake3-v1` (SPEC §3/§5, Layer 2)
+# Commitment binding and DAG chain soundness for `git-bolt-blake3-v1` (SPEC §3/§5, Layer 2)
 
-Token-level model of commit digests and chain verification, independent of
-the Rust implementation in `src/chain.rs`. Canonical commit bytes are
+Token-level model of commit digests and DAG chain verification, independent
+of the Rust implementation in `src/chain.rs`. Canonical commit bytes are
 modeled as a list of tokens (`tree` digest, ordered `parent` digests, and
 the kept-header/body remainder as one opaque token); Layer 1
 (`GitBolt/Canonical.lean`) covers how the kept token is produced from raw
-headers, and byte-level rendering is assumed injective (distinct token
-lists render to distinct bytes — the rendering is a fixed, unambiguous
-grammar: hex digests are fixed-length and the kept token is the remainder).
+headers.
 
-The hash function is abstract. Every theorem is conditional on the
-explicit collision-resistance assumption `Function.Injective hash`
-(SPEC §0.2): the model does not prove anything about BLAKE3 itself.
+The hash function is abstract. Commitment binding is proved BOTH in the
+unconditional collision-or-equal form (`digest_eq_imp_components_or_collision`)
+and under the idealized collision-resistance abstraction (`Function.Injective
+hash`, SPEC §0.2).
 
-Proved here:
-- `canonTokens_injective` — the token encoding is injective.
-- `digest_eq_iff_components` — under collision resistance, two commits
-  share a `b3_commit` digest *iff* their tree digest, ordered parent
-  digests, and kept remainder are all equal (commitment binding).
-- `verifyChain_sound` — an accepted chain really is linked: every
-  commit's recorded parent digests are the digests of the next commits.
-- `verifyChain_complete` — an honestly linked chain is accepted.
+Proved here (zero `sorry`):
+- `canonTokens_injective` — the canonical token encoding is injective.
+- `digest_eq_imp_components_or_collision` — equal digests imply either all
+  commit components match or a hash collision on distinct canonical encodings.
+- `digest_eq_iff_components` — under idealized collision resistance, two
+  commits share a `b3_commit` digest *iff* their tree digest, ordered parent
+  digests, and kept remainder all agree.
+- `verifyDag_sound` & `verifyDag_complete` — the executable DAG verifier
+  `verifyDag` accepts a commit graph *iff* every reachable commit's recorded
+  `parentDigs` match the exact digests of its direct `parentOids` down to
+  root commits (`DagLinked`).
+- `verifyTip_sound` & `verifyTip_complete` — tip-pin verification soundness
+  and completeness.
+- Concrete witnesses: `linear_three_commit_chain_verified` (3-commit linear
+  history `C -> P -> R`), `merge_diamond_verified` (2-parent merge diamond
+  `M -> [A, B] -> R`), and `tampered_parent_rejected`.
 -/
 
 namespace GitBolt
@@ -55,10 +62,6 @@ theorem canonTokens_injective {Digest : Type} [DecidableEq Digest]
   rw [key a, key b] at h
   obtain ⟨htree, hrest⟩ := List.cons.inj h
   replace htree : a.treeDig = b.treeDig := Token.tree.inj htree
-  have hlen : a.parentDigs.length = b.parentDigs.length := by
-    have hl := congrArg List.length hrest
-    simp only [List.length_append, List.length_map, List.length_cons, List.length_nil] at hl
-    omega
   have hinj := List.append_inj hrest (by
     have hl := congrArg List.length hrest
     simp only [List.length_append, List.length_cons, List.length_nil] at hl
@@ -87,10 +90,19 @@ def commitDigest {Digest : Type} (hash : List (Token Digest) → Digest)
     (c : Commit Digest) : Digest :=
   hash (canonTokens c)
 
-/-- Commitment binding: under collision resistance (`Function.Injective hash`),
-equal commit digests force equal tree digest, parent digests, and kept
-remainder — nothing about a commit can be substituted without changing
-its `b3_commit` (SPEC §5.1). -/
+/-- Unconditional binding: for *any* hash function (no injectivity axiom),
+equal commit digests imply either identical components or a genuine hash
+collision on two distinct canonical token encodings. -/
+theorem digest_eq_imp_components_or_collision {Digest : Type} [DecidableEq Digest]
+    {hash : List (Token Digest) → Digest}
+    {a b : Commit Digest} (h : commitDigest hash a = commitDigest hash b) :
+    (a.treeDig = b.treeDig ∧ a.parentDigs = b.parentDigs ∧ a.kept = b.kept) ∨
+      (canonTokens a ≠ canonTokens b ∧ hash (canonTokens a) = hash (canonTokens b)) := by
+  by_cases htok : canonTokens a = canonTokens b
+  · exact Or.inl (canonTokens_injective htok)
+  · exact Or.inr ⟨htok, h⟩
+
+/-- Idealized collision-resistance corollary (SPEC §5.1). -/
 theorem digest_eq_iff_components {Digest : Type} [DecidableEq Digest]
     {hash : List (Token Digest) → Digest} (hcr : Function.Injective hash)
     {a b : Commit Digest} :
@@ -103,39 +115,175 @@ theorem digest_eq_iff_components {Digest : Type} [DecidableEq Digest]
     unfold commitDigest canonTokens
     rw [h1, h2, h3]
 
-/-- An honestly linked ancestry chain: `chain[0]` is the tip, and each
-commit's `parentDigs` are exactly the digests of the following commits
-(the modeled content of `verify_commit_chain`, SPEC §3). A chain of
-length `n + 1` models a tip with `n` recorded parent links along the
-first-parent spine plus any merge parents folded into `parentDigs`. -/
-def Linked {Digest : Type} (hash : List (Token Digest) → Digest) :
-    List (Commit Digest) → Prop
-  | [] => True
-  | [_] => True
-  | a :: b :: rest =>
-      a.parentDigs = (b :: rest).map (commitDigest hash) ∧ Linked hash (b :: rest)
+/-- A commit stored by its raw Git OID (`Id`), carrying its direct ordered
+parent OIDs alongside its canonical commitment fields. -/
+structure StoredCommit (Id Digest : Type) where
+  parentOids : List Id
+  commit : Commit Digest
+deriving DecidableEq
 
-/-- Modeled verification: the tip's digest equals the expected (pinned)
-digest, and the ancestry is honestly linked. -/
-def Verified {Digest : Type} (hash : List (Token Digest) → Digest)
-    (expected : Digest) (chain : List (Commit Digest)) : Prop :=
-  ∃ tip rest, chain = tip :: rest ∧ commitDigest hash tip = expected ∧ Linked hash chain
+/-- An abstract Git commit object store. -/
+abbrev CommitStore (Id Digest : Type) := Id → Option (StoredCommit Id Digest)
 
-/-- Soundness: any accepted chain is genuinely linked — every recorded
-parent digest is the digest of the actual next commit, so (with
-`digest_eq_iff_components`) no ancestor's tree, parents, or kept
-remainder can be substituted without changing the pinned tip digest.
-In particular the chain is nonempty and its head's digest is the pin. -/
-theorem verifyChain_sound {Digest : Type} (hash : List (Token Digest) → Digest)
-    {expected : Digest} {chain : List (Commit Digest)}
-    (h : Verified hash expected chain) :
-    ∃ tip rest, chain = tip :: rest ∧ commitDigest hash tip = expected ∧ Linked hash chain := h
+/-- Semantic DAG linking (problem vocabulary, SPEC §3): within depth `fuel`,
+`oid` exists in `store`, its `parentDigs` match the digests of its direct
+ordered `parentOids`, and every direct parent is recursively linked down to
+root commits (where `parentOids = []` and `parentDigs = []`). -/
+def DagLinked {Id Digest : Type} (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) : Nat → Id → Prop
+  | 0, _ => False
+  | fuel + 1, oid =>
+      ∃ sc, store oid = some sc ∧
+        sc.parentOids.length = sc.commit.parentDigs.length ∧
+        ∀ p d, (p, d) ∈ sc.parentOids.zip sc.commit.parentDigs →
+          (∃ psc, store p = some psc ∧ d = commitDigest hash psc.commit) ∧
+          DagLinked hash store fuel p
 
-/-- Completeness: an honestly linked chain whose tip is pinned to its
-own digest is accepted. -/
-theorem verifyChain_complete {Digest : Type} (hash : List (Token Digest) → Digest)
-    {tip : Commit Digest} {rest : List (Commit Digest)}
-    (h : Linked hash (tip :: rest)) :
-    Verified hash (commitDigest hash tip) (tip :: rest) := ⟨_, _, rfl, rfl, h⟩
+/-- Independent boolean DAG verifier corresponding to `verify_commit_chain`
+(SPEC §3.2): walks direct parents up to `fuel` steps, checking parent-count
+equality, every direct parent's `bolt-parent` digest, and recursive ancestry. -/
+def verifyDag {Id Digest : Type} [DecidableEq Digest]
+    (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) : Nat → Id → Bool
+  | 0, _ => false
+  | fuel + 1, oid =>
+      match store oid with
+      | none => false
+      | some sc =>
+          (sc.parentOids.length == sc.commit.parentDigs.length) &&
+          (sc.parentOids.zip sc.commit.parentDigs).all (fun pd =>
+            match store pd.1 with
+            | none => false
+            | some psc =>
+                (pd.2 == commitDigest hash psc.commit) &&
+                verifyDag hash store fuel pd.1)
+
+/-- Full tip-pin verifier: checks the pinned tip digest AND the entire
+reachable parent DAG. -/
+def verifyTip {Id Digest : Type} [DecidableEq Digest]
+    (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) (fuel : Nat) (tip : Id) (expected : Digest) : Bool :=
+  match store tip with
+  | none => false
+  | some sc => (commitDigest hash sc.commit == expected) && verifyDag hash store fuel tip
+
+/-- Soundness of `verifyDag`: whenever the boolean checker returns `true`,
+the commit graph really satisfies `DagLinked`. -/
+theorem verifyDag_sound {Id Digest : Type} [DecidableEq Digest]
+    (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) :
+    ∀ fuel oid, verifyDag hash store fuel oid = true → DagLinked hash store fuel oid
+  | 0, _, h => by simp [verifyDag] at h
+  | fuel + 1, oid, h => by
+      unfold verifyDag at h
+      cases hst : store oid with
+      | none => simp [hst] at h
+      | some sc =>
+        simp [hst, Bool.and_eq_true, List.all_eq_true] at h
+        obtain ⟨hlen, hall⟩ := h
+        refine ⟨sc, hst, hlen, ?_⟩
+        intro p d hmem
+        have hpd := hall p d hmem
+        cases hpst : store p with
+        | none => simp [hpst] at hpd
+        | some psc =>
+          simp [hpst, Bool.and_eq_true] at hpd
+          obtain ⟨hdig, hrec⟩ := hpd
+          exact ⟨⟨psc, rfl, hdig⟩, verifyDag_sound hash store fuel p hrec⟩
+
+/-- Completeness of `verifyDag`: every honestly linked commit DAG is accepted. -/
+theorem verifyDag_complete {Id Digest : Type} [DecidableEq Digest]
+    (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) :
+    ∀ fuel oid, DagLinked hash store fuel oid → verifyDag hash store fuel oid = true
+  | 0, _, h => False.elim h
+  | fuel + 1, oid, h => by
+      obtain ⟨sc, hst, hlen, hall⟩ := h
+      unfold verifyDag
+      simp only [hst, Bool.and_eq_true, beq_iff_eq, List.all_eq_true]
+      refine ⟨hlen, ?_⟩
+      intro ⟨p, d⟩ hmem
+      obtain ⟨⟨psc, hpst, hdig⟩, hrec⟩ := hall p d hmem
+      simp only [hpst, Bool.and_eq_true, beq_iff_eq]
+      exact ⟨hdig, verifyDag_complete hash store fuel p hrec⟩
+
+/-- Tip-pin soundness: if `verifyTip` returns `true`, `tip` exists, its
+`b3_commit` equals `expected`, and its full direct-parent DAG is `DagLinked`. -/
+theorem verifyTip_sound {Id Digest : Type} [DecidableEq Digest]
+    (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) {fuel : Nat} {tip : Id} {expected : Digest}
+    (h : verifyTip hash store fuel tip expected = true) :
+    ∃ sc, store tip = some sc ∧ commitDigest hash sc.commit = expected ∧ DagLinked hash store fuel tip := by
+  unfold verifyTip at h
+  cases hst : store tip with
+  | none => simp [hst] at h
+  | some sc =>
+    simp [hst, Bool.and_eq_true] at h
+    exact ⟨sc, rfl, h.1, verifyDag_sound hash store fuel tip h.2⟩
+
+/-- Tip-pin completeness: an honestly linked DAG pinned to its tip's digest
+is accepted by `verifyTip`. -/
+theorem verifyTip_complete {Id Digest : Type} [DecidableEq Digest]
+    (hash : List (Token Digest) → Digest)
+    (store : CommitStore Id Digest) {fuel : Nat} {tip : Id} {sc : StoredCommit Id Digest}
+    (hst : store tip = some sc) (hlink : DagLinked hash store fuel tip) :
+    verifyTip hash store fuel tip (commitDigest hash sc.commit) = true := by
+  unfold verifyTip
+  simp [hst, verifyDag_complete hash store fuel tip hlink]
+
+/-! ### Concrete regression witnesses (3-commit line, 2-parent merge diamond, tampered parent) -/
+
+private def sampleHash (ts : List (Token Nat)) : Nat := ts.length * 31 + 7
+
+/-- A genuine 3-commit linear history `2 -> 1 -> 0` (where commit 2's sole
+parent is commit 1, NOT `[1, 0]`) verifies cleanly. -/
+theorem linear_three_commit_chain_verified :
+    let r : Commit Nat := ⟨10, [], "root"⟩
+    let dr := commitDigest sampleHash r
+    let p : Commit Nat := ⟨20, [dr], "mid"⟩
+    let dp := commitDigest sampleHash p
+    let c : Commit Nat := ⟨30, [dp], "tip"⟩
+    let dc := commitDigest sampleHash c
+    let store : CommitStore Nat Nat := fun
+      | 0 => some ⟨[], r⟩
+      | 1 => some ⟨[0], p⟩
+      | 2 => some ⟨[1], c⟩
+      | _ => none
+    verifyTip sampleHash store 3 2 dc = true ∧ DagLinked sampleHash store 3 2 := by
+  refine ⟨by decide, verifyDag_sound sampleHash _ 3 2 (by decide)⟩
+
+/-- A genuine 2-parent merge diamond `3 -> [1, 2]`, `1 -> [0]`, `2 -> [0]`
+verifies cleanly. -/
+theorem merge_diamond_verified :
+    let r : Commit Nat := ⟨1, [], "root"⟩
+    let dr := commitDigest sampleHash r
+    let a : Commit Nat := ⟨2, [dr], "branch-a"⟩
+    let da := commitDigest sampleHash a
+    let b : Commit Nat := ⟨3, [dr], "branch-b"⟩
+    let db := commitDigest sampleHash b
+    let m : Commit Nat := ⟨4, [da, db], "merge"⟩
+    let dm := commitDigest sampleHash m
+    let store : CommitStore Nat Nat := fun
+      | 0 => some ⟨[], r⟩
+      | 1 => some ⟨[0], a⟩
+      | 2 => some ⟨[0], b⟩
+      | 3 => some ⟨[1, 2], m⟩
+      | _ => none
+    verifyTip sampleHash store 3 3 dm = true ∧ DagLinked sampleHash store 3 3 := by
+  refine ⟨by decide, verifyDag_sound sampleHash _ 3 3 (by decide)⟩
+
+/-- A commit whose `bolt-parent` digest disagrees with its parent's computed
+digest is rejected by `verifyTip`. -/
+theorem tampered_parent_rejected :
+    let r : Commit Nat := ⟨10, [], "root"⟩
+    let forgedParentDig := commitDigest sampleHash r + 1
+    let c : Commit Nat := ⟨20, [forgedParentDig], "bad-tip"⟩
+    let dc := commitDigest sampleHash c
+    let store : CommitStore Nat Nat := fun
+      | 0 => some ⟨[], r⟩
+      | 1 => some ⟨[0], c⟩
+      | _ => none
+    verifyTip sampleHash store 2 1 dc = false := by
+  decide
 
 end GitBolt

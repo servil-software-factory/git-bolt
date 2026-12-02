@@ -481,6 +481,10 @@ impl DiskCache {
         None
     }
 
+    fn fp_is_racily_clean(&self, fp: &FileFingerprint) -> bool {
+        fp.mtime_sec < self.index.scan_started_sec && fp.ctime_sec < self.index.scan_started_sec
+    }
+
     pub fn put_blob(&mut self, oid: Oid, dig: B3Digest) -> Option<PackDeps> {
         match self.index.locate(&oid) {
             ObjectLocation::UniquePack(pack_idx) => {
@@ -494,10 +498,7 @@ impl DiskCache {
                 // Classic racy-git smudge rule: only cache loose files whose mtime and ctime
                 // strictly precede the wall-clock second of this scan so sub-tick inode reuse
                 // on coarse-timer filesystems cannot alias a freshly replaced loose object.
-                if fp.mtime_sec < self.index.scan_started_sec
-                    && fp.ctime_sec < self.index.scan_started_sec
-                    && self.blobs_loose.get(&oid).is_none_or(|&(f, d)| f != fp || d != dig)
-                {
+                if self.fp_is_racily_clean(&fp) && self.blobs_loose.get(&oid).is_none_or(|&(f, d)| f != fp || d != dig) {
                     self.blobs_loose.insert(oid, (fp, dig));
                     self.dirty = true;
                 }
@@ -680,21 +681,27 @@ impl DiskCache {
         }
 
         let sections_ok = write_section(&mut out, &self.verified_commits, vc_n, |out, oid, (deps, dig, legacy_gl)| {
+            let Ok(legacy_u32) = u32::try_from(*legacy_gl) else {
+                return false;
+            };
             out.extend_from_slice(oid);
             if !encode_deps(out, deps) {
                 return false;
             }
             out.extend_from_slice(dig);
-            out.extend_from_slice(&u32::try_from(*legacy_gl).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&legacy_u32.to_le_bytes());
             true
         }) && write_section(&mut out, &self.trees_pack, tp_n, |out, oid, (deps, dig, height, legacy_gl)| {
+            let (Ok(height_u32), Ok(legacy_u32)) = (u32::try_from(*height), u32::try_from(*legacy_gl)) else {
+                return false;
+            };
             out.extend_from_slice(oid);
             if !encode_deps(out, deps) {
                 return false;
             }
             out.extend_from_slice(dig);
-            out.extend_from_slice(&u32::try_from(*height).unwrap_or(u32::MAX).to_le_bytes());
-            out.extend_from_slice(&u32::try_from(*legacy_gl).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&height_u32.to_le_bytes());
+            out.extend_from_slice(&legacy_u32.to_le_bytes());
             true
         }) && write_section(&mut out, &self.blobs_loose, bl_n, |out, oid, (fp, dig)| {
             out.extend_from_slice(oid);

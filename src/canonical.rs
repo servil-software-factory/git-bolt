@@ -167,11 +167,38 @@ impl CanonicalTreeEntry {
     }
 }
 
+fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTreeTarget) -> Result<(), String> {
+    if mode.is_empty() || mode.starts_with(b"0") || !mode.bytes_all_octal() {
+        return Err(format!("non-canonical tree entry mode {:?}", String::from_utf8_lossy(mode)));
+    }
+    let mode_str = std::str::from_utf8(mode).map_err(|_| "non-UTF-8 tree mode".to_string())?;
+    let parsed = u32::from_str_radix(mode_str, 8).map_err(|_| format!("invalid octal tree mode {mode_str:?}"))?;
+    if parsed != mode_val {
+        return Err(format!("tree mode {:?} disagrees with mode_val {mode_val:#o}", mode_str));
+    }
+    match (parsed, target) {
+        (0o040000, CanonicalTreeTarget::Tree(_)) | (0o160000, CanonicalTreeTarget::Gitlink(_)) => Ok(()),
+        (m, CanonicalTreeTarget::Blob(_)) if m != 0o040000 && m != 0o160000 => Ok(()),
+        _ => Err(format!("tree entry mode {mode_str:?} incompatible with target kind")),
+    }
+}
+
+trait OctalBytes {
+    fn bytes_all_octal(&self) -> bool;
+}
+
+impl OctalBytes for [u8] {
+    fn bytes_all_octal(&self) -> bool {
+        self.iter().all(|b| matches!(b, b'0'..=b'7'))
+    }
+}
+
 /// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR`.
 pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(entries.len() * 48);
     let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
     for (idx, e) in entries.iter().enumerate() {
+        validate_canonical_tree_mode(&e.mode, e.mode_val, &e.target)?;
         validate_tree_entry_name(&e.name)?;
         if !seen_names.insert(e.name.as_slice()) {
             return Err(format!("duplicate tree entry {:?}", String::from_utf8_lossy(&e.name)));

@@ -61,8 +61,44 @@ CONTROLS = [
     (
         "skip_gpg_like_signer_match",
         "src/sign.rs",
-        "if orig_signer != new_signer {",
-        "if false && orig_signer != new_signer {",
+        "if orig_fpr != new_fpr || orig_signer != new_signer {",
+        "if false && (orig_fpr != new_fpr || orig_signer != new_signer) {",
+    ),
+    (
+        "skip_orig_ssh_sig_verify",
+        "src/sign.rs",
+        'if verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor).is_err() {',
+        'if false && verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor).is_err() {',
+    ),
+    (
+        "skip_tip_digest_compare",
+        "src/chain.rs",
+        "(Some(exp), Some(actual)) if actual != exp => (",
+        "(Some(exp), Some(actual)) if false && actual != exp => (",
+    ),
+    (
+        "skip_unmatched_gitlink_reject",
+        "src/chain.rs",
+        "if need_digest && matched_gitlinks.len() != gitlinks.len() {",
+        "if false && need_digest && matched_gitlinks.len() != gitlinks.len() {",
+    ),
+    (
+        "skip_dup_tree_entry_reject",
+        "src/canonical.rs",
+        "if !seen_names.insert(e.name.as_slice()) {",
+        "if false && !seen_names.insert(e.name.as_slice()) {",
+    ),
+    (
+        "skip_tag_type_check",
+        "src/chain.rs",
+        "if let Some(exp) = expected_kind\n            && kind != exp",
+        "if false && let Some(exp) = expected_kind\n            && kind != exp",
+    ),
+    (
+        "skip_dup_bolt_tree_reject",
+        "src/chain.rs",
+        "if tree_claim.is_some() {",
+        "if false && tree_claim.is_some() {",
     ),
 ]
 

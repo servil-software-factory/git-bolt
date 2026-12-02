@@ -8,12 +8,13 @@
 use crate::cache::{DiskCache, PackDeps, merge_pack_deps, pack_deps_for_object};
 use crate::canonical::{
     B3Digest, CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, HEADER_ALGO_TOKEN, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
-    build_canonical_commit, encode_canonical_tree, has_gpgsig_header, split_header_body,
+    build_canonical_commit, encode_canonical_tree, git_tree_name_cmp, has_gpgsig_header, split_header_body, validate_tree_entry_name,
 };
 use crate::git::{GitRepo, ObjKind, Oid, StoreError, StoreErrorKind, TreeEntry, parse_commit_tree_and_parents, parse_git_tree, parse_tag_target};
 use crate::hex::{decode_lower_hex, to_hex};
 use blake3_servil_core::throughput::TreeHasher;
 use blake3_servil_core::{Mode, convenience};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::vec::IntoIter;
@@ -253,8 +254,11 @@ fn parse_bolt_header_line(
     parent_claims: &mut Vec<B3Digest>,
     gitlinks: &mut GitlinkMap,
     unknown_algos: &mut BTreeSet<String>,
+    saw_any_tree: &mut bool,
+    saw_any_non_tree: &mut bool,
 ) -> Result<(), ChainError> {
     if let Some(rest) = line.strip_prefix(HEADER_TREE_PREFIX) {
+        *saw_any_tree = true;
         if let Some(args) = strip_blake3_token(rest) {
             let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed("non-UTF-8 bolt-tree header"))?;
             let mut it = s.split(' ');
@@ -273,6 +277,7 @@ fn parse_bolt_header_line(
             validate_unknown_algo_token(rest, "bolt-tree", unknown_algos)?;
         }
     } else if let Some(rest) = line.strip_prefix(HEADER_PARENT_PREFIX) {
+        *saw_any_non_tree = true;
         if let Some(args) = strip_blake3_token(rest) {
             let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed("non-UTF-8 bolt-parent header"))?;
             if s.contains(' ') {
@@ -285,6 +290,7 @@ fn parse_bolt_header_line(
             validate_unknown_algo_token(rest, "bolt-parent", unknown_algos)?;
         }
     } else if let Some(rest) = line.strip_prefix(HEADER_GITLINK_PREFIX) {
+        *saw_any_non_tree = true;
         if let Some(args) = strip_blake3_token(rest) {
             let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed("non-UTF-8 bolt-gitlink header"))?;
             let mut it = s.split(' ');
@@ -323,12 +329,16 @@ fn parse_commit_detailed(raw: Vec<u8>) -> Result<ParsedCommit, (ChainError, Vec<
     let mut parent_claims: Vec<B3Digest> = Vec::new();
     let mut gitlinks: GitlinkMap = BTreeMap::new();
     let mut unknown_algos: BTreeSet<String> = BTreeSet::new();
+    let mut saw_any_tree = false;
+    let mut saw_any_non_tree = false;
 
     for line in header_bytes.split(|&b| b == b'\n') {
         if line.starts_with(b" ") {
             continue;
         }
-        if let Err(e) = parse_bolt_header_line(line, &mut tree_claim, &mut parent_claims, &mut gitlinks, &mut unknown_algos) {
+        if let Err(e) =
+            parse_bolt_header_line(line, &mut tree_claim, &mut parent_claims, &mut gitlinks, &mut unknown_algos, &mut saw_any_tree, &mut saw_any_non_tree)
+        {
             record_err(&mut first_err, e);
         }
     }
@@ -336,6 +346,9 @@ fn parse_commit_detailed(raw: Vec<u8>) -> Result<ParsedCommit, (ChainError, Vec<
     let unknown_algorithms: Vec<String> = unknown_algos.into_iter().collect();
     if let Some(err) = first_err {
         return Err((err, unknown_algorithms));
+    }
+    if saw_any_non_tree && !saw_any_tree {
+        return Err((ChainError::malformed("bolt-parent/bolt-gitlink header(s) without bolt-tree header"), unknown_algorithms));
     }
     let (tree, parents) = tree_parents.expect("valid tree/parents when first_err is None");
 
@@ -409,36 +422,87 @@ fn hash_blob_streaming_with_deps(
     Ok((dig, deps))
 }
 
-/// Open a checked-out submodule at `child_path` ONLY when its resolved `git_dir` sits inside
-/// either the submodule's own checkout (`child_path`, standalone `.git/`) or the superproject's
-/// `<common_dir>/modules/` directory (standard Git submodule layout). Returns `Ok(None)` when
-/// `.git` steers outside both containment roots (Audit round-3 A14).
-fn open_contained_submodule(super_common_dir: &std::path::Path, child_path: &std::path::Path) -> Result<Option<GitRepo>, String> {
-    let sub_repo = GitRepo::open(Some(child_path))?;
-    let Ok(canon_sub) = std::fs::canonicalize(&sub_repo.git_dir) else {
-        return Ok(None);
+const MAX_CHECKOUT_SCAN_NODES: usize = 100_000;
+
+fn path_in_allowed_roots(path: &Path, canon_child: &Path, canon_modules: Option<&Path>) -> bool {
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return false;
     };
-    let in_child = std::fs::canonicalize(child_path).is_ok_and(|c| canon_sub.starts_with(&c));
-    let in_modules = std::fs::canonicalize(super_common_dir.join("modules")).is_ok_and(|m| canon_sub.starts_with(&m));
-    if in_child || in_modules { Ok(Some(sub_repo)) } else { Ok(None) }
+    canon.starts_with(canon_child) || canon_modules.is_some_and(|m| canon.starts_with(m))
 }
 
-/// Walk `root_tree` and invoke `visit(gitlink_oid, &super_common_dir, &child_path)` for every
-/// gitlink entry whose working-tree checkout contains a `.git` entry. When `cache` is provided,
-/// subtrees proven to contain zero gitlinks are skipped in O(1).
+/// Open a checked-out submodule at `child_path` ONLY when `child_path` is a non-symlink directory
+/// inside `canon_work_tree`, any `.git` gitdir pointer stays within the allowed containment roots
+/// before opening, and BOTH resolved `git_dir` and `common_dir` sit inside `canon_child` or
+/// `<super_common_dir>/modules/` (Audit round-3 A14 & round-4 hardening).
+fn open_contained_submodule(canon_work_tree: &Path, canon_modules: Option<&Path>, child_path: &Path) -> Result<Option<GitRepo>, String> {
+    let Ok(child_meta) = std::fs::symlink_metadata(child_path) else {
+        return Ok(None);
+    };
+    if !child_meta.file_type().is_dir() {
+        return Ok(None);
+    }
+    let Ok(canon_child) = std::fs::canonicalize(child_path) else {
+        return Ok(None);
+    };
+    if !canon_child.starts_with(canon_work_tree) {
+        return Ok(None);
+    }
+    let dot_git = child_path.join(".git");
+    let Ok(dg_meta) = std::fs::symlink_metadata(&dot_git) else {
+        return Ok(None);
+    };
+    if dg_meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    if dg_meta.file_type().is_file() {
+        let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+            return Ok(None);
+        };
+        let Some(rest) = raw.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
+            return Ok(None);
+        };
+        let target_raw = Path::new(rest.trim());
+        let resolved = if target_raw.is_absolute() { target_raw.to_path_buf() } else { canon_child.join(target_raw) };
+        if !path_in_allowed_roots(&resolved, &canon_child, canon_modules) {
+            return Ok(None);
+        }
+    } else if !dg_meta.file_type().is_dir() {
+        return Ok(None);
+    }
+    let sub_repo = GitRepo::open(Some(&canon_child))?;
+    if path_in_allowed_roots(&sub_repo.git_dir, &canon_child, canon_modules) && path_in_allowed_roots(&sub_repo.common_dir, &canon_child, canon_modules) {
+        Ok(Some(sub_repo))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Walk `root_tree` and invoke `visit(gitlink_oid, &canon_work_tree, canon_modules, &child_path)`
+/// for every gitlink entry whose real, symlink-free working-tree checkout contains a `.git` entry.
+/// Skips nonexistent or symlinked working-tree directories before descending and caps total
+/// visited nodes so shared-subtree DAGs cannot cause exponential path expansion.
 fn walk_checked_out_gitlinks<F>(repo: &mut GitRepo, root_tree: &Oid, cache: Option<&DigestCache>, mut visit: F) -> Result<(), ChainError>
 where
-    F: FnMut(Oid, &std::path::Path, &std::path::Path) -> Result<(), ChainError>,
+    F: FnMut(Oid, &Path, Option<&Path>, &Path) -> Result<(), ChainError>,
 {
     let Some(work_tree) = repo.work_tree() else {
         return Ok(());
     };
-    let super_common_dir = repo.common_dir.clone();
-    let mut stack: Vec<(Oid, std::path::PathBuf, usize)> = vec![(*root_tree, work_tree, 0)];
-    let mut seen: HashSet<(Oid, std::path::PathBuf)> = HashSet::new();
+    let Ok(canon_wt) = std::fs::canonicalize(&work_tree) else {
+        return Ok(());
+    };
+    let canon_modules = std::fs::canonicalize(repo.common_dir.join("modules")).ok();
+    let mut stack: Vec<(Oid, PathBuf, usize)> = vec![(*root_tree, canon_wt.clone(), 0)];
+    let mut seen: HashSet<(Oid, PathBuf)> = HashSet::new();
+    let mut visited_nodes = 0usize;
     while let Some((tree_oid, dir_path, depth)) = stack.pop() {
         if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
             continue;
+        }
+        visited_nodes += 1;
+        if visited_nodes > MAX_CHECKOUT_SCAN_NODES {
+            return Err(ChainError::malformed("checked-out submodule scan exceeded node budget"));
         }
         if let Some(c) = cache
             && let Some((0, _)) = c.get_plain_tree_gitlinks(&tree_oid)
@@ -455,9 +519,11 @@ where
             };
             let child_path = dir_path.join(name_str);
             if e.is_dir {
-                stack.push((e.oid, child_path, depth + 1));
-            } else if e.is_gitlink && child_path.join(".git").exists() {
-                visit(e.oid, &super_common_dir, &child_path)?;
+                if std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
+                    stack.push((e.oid, child_path, depth + 1));
+                }
+            } else if e.is_gitlink && std::fs::symlink_metadata(child_path.join(".git")).is_ok() {
+                visit(e.oid, &canon_wt, canon_modules.as_deref(), &child_path)?;
             }
         }
     }
@@ -474,9 +540,9 @@ pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: 
 
 fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid, cache: &DigestCache) -> Result<GitlinkMap, ChainError> {
     let mut out = BTreeMap::new();
-    walk_checked_out_gitlinks(repo, root_tree, Some(cache), |gitlink_oid, super_common_dir, child_path| {
+    walk_checked_out_gitlinks(repo, root_tree, Some(cache), |gitlink_oid, canon_wt, canon_modules, child_path| {
         if !out.contains_key(&gitlink_oid)
-            && let Ok(Some(mut sub_repo)) = open_contained_submodule(super_common_dir, child_path)
+            && let Ok(Some(mut sub_repo)) = open_contained_submodule(canon_wt, canon_modules, child_path)
             && let Ok(rep) = verify_commit_chain(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
             && let Some(sub_b3) = rep.digest
         {
@@ -507,6 +573,27 @@ fn compute_tree_digest_with_coverage(
 ) -> Result<(B3Digest, SubmoduleCoverage, Option<PackDeps>), ChainError> {
     let (dig_opt, cov, deps) = walk_tree(repo, Some(ctx), root_oid, gitlinks, cache)?;
     Ok((dig_opt.expect("digest walk always produces a digest"), cov, deps))
+}
+
+fn validate_raw_tree_entries(entries: &[TreeEntry]) -> Result<(), String> {
+    let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
+    for (idx, e) in entries.iter().enumerate() {
+        validate_tree_entry_name(&e.name)?;
+        if !seen_names.insert(e.name.as_slice()) {
+            return Err(format!("duplicate tree entry {:?}", String::from_utf8_lossy(&e.name)));
+        }
+        if idx > 0 {
+            let prev = &entries[idx - 1];
+            if git_tree_name_cmp(&prev.name, prev.is_dir, &e.name, e.is_dir) != Ordering::Less {
+                return Err(format!("unsorted tree entries: {:?} >= {:?}", String::from_utf8_lossy(&prev.name), String::from_utf8_lossy(&e.name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_add_cov(a: usize, b: usize) -> Result<usize, ChainError> {
+    a.checked_add(b).ok_or_else(|| ChainError::malformed("submodule coverage count overflow"))
 }
 
 /// Unified iterative post-order tree walker for both full canonical BLAKE3 tree hashing
@@ -543,6 +630,7 @@ fn walk_tree(
         return Err(ChainError::mismatch(format!("expected tree for {}, got {}", to_hex(root_oid), kind.as_str())));
     }
     let entries = parse_git_tree(&raw).map_err(ChainError::mismatch)?;
+    validate_raw_tree_entries(&entries).map_err(ChainError::mismatch)?;
     let root_deps = if need_digest && use_plain_cache { pack_deps_for_object(cache.disk.as_ref(), root_oid) } else { None };
     let mut stack =
         vec![Frame { oid: *root_oid, entries: entries.into_iter(), canon: Vec::new(), max_child_height: 0, legacy_gl: 0, asserted_gl: 0, deps: root_deps }];
@@ -558,12 +646,12 @@ fn walk_tree(
             if e.is_gitlink {
                 let target = match gitlinks.get(&e.oid) {
                     Some(&b3) => {
-                        top.asserted_gl += 1;
+                        top.asserted_gl = checked_add_cov(top.asserted_gl, 1)?;
                         matched_gitlinks.insert(e.oid);
                         GitlinkTarget::Blake3(b3)
                     }
                     None => {
-                        top.legacy_gl += 1;
+                        top.legacy_gl = checked_add_cov(top.legacy_gl, 1)?;
                         GitlinkTarget::LegacySha1(e.oid)
                     }
                 };
@@ -581,8 +669,8 @@ fn walk_tree(
                         return Err(ChainError::mismatch("git tree cycle or excessive depth"));
                     }
                     top.max_child_height = top.max_child_height.max(child_h);
-                    top.legacy_gl += child_legacy;
-                    top.asserted_gl += child_asserted;
+                    top.legacy_gl = checked_add_cov(top.legacy_gl, child_legacy)?;
+                    top.asserted_gl = checked_add_cov(top.asserted_gl, child_asserted)?;
                     if need_digest && let Some(d) = dig_opt {
                         top.deps = merge_pack_deps(top.deps.take(), child_deps.as_ref());
                         top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Tree(d) });
@@ -596,6 +684,7 @@ fn walk_tree(
                         return Err(ChainError::mismatch(format!("expected subtree for {}, got {}", to_hex(&e.oid), ck.as_str())));
                     }
                     let centries = parse_git_tree(&craw).map_err(ChainError::mismatch)?;
+                    validate_raw_tree_entries(&centries).map_err(ChainError::mismatch)?;
                     let cdeps = if need_digest && use_plain_cache { pack_deps_for_object(cache.disk.as_ref(), &e.oid) } else { None };
                     if need_digest {
                         top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Tree([0u8; 32]) });
@@ -636,8 +725,8 @@ fn walk_tree(
             }
             if let Some(parent) = stack.last_mut() {
                 parent.max_child_height = parent.max_child_height.max(height);
-                parent.legacy_gl += done.legacy_gl;
-                parent.asserted_gl += done.asserted_gl;
+                parent.legacy_gl = checked_add_cov(parent.legacy_gl, done.legacy_gl)?;
+                parent.asserted_gl = checked_add_cov(parent.asserted_gl, done.asserted_gl)?;
                 if let Some(dig) = dig_opt {
                     parent.deps = merge_pack_deps(parent.deps.take(), done.deps.as_ref());
                     parent.canon.last_mut().unwrap().target = CanonicalTreeTarget::Tree(dig);
@@ -660,7 +749,7 @@ fn walk_tree(
 
 /// Compute the canonical SHA-1-free BLAKE3 commit ID (`CTX_COMMIT`, `SPEC.md §2.3`).
 pub fn compute_commit_digest(repo: &mut GitRepo, ctx: &ContextKeys, root_oid: &Oid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
-    compute_commit_digest_with_deps(repo, ctx, root_oid, cache).map(|(d, _)| d)
+    compute_commit_digest_with_deps(repo, ctx, root_oid, cache, None).map(|(d, _)| d)
 }
 
 fn compute_commit_digest_with_deps(
@@ -668,8 +757,9 @@ fn compute_commit_digest_with_deps(
     ctx: &ContextKeys,
     root_oid: &Oid,
     cache: &mut DigestCache,
+    mut staged: Option<&mut HashMap<Oid, (B3Digest, Option<PackDeps>)>>,
 ) -> Result<(B3Digest, Option<PackDeps>), ChainError> {
-    if let Some(hit) = cache.get_commit_with_deps(root_oid) {
+    if let Some(hit) = staged.as_deref().and_then(|m| m.get(root_oid).cloned()).or_else(|| cache.get_commit_with_deps(root_oid)) {
         return Ok(hit);
     }
 
@@ -692,7 +782,12 @@ fn compute_commit_digest_with_deps(
                     active.remove(&oid);
                     let canon = build_canonical_commit(expected_tree, expected_parents, &p.raw);
                     let cdeps = pack_deps_for_object(cache.disk.as_ref(), &oid);
-                    cache.put_commit_digest(oid, ctx.hash_commit(&canon), cdeps);
+                    let dig = ctx.hash_commit(&canon);
+                    if let Some(m) = staged.as_deref_mut() {
+                        m.insert(oid, (dig, cdeps));
+                    } else {
+                        cache.put_commit_digest(oid, dig, cdeps);
+                    }
                     continue;
                 }
                 // Audit I1: Always verify this plain commit's tree/blobs BEFORE checking shallow
@@ -703,7 +798,8 @@ fn compute_commit_digest_with_deps(
                 if repo.shallow.contains(&oid) && !p.parents.is_empty() {
                     return Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", to_hex(&oid))));
                 }
-                let missing_parents: Vec<Oid> = p.parents.iter().copied().filter(|pid| cache.get_commit(pid).is_none()).collect();
+                let missing_parents: Vec<Oid> =
+                    p.parents.iter().copied().filter(|pid| staged.as_deref().is_none_or(|m| !m.contains_key(pid)) && cache.get_commit(pid).is_none()).collect();
                 if !missing_parents.is_empty() {
                     stack.push((oid, Some(p)));
                     for pid in missing_parents.into_iter().rev() {
@@ -720,15 +816,28 @@ fn compute_commit_digest_with_deps(
         let mut deps = merge_pack_deps(pack_deps_for_object(cache.disk.as_ref(), &oid), tree_deps.as_ref());
         let mut parent_digs = Vec::with_capacity(parsed.parents.len());
         for pid in &parsed.parents {
-            let (pd, pdeps) = cache.get_commit_with_deps(pid).ok_or_else(|| ChainError::mismatch("missing computed parent digest"))?;
+            let (pd, pdeps) = staged
+                .as_deref()
+                .and_then(|m| m.get(pid).cloned())
+                .or_else(|| cache.get_commit_with_deps(pid))
+                .ok_or_else(|| ChainError::mismatch("missing computed parent digest"))?;
             deps = merge_pack_deps(deps, pdeps.as_ref());
             parent_digs.push(pd);
         }
         let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
-        cache.put_commit_digest(oid, ctx.hash_commit(&canon), deps);
+        let dig = ctx.hash_commit(&canon);
+        if let Some(m) = staged.as_deref_mut() {
+            m.insert(oid, (dig, deps));
+        } else {
+            cache.put_commit_digest(oid, dig, deps);
+        }
     }
 
-    cache.get_commit_with_deps(root_oid).ok_or_else(|| ChainError::mismatch("failed to compute commit digest"))
+    staged
+        .as_deref()
+        .and_then(|m| m.get(root_oid).cloned())
+        .or_else(|| cache.get_commit_with_deps(root_oid))
+        .ok_or_else(|| ChainError::mismatch("failed to compute commit digest"))
 }
 
 /// Peel up to 64 annotated tag layers to a commit, checking declared target types and rejecting cycles.
@@ -872,11 +981,12 @@ pub struct VerifySession {
     allow_shallow: bool,
     has_shallow: bool,
     pending_disk_dir: Option<PathBuf>,
+    bound_repo: Option<(PathBuf, HashSet<Oid>)>,
 }
 
 impl VerifySession {
     pub fn new(allow_shallow: bool) -> Self {
-        Self { cache: DigestCache::memory_only(), allow_shallow, has_shallow: false, pending_disk_dir: None }
+        Self { cache: DigestCache::memory_only(), allow_shallow, has_shallow: false, pending_disk_dir: None, bound_repo: None }
     }
 
     /// Create a verification session lazily backed by the pack/loose-bound local disk cache
@@ -885,7 +995,22 @@ impl VerifySession {
     /// chain inspection (skipping all cache/index I/O on deletes, symbolic updates, and
     /// fast-skipped plain local commits).
     pub(crate) fn new_with_disk_cache(allow_shallow: bool, common_dir: &Path, has_shallow: bool) -> Self {
-        Self { cache: DigestCache::memory_only(), allow_shallow, has_shallow, pending_disk_dir: Some(common_dir.to_path_buf()) }
+        Self { cache: DigestCache::memory_only(), allow_shallow, has_shallow, pending_disk_dir: Some(common_dir.to_path_buf()), bound_repo: None }
+    }
+
+    /// Bind the session to `repo`'s `(common_dir, shallow)` snapshot; if a caller reuses the
+    /// same `VerifySession` across a different repository or after mutating `repo.shallow`,
+    /// invalidate cached state so memos from one object store can never answer for another.
+    fn ensure_repo_binding(&mut self, repo: &GitRepo) {
+        let same = self.bound_repo.as_ref().is_some_and(|(dir, sh)| dir == &repo.common_dir && sh == &repo.shallow);
+        if !same {
+            if self.bound_repo.is_some() {
+                self.cache = DigestCache::memory_only();
+                self.pending_disk_dir = None;
+                self.has_shallow = !repo.shallow.is_empty();
+            }
+            self.bound_repo = Some((repo.common_dir.clone(), repo.shallow.clone()));
+        }
     }
 
     fn ensure_disk_cache_loaded(&mut self, repo_has_shallow: bool) {
@@ -1004,12 +1129,13 @@ impl VerifySession {
         expected_digest: Option<&B3Digest>,
         need_tip_digest: bool,
         counts: (usize, usize),
+        staged_digests: Option<&mut HashMap<Oid, (B3Digest, Option<PackDeps>)>>,
     ) -> Result<VerifyReport, StoreError> {
-        let tip_digest = if let Some(d) = self.cache.get_commit(tip) {
+        let tip_digest = if let Some(d) = staged_digests.as_deref().and_then(|m| m.get(tip).map(|(d, _)| *d)).or_else(|| self.cache.get_commit(tip)) {
             Some(d)
         } else if need_tip_digest || expected_digest.is_some() {
-            match compute_commit_digest(repo, ctx, tip, &mut self.cache) {
-                Ok(d) => Some(d),
+            match compute_commit_digest_with_deps(repo, ctx, tip, &mut self.cache, staged_digests) {
+                Ok((d, _)) => Some(d),
                 Err(e) => {
                     if self.allow_shallow
                         && expected_digest.is_none()
@@ -1082,12 +1208,20 @@ pub fn inspect_commit_chain_in_session(
     need_tip_digest: bool,
     session: &mut VerifySession,
 ) -> Result<VerifyReport, StoreError> {
+    session.ensure_repo_binding(repo);
     session.ensure_disk_cache_loaded(!repo.shallow.is_empty());
     let allow_shallow = session.allow_shallow;
 
     if let Some(info) = session.cache.get_verified(tip).cloned() {
         let counts = if info.status == CommitmentStatus::Verified { (1, 0) } else { (0, 1) };
-        return session.finalize_tip_report(repo, ctx, tip, info, expected_digest, need_tip_digest, counts);
+        let mut staged_digests: HashMap<Oid, (B3Digest, Option<PackDeps>)> = HashMap::new();
+        let rep = session.finalize_tip_report(repo, ctx, tip, info, expected_digest, need_tip_digest, counts, Some(&mut staged_digests))?;
+        if !matches!(rep.status, CommitmentStatus::Malformed { .. } | CommitmentStatus::DigestMismatch { .. }) {
+            for (oid, (dig, deps)) in staged_digests {
+                session.cache.put_commit_digest(oid, dig, deps);
+            }
+        }
+        return Ok(rep);
     }
 
     let mut carrying_commits = 0usize;
@@ -1111,6 +1245,7 @@ pub fn inspect_commit_chain_in_session(
     let mut stack: Vec<(Oid, Option<Pending>)> = vec![(*tip, None)];
     let mut active: HashSet<Oid> = HashSet::new();
     let mut local_verified: HashMap<Oid, VerifiedCommitInfo> = HashMap::new();
+    let mut local_commit_digests: HashMap<Oid, (B3Digest, Option<PackDeps>)> = HashMap::new();
     let mut tip_unknown_cache: Vec<String> = Vec::new();
 
     while let Some((oid, pending_opt)) = stack.pop() {
@@ -1205,28 +1340,29 @@ pub fn inspect_commit_chain_in_session(
                 }
                 let canon = build_canonical_commit(expected_tree, expected_parents, &parsed.raw);
                 let commit_own_deps = pack_deps_for_object(session.cache.disk.as_ref(), &oid);
-                session.cache.put_commit_digest(oid, ctx.hash_commit(&canon), commit_own_deps.clone());
+                local_commit_digests.insert(oid, (ctx.hash_commit(&canon), commit_own_deps.clone()));
                 let mut agg_deps = merge_pack_deps(commit_own_deps, tree_deps.as_ref());
                 if !is_graft {
                     for (idx, (p_oid, exp_p)) in parsed.parents.iter().zip(expected_parents.iter()).enumerate() {
-                        let (actual_p, p_digest_deps) = match compute_commit_digest_with_deps(repo, ctx, p_oid, &mut session.cache) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                // Audit I1: Only skip `bolt-parent` comparison when `compute_commit_digest`
-                                // hit an explicit `.git/shallow` graft boundary (after verifying all trees
-                                // and blobs above it). Never swallow `ChainErrorKind::Incomplete` (missing
-                                // blob/tree/object).
-                                if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary {
-                                    let grafts = plain_shallow_grafts(repo, p_oid)?;
-                                    if !grafts.is_empty() {
-                                        extra_shallow_grafts.extend(grafts);
-                                        agg_deps = None;
-                                        continue;
+                        let (actual_p, p_digest_deps) =
+                            match compute_commit_digest_with_deps(repo, ctx, p_oid, &mut session.cache, Some(&mut local_commit_digests)) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    // Audit I1: Only skip `bolt-parent` comparison when `compute_commit_digest`
+                                    // hit an explicit `.git/shallow` graft boundary (after verifying all trees
+                                    // and blobs above it). Never swallow `ChainErrorKind::Incomplete` (missing
+                                    // blob/tree/object).
+                                    if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary {
+                                        let grafts = plain_shallow_grafts(repo, p_oid)?;
+                                        if !grafts.is_empty() {
+                                            extra_shallow_grafts.extend(grafts);
+                                            agg_deps = None;
+                                            continue;
+                                        }
                                     }
+                                    return Ok(make_fail_report(*tip, chain_err_to_status(e)?, tip_unknown_cache, (carrying_commits, plain_commits)));
                                 }
-                                return Ok(make_fail_report(*tip, chain_err_to_status(e)?, tip_unknown_cache, (carrying_commits, plain_commits)));
-                            }
-                        };
+                            };
                         if actual_p != *exp_p {
                             let msg = format!(
                                 "bolt-parent #{idx} mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
@@ -1294,11 +1430,23 @@ pub fn inspect_commit_chain_in_session(
     }
 
     let tip_info = local_verified.get(tip).cloned().expect("tip must be verified after clean post-order DFS");
-    let report = session.finalize_tip_report(repo, ctx, tip, tip_info, expected_digest, need_tip_digest, (carrying_commits, plain_commits))?;
+    let report = session.finalize_tip_report(
+        repo,
+        ctx,
+        tip,
+        tip_info,
+        expected_digest,
+        need_tip_digest,
+        (carrying_commits, plain_commits),
+        Some(&mut local_commit_digests),
+    )?;
 
     // Commit verified state into `session.cache` (and pack-only carrying commits into the disk
     // cache buffer) ONLY if the final report passed header and pin verification cleanly.
     if !matches!(report.status, CommitmentStatus::Malformed { .. } | CommitmentStatus::DigestMismatch { .. }) {
+        for (oid, (dig, deps)) in local_commit_digests {
+            session.cache.put_commit_digest(oid, dig, deps);
+        }
         let newly_cacheable: Vec<(Oid, PackDeps, usize)> = if repo_has_shallow {
             Vec::new()
         } else {
@@ -1336,13 +1484,15 @@ pub fn verify_checked_out_submodules(repo: &mut GitRepo, ctx: &ContextKeys, repo
 }
 
 /// Independently verify locally checked-out submodule repositories with explicit `allow_shallow`.
+/// Idempotent and atomic: updates `report.submodules` only after the full traversal succeeds.
 pub fn verify_checked_out_submodules_with_options(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     report: &mut VerifyReport,
     allow_shallow: bool,
 ) -> Result<(), ChainError> {
-    if report.submodules.asserted_blake3_gitlinks == 0 {
+    let total_asserted = checked_add_cov(report.submodules.asserted_blake3_gitlinks, report.submodules.verified_submodules)?;
+    if total_asserted == 0 {
         return Ok(());
     }
     let (kind, raw) = repo.read_object(&report.commit_oid).map_err(ChainError::store)?;
@@ -1357,16 +1507,20 @@ pub fn verify_checked_out_submodules_with_options(
         return Ok(());
     }
 
-    walk_checked_out_gitlinks(repo, &parsed.tree, None, |gitlink_oid, super_common_dir, child_path| {
+    let mut verified_now = 0usize;
+    walk_checked_out_gitlinks(repo, &parsed.tree, None, |gitlink_oid, canon_wt, canon_modules, child_path| {
         if let Some(&expected_sub_b3) = gitlinks.get(&gitlink_oid)
-            && let Some(mut sub_repo) = open_contained_submodule(super_common_dir, child_path).map_err(|m| ChainError::store(StoreError::failed(m)))?
+            && let Some(mut sub_repo) = open_contained_submodule(canon_wt, canon_modules, child_path).map_err(|m| ChainError::store(StoreError::failed(m)))?
         {
             let _ = verify_commit_chain(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_sub_b3), allow_shallow, true)?;
-            report.submodules.asserted_blake3_gitlinks = report.submodules.asserted_blake3_gitlinks.saturating_sub(1);
-            report.submodules.verified_submodules += 1;
+            verified_now = checked_add_cov(verified_now, 1)?;
         }
         Ok(())
-    })
+    })?;
+    let capped = verified_now.min(total_asserted);
+    report.submodules.verified_submodules = capped;
+    report.submodules.asserted_blake3_gitlinks = total_asserted - capped;
+    Ok(())
 }
 
 /// Verify every reachable carrying commit's BLAKE3 tree and parent chain starting at `tip`.
@@ -1438,7 +1592,17 @@ pub fn insert_bolt_headers(raw_commit: &[u8], tree_oid: &Oid, tree_dig: &B3Diges
         }
     }
     if !inserted {
+        // When a body-less header block ends with a single trailing LF (and lacks `committer`),
+        // `split('\n')` leaves a trailing empty element; insert headers BEFORE it so we do not
+        // emit `\n\n` and push the `bolt-*` lines into the commit body.
+        let trailing_empty = body_opt.is_none() && new_lines.last().is_some_and(|l| l.is_empty());
+        if trailing_empty {
+            new_lines.pop();
+        }
         append_bolt_header_lines(&mut new_lines, tree_oid, tree_dig, parent_digs, gitlinks);
+        if trailing_empty {
+            new_lines.push(Vec::new());
+        }
     }
 
     let mut out = Vec::with_capacity(raw_commit.len() + 160 + 84 * (parent_digs.len() + gitlinks.len()));

@@ -155,7 +155,8 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             "--expect" => {
                 i += 1;
                 let h = args.get(i).ok_or("--expect requires 64-hex BLAKE3 digest")?;
-                expected = Some(decode_lower_hex::<32>(h)?);
+                let dig = decode_lower_hex::<32>(h)?;
+                expected = git_bolt::hex::agree(expected, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
             }
             "--no-shallow" => no_shallow = true,
             "--strict" => strict = true,

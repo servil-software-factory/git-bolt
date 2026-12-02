@@ -94,7 +94,7 @@ fn posix_single_quote(s: &str) -> String {
 }
 
 fn supports_native_config_hooks(real_git: &Path) -> bool {
-    Command::new(real_git).args(["hook", "list", "-h"]).output().is_ok_and(|o| {
+    scrubbed_git_cmd(real_git, None).args(["hook", "list", "-h"]).output().is_ok_and(|o| {
         let txt = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         txt.contains("git hook list")
     })
@@ -157,13 +157,15 @@ fn is_explicit_sha256_repo() -> bool {
 }
 
 fn load_resign_enabled(repo: &GitRepo) -> Result<bool, String> {
-    match repo.config_get_checked("bolt.resign")? {
-        None => Ok(true),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "true" | "yes" | "on" | "1" => Ok(true),
-            "false" | "no" | "off" | "0" => Ok(false),
-            _ => Err(format!("invalid bolt.resign value {raw:?} (expected true or false)")),
+    let out = repo.run_output(["config", "--type=bool", "--get", "--", "bolt.resign"])?;
+    match out.status.code() {
+        Some(1) => Ok(true),
+        Some(0) => match String::from_utf8_lossy(&out.stdout).trim() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(format!("invalid bolt.resign value {other:?} (expected true or false)")),
         },
+        _ => Err(format!("invalid bolt.resign value: {}", String::from_utf8_lossy(&out.stderr).trim())),
     }
 }
 
@@ -185,7 +187,7 @@ pub fn run_post_commit_hook() -> Result<(), String> {
         StampOutcome::ResignFailed(reason) => {
             let sha1_hex = to_hex(&head_oid);
             eprintln!(
-                "git-bolt: warning: could not re-sign commit {} ({reason}); kept original signed commit without bolt-* headers (set `git config bolt.resign false` to disable)",
+                "git-bolt: warning: could not re-sign commit {} ({reason}); kept original signed commit and its headers (set `git config bolt.resign false` to disable)",
                 &sha1_hex[..7]
             );
             return Ok(());
@@ -193,7 +195,21 @@ pub fn run_post_commit_hook() -> Result<(), String> {
         StampOutcome::Stamped { new_oid, b3_commit, resigned } => (new_oid, b3_commit, resigned),
     };
     let sym = repo.run_output(["symbolic-ref", "-q", "HEAD"])?;
-    let target_ref = if sym.status.success() { String::from_utf8_lossy(&sym.stdout).trim().to_owned() } else { "HEAD".to_owned() };
+    let target_ref = match sym.status.code() {
+        Some(0) => String::from_utf8(sym.stdout).map_err(|_| "non-UTF-8 symbolic-ref HEAD".to_string())?.trim_end_matches(['\r', '\n']).to_owned(),
+        Some(1) => "HEAD".to_owned(),
+        _ => return Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&sym.stderr).trim())),
+    };
+    if let Some(pin) = extract_blake3_pin_from_refname(&target_ref)?
+        && pin != b3_commit
+    {
+        return Err(format!(
+            "ref {} pins BLAKE3 digest {} but stamped commit has {} (refusing to overwrite pinned ref)",
+            sanitize_for_tty(&target_ref),
+            to_hex(&pin),
+            to_hex(&b3_commit)
+        ));
+    }
     let out = repo
         .cmd()
         .env("GIT_BOLT_SKIP_HOOK", "1")
@@ -232,9 +248,10 @@ pub fn run_post_merge_hook() -> Result<(), String> {
         return Ok(());
     }
     let reflog = repo.run_output(["log", "-g", "-1", "--format=%gs", "HEAD"])?;
-    // Audit I8: Match Git's exact fast-forward reflog suffix rather than an arbitrary substring
-    // (a branch named `Fast-forward-x` must not suppress merge commit stamping).
-    if reflog.status.success() && String::from_utf8_lossy(&reflog.stdout).trim_end().ends_with(": Fast-forward") {
+    // Require positive reflog evidence of a freshly created local merge commit so disabled
+    // reflogs cannot fail open and rewrite (or re-sign) a fast-forwarded foreign merge commit.
+    let reflog_subj = String::from_utf8_lossy(&reflog.stdout);
+    if !reflog.status.success() || !reflog_subj.contains(": Merge made by ") {
         return Ok(());
     }
     let on_remote = repo.run_output(["for-each-ref", "--contains", &to_hex(&head_oid), "refs/remotes/"])?;
@@ -298,11 +315,13 @@ fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
     if is_bare {
         return false;
     }
-    matches!(refname, "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "AUTO_MERGE" | "refs/stash")
+    matches!(refname, "HEAD" | "AUTO_MERGE" | "refs/stash")
+        || (refname.ends_with("_HEAD") && !refname.contains('/'))
         || refname.starts_with("refs/heads/")
         || refname.starts_with("refs/notes/")
         || refname.starts_with("refs/bisect/")
         || refname.starts_with("refs/replace/")
+        || refname.starts_with("refs/rewritten/")
 }
 
 /// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` pins and `missing_policy`.
@@ -393,10 +412,14 @@ fn parse_ref_tx_token(tok: &str, label: &str) -> Result<RefTarget, String> {
 /// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`).
 pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>, String> {
     let text = std::str::from_utf8(stdin_bytes).map_err(|_| "reference-transaction stdin is not valid UTF-8".to_string())?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
     let mut updates = Vec::new();
-    for line in text.split('\n') {
+    for line in trimmed.split('\n') {
         if line.is_empty() {
-            continue;
+            return Err("malformed reference-transaction record: empty line".into());
         }
         let Some((old_s, rest)) = line.split_once(' ') else {
             return Err("malformed reference-transaction record: missing first ASCII space".into());
@@ -404,8 +427,8 @@ pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>,
         let Some((new_s, refname)) = rest.split_once(' ') else {
             return Err("malformed reference-transaction record: missing second ASCII space".into());
         };
-        if refname.is_empty() {
-            return Err("malformed reference-transaction record: empty refname".into());
+        if refname.is_empty() || refname.contains(' ') {
+            return Err("malformed reference-transaction record: invalid refname".into());
         }
         let _ = parse_ref_tx_token(old_s, "old ID")?;
         let target = parse_ref_tx_token(new_s, "new ID")?;
@@ -578,7 +601,13 @@ pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
 
 /// Verify all refs in a repository with explicit `allow_shallow` control.
 pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result<String, String> {
-    let refs = repo.for_each_ref(None)?;
+    let mut refs = repo.for_each_ref(None)?;
+    let sym = repo.run_output(["symbolic-ref", "-q", "HEAD"])?;
+    if sym.status.code() == Some(1)
+        && let Ok(head_oid) = repo.rev_parse("HEAD")
+    {
+        refs.push(("HEAD".to_owned(), head_oid));
+    }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
     let mut session = VerifySession::new(allow_shallow);

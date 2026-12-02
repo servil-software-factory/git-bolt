@@ -55,9 +55,9 @@ def gitlinkEntryAsserted (mode name _sha1 digest : Bytes) : Entry :=
 
 /-- **Gitlink assertions bind (SPEC §5.1):** asserting a `bolt-gitlink`
 digest for an entry changes its canonical bytes — the `0x01`/`0x02` tag
-byte differs — hence changes `b3_tree` for any hash, and with it
-`b3_commit`. (Contrast `canonical_invariant_under_stripped`: commit overlay
-headers do *not* change canonical bytes.) -/
+byte differs — so `b3_tree` changes unless the hash collides on those two
+distinct encodings. (Contrast `canonical_invariant_under_stripped`: commit
+overlay headers do *not* change canonical bytes.) -/
 theorem gitlink_assertion_changes_encoding (mode name sha1 digest : Bytes) :
     encodeEntry (gitlinkEntryAsserted mode name sha1 digest)
       ≠ encodeEntry (gitlinkEntry mode name sha1) := by
