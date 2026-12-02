@@ -252,32 +252,17 @@ struct ObjectIndex {
     store_is_disjoint: bool,
 }
 
-fn has_active_alternates(objects_dir: &Path) -> bool {
-    let alt_path = objects_dir.join("info").join("alternates");
-    if !alt_path.exists() {
+/// True iff `path` exists and either cannot be read (fail closed) or contains any
+/// non-empty, non-comment (`#`) line (used for `objects/info/alternates` and `info/grafts`).
+fn has_active_lines(path: &Path) -> bool {
+    if !path.exists() {
         return false;
     }
-    match fs::read_to_string(&alt_path) {
+    match fs::read_to_string(path) {
         Ok(text) => text.lines().any(|l| {
             let t = l.trim();
             !t.is_empty() && !t.starts_with('#')
         }),
-        // Fail closed if alternates file exists but cannot be read.
-        Err(_) => true,
-    }
-}
-
-fn has_active_grafts(common_dir: &Path) -> bool {
-    let grafts_path = common_dir.join("info").join("grafts");
-    if !grafts_path.exists() {
-        return false;
-    }
-    match fs::read_to_string(&grafts_path) {
-        Ok(text) => text.lines().any(|l| {
-            let t = l.trim();
-            !t.is_empty() && !t.starts_with('#')
-        }),
-        // Fail closed if legacy grafts file exists but cannot be read.
         Err(_) => true,
     }
 }
@@ -302,7 +287,10 @@ impl ObjectIndex {
         }
         let scan_started_sec = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok())?;
         let objects_dir = common_dir.join("objects");
-        if !is_real_dir(&objects_dir) || has_active_alternates(&objects_dir) || has_active_grafts(common_dir) {
+        if !is_real_dir(&objects_dir)
+            || has_active_lines(&objects_dir.join("info").join("alternates"))
+            || has_active_lines(&common_dir.join("info").join("grafts"))
+        {
             return None;
         }
 
@@ -519,6 +507,13 @@ impl DiskCache {
         }
     }
 
+    fn is_valid_pack_composite(&self, oid: &Oid, deps: &PackDeps) -> bool {
+        self.index.store_is_disjoint
+            && !deps.0.is_empty()
+            && deps.0.len() <= MAX_PACK_DEPS_PER_ENTRY
+            && matches!(self.index.locate(oid), ObjectLocation::UniquePack(own_pack) if deps.0.binary_search(&own_pack).is_ok())
+    }
+
     pub fn get_tree_plain(&self, oid: &Oid) -> Option<(B3Digest, usize, usize, PackDeps)> {
         if !self.index.store_is_disjoint {
             return None;
@@ -528,18 +523,9 @@ impl DiskCache {
     }
 
     pub fn put_tree_plain(&mut self, oid: Oid, deps: Option<&PackDeps>, dig: B3Digest, height: usize, legacy_gl: usize) {
-        if !self.index.store_is_disjoint {
-            return;
-        }
-        let Some(deps) = deps else {
+        let Some(deps) = deps.filter(|d| self.is_valid_pack_composite(&oid, d)) else {
             return;
         };
-        if deps.0.is_empty() || deps.0.len() > MAX_PACK_DEPS_PER_ENTRY {
-            return;
-        }
-        if !matches!(self.index.locate(&oid), ObjectLocation::UniquePack(_)) {
-            return;
-        }
         if self.trees_pack.get(&oid).is_none_or(|(d, b, h, l)| d != deps || *b != dig || *h != height || *l != legacy_gl) {
             self.trees_pack.insert(oid, (deps.clone(), dig, height, legacy_gl));
             self.dirty = true;
@@ -556,18 +542,12 @@ impl DiskCache {
     }
 
     pub fn put_verified_commit(&mut self, oid: Oid, has_shallow: bool, deps: Option<&PackDeps>, dig: B3Digest, legacy_gl: usize) {
-        if !self.index.store_is_disjoint || has_shallow {
+        if has_shallow {
             return;
         }
-        let Some(deps) = deps else {
+        let Some(deps) = deps.filter(|d| self.is_valid_pack_composite(&oid, d)) else {
             return;
         };
-        if deps.0.is_empty() || deps.0.len() > MAX_PACK_DEPS_PER_ENTRY {
-            return;
-        }
-        if !matches!(self.index.locate(&oid), ObjectLocation::UniquePack(_)) {
-            return;
-        }
         if self.verified_commits.get(&oid).is_none_or(|(d, b, l)| d != deps || *b != dig || *l != legacy_gl) {
             self.verified_commits.insert(oid, (deps.clone(), dig, legacy_gl));
             self.dirty = true;
@@ -597,154 +577,58 @@ impl DiskCache {
         }
 
         let mut r = Reader::new(&body[CACHE_MAGIC.len()..]);
-        let Some(pack_count) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
+        let Some(pack_count) = r.count(MAX_PACKS) else {
             return;
         };
-        if pack_count > MAX_PACKS {
-            return;
-        }
         let mut old_to_new: Vec<Option<u32>> = Vec::with_capacity(pack_count);
         let mut dropped_any = false;
         for _ in 0..pack_count {
-            let Some(pack_hash) = r.oid() else {
-                return;
-            };
-            let Some(pack_fp) = FileFingerprint::decode(&mut r) else {
-                return;
-            };
-            let Some(idx_fp) = FileFingerprint::decode(&mut r) else {
+            let (Some(pack_hash), Some(pack_fp), Some(idx_fp)) = (r.arr::<20>(), FileFingerprint::decode(&mut r), FileFingerprint::decode(&mut r)) else {
                 return;
             };
             let mapped = self.index.pack_by_hash.get(&pack_hash).copied().filter(|&live_idx| {
                 usize::try_from(live_idx).ok().and_then(|i| self.index.packs.get(i)).is_some_and(|live| live.pack_fp == pack_fp && live.idx_fp == idx_fp)
             });
-            if mapped.is_none() {
-                dropped_any = true;
-            }
+            dropped_any |= mapped.is_none();
             old_to_new.push(mapped);
         }
 
         // 1. Pack-only verified carrying commits (highest leverage first in entry budget)
-        let Some(vc_count) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
+        let Some(verified_commits) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+            let (oid, deps_opt, dig, legacy_gl) = (r.arr::<20>()?, decode_mapped_deps(r, &old_to_new)?, r.arr::<32>()?, usize::try_from(r.u32()?).ok()?);
+            Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|d| (oid, (d, dig, legacy_gl))))
+        }) else {
             return;
         };
-        if vc_count > MAX_CACHE_ENTRIES {
-            return;
-        }
-        let mut verified_commits = HashMap::new();
-        for _ in 0..vc_count {
-            let Some(oid) = r.oid() else {
-                return;
-            };
-            let Some(deps_opt) = decode_mapped_deps(&mut r, &old_to_new) else {
-                return;
-            };
-            let Some(dig) = r.b3() else {
-                return;
-            };
-            let Some(legacy_gl) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
-                return;
-            };
-            if let Some(deps) = deps_opt
-                && self.index.store_is_disjoint
-                && let ObjectLocation::UniquePack(own_pack) = self.index.locate(&oid)
-                && deps.0.binary_search(&own_pack).is_ok()
-            {
-                verified_commits.insert(oid, (deps, dig, legacy_gl));
-            } else {
-                dropped_any = true;
-            }
-        }
 
         // 2. Pack-only plain trees
-        let Some(tp_count) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
+        let Some(trees_pack) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+            let (oid, deps_opt, dig, height, legacy_gl) =
+                (r.arr::<20>()?, decode_mapped_deps(r, &old_to_new)?, r.arr::<32>()?, usize::try_from(r.u32()?).ok()?, usize::try_from(r.u32()?).ok()?);
+            Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|d| (oid, (d, dig, height, legacy_gl))))
+        }) else {
             return;
         };
-        if tp_count > MAX_CACHE_ENTRIES {
-            return;
-        }
-        let mut trees_pack = HashMap::new();
-        for _ in 0..tp_count {
-            let Some(oid) = r.oid() else {
-                return;
-            };
-            let Some(deps_opt) = decode_mapped_deps(&mut r, &old_to_new) else {
-                return;
-            };
-            let Some(dig) = r.b3() else {
-                return;
-            };
-            let Some(height) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
-                return;
-            };
-            let Some(legacy_gl) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
-                return;
-            };
-            if let Some(deps) = deps_opt
-                && self.index.store_is_disjoint
-                && let ObjectLocation::UniquePack(own_pack) = self.index.locate(&oid)
-                && deps.0.binary_search(&own_pack).is_ok()
-            {
-                trees_pack.insert(oid, (deps, dig, height, legacy_gl));
-            } else {
-                dropped_any = true;
-            }
-        }
 
         // 3. Loose blobs
-        let Some(bl_count) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
+        let Some(blobs_loose) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+            let (oid, fp, dig) = (r.arr::<20>()?, FileFingerprint::decode(r)?, r.arr::<32>()?);
+            let live = self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp)
+                && fp.mtime_sec < self.index.scan_started_sec
+                && fp.ctime_sec < self.index.scan_started_sec;
+            Some(live.then_some((oid, (fp, dig))))
+        }) else {
             return;
         };
-        if bl_count > MAX_CACHE_ENTRIES {
-            return;
-        }
-        let mut blobs_loose = HashMap::new();
-        for _ in 0..bl_count {
-            let Some(oid) = r.oid() else {
-                return;
-            };
-            let Some(fp) = FileFingerprint::decode(&mut r) else {
-                return;
-            };
-            let Some(dig) = r.b3() else {
-                return;
-            };
-            if self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp)
-                && fp.mtime_sec < self.index.scan_started_sec
-                && fp.ctime_sec < self.index.scan_started_sec
-            {
-                blobs_loose.insert(oid, (fp, dig));
-            } else {
-                dropped_any = true;
-            }
-        }
 
         // 4. Packed blobs
-        let Some(bp_count) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
+        let Some(blobs_pack) = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
+            let (oid, old_idx, dig) = (r.arr::<20>()?, usize::try_from(r.u32()?).ok()?, r.arr::<32>()?);
+            let mapped = old_to_new.get(old_idx).copied().flatten().filter(|&live_idx| self.index.locate(&oid) == ObjectLocation::UniquePack(live_idx));
+            Some(mapped.map(|live_idx| (oid, (live_idx, dig))))
+        }) else {
             return;
         };
-        if bp_count > MAX_CACHE_ENTRIES {
-            return;
-        }
-        let mut blobs_pack = HashMap::new();
-        for _ in 0..bp_count {
-            let Some(oid) = r.oid() else {
-                return;
-            };
-            let Some(old_idx) = r.u32().and_then(|n| usize::try_from(n).ok()) else {
-                return;
-            };
-            let Some(dig) = r.b3() else {
-                return;
-            };
-            if let Some(&Some(live_idx)) = old_to_new.get(old_idx)
-                && self.index.locate(&oid) == ObjectLocation::UniquePack(live_idx)
-            {
-                blobs_pack.insert(oid, (live_idx, dig));
-            } else {
-                dropped_any = true;
-            }
-        }
 
         if !r.is_eof() {
             return;
@@ -766,14 +650,14 @@ impl DiskCache {
             return;
         }
         // Compute capped section counts first so capacity calculation is strictly bounded.
-        let mut remaining_budget = MAX_CACHE_ENTRIES;
-        let vc_n = self.verified_commits.len().min(remaining_budget);
-        remaining_budget -= vc_n;
-        let tp_n = self.trees_pack.len().min(remaining_budget);
-        remaining_budget -= tp_n;
-        let bl_n = self.blobs_loose.len().min(remaining_budget);
-        remaining_budget -= bl_n;
-        let bp_n = self.blobs_pack.len().min(remaining_budget);
+        let mut budget = MAX_CACHE_ENTRIES;
+        let vc_n = self.verified_commits.len().min(budget);
+        budget -= vc_n;
+        let tp_n = self.trees_pack.len().min(budget);
+        budget -= tp_n;
+        let bl_n = self.blobs_loose.len().min(budget);
+        budget -= bl_n;
+        let bp_n = self.blobs_pack.len().min(budget);
 
         let cap = CACHE_MAGIC.len()
             + 32
@@ -785,7 +669,6 @@ impl DiskCache {
         let mut out = Vec::with_capacity(cap.min(MAX_CACHE_FILE_BYTES));
         out.extend_from_slice(CACHE_MAGIC);
 
-        // Pack table
         let Ok(pack_len_u32) = u32::try_from(self.index.packs.len()) else {
             return;
         };
@@ -796,55 +679,36 @@ impl DiskCache {
             p.idx_fp.encode(&mut out);
         }
 
-        // 1. Pack-only verified carrying commits (highest leverage)
-        let Ok(vc_n_u32) = u32::try_from(vc_n) else {
-            return;
-        };
-        out.extend_from_slice(&vc_n_u32.to_le_bytes());
-        for (&oid, (deps, dig, legacy_gl)) in self.verified_commits.iter().take(vc_n) {
-            out.extend_from_slice(&oid);
-            if !encode_deps(&mut out, deps) {
-                return;
+        let sections_ok = write_section(&mut out, &self.verified_commits, vc_n, |out, oid, (deps, dig, legacy_gl)| {
+            out.extend_from_slice(oid);
+            if !encode_deps(out, deps) {
+                return false;
             }
             out.extend_from_slice(dig);
-            out.extend_from_slice(&(u32::try_from(*legacy_gl).unwrap_or(u32::MAX)).to_le_bytes());
-        }
-
-        // 2. Pack-only plain trees
-        let Ok(tp_n_u32) = u32::try_from(tp_n) else {
-            return;
-        };
-        out.extend_from_slice(&tp_n_u32.to_le_bytes());
-        for (&oid, (deps, dig, height, legacy_gl)) in self.trees_pack.iter().take(tp_n) {
-            out.extend_from_slice(&oid);
-            if !encode_deps(&mut out, deps) {
-                return;
+            out.extend_from_slice(&u32::try_from(*legacy_gl).unwrap_or(u32::MAX).to_le_bytes());
+            true
+        }) && write_section(&mut out, &self.trees_pack, tp_n, |out, oid, (deps, dig, height, legacy_gl)| {
+            out.extend_from_slice(oid);
+            if !encode_deps(out, deps) {
+                return false;
             }
             out.extend_from_slice(dig);
-            out.extend_from_slice(&(u32::try_from(*height).unwrap_or(u32::MAX)).to_le_bytes());
-            out.extend_from_slice(&(u32::try_from(*legacy_gl).unwrap_or(u32::MAX)).to_le_bytes());
-        }
-
-        // 3. Loose blobs
-        let Ok(bl_n_u32) = u32::try_from(bl_n) else {
-            return;
-        };
-        out.extend_from_slice(&bl_n_u32.to_le_bytes());
-        for (&oid, &(fp, dig)) in self.blobs_loose.iter().take(bl_n) {
-            out.extend_from_slice(&oid);
-            fp.encode(&mut out);
-            out.extend_from_slice(&dig);
-        }
-
-        // 4. Packed blobs
-        let Ok(bp_n_u32) = u32::try_from(bp_n) else {
-            return;
-        };
-        out.extend_from_slice(&bp_n_u32.to_le_bytes());
-        for (&oid, &(pack_idx, dig)) in self.blobs_pack.iter().take(bp_n) {
-            out.extend_from_slice(&oid);
+            out.extend_from_slice(&u32::try_from(*height).unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(*legacy_gl).unwrap_or(u32::MAX).to_le_bytes());
+            true
+        }) && write_section(&mut out, &self.blobs_loose, bl_n, |out, oid, (fp, dig)| {
+            out.extend_from_slice(oid);
+            fp.encode(out);
+            out.extend_from_slice(dig);
+            true
+        }) && write_section(&mut out, &self.blobs_pack, bp_n, |out, oid, (pack_idx, dig)| {
+            out.extend_from_slice(oid);
             out.extend_from_slice(&pack_idx.to_le_bytes());
-            out.extend_from_slice(&dig);
+            out.extend_from_slice(dig);
+            true
+        });
+        if !sections_ok {
+            return;
         }
 
         let mac = compute_cache_mac(&out);
@@ -867,6 +731,38 @@ impl DiskCache {
         }
         let _ = fs::remove_file(&tmp_path);
     }
+}
+
+fn read_section<V>(
+    r: &mut Reader<'_>,
+    max_entries: usize,
+    dropped_any: &mut bool,
+    mut decode_entry: impl FnMut(&mut Reader<'_>) -> Option<Option<(Oid, V)>>,
+) -> Option<HashMap<Oid, V>> {
+    let count = r.count(max_entries)?;
+    let mut map = HashMap::new();
+    for _ in 0..count {
+        match decode_entry(r)? {
+            Some((oid, val)) => {
+                map.insert(oid, val);
+            }
+            None => *dropped_any = true,
+        }
+    }
+    Some(map)
+}
+
+fn write_section<V>(out: &mut Vec<u8>, map: &HashMap<Oid, V>, limit: usize, mut encode_entry: impl FnMut(&mut Vec<u8>, &Oid, &V) -> bool) -> bool {
+    let Ok(n_u32) = u32::try_from(limit) else {
+        return false;
+    };
+    out.extend_from_slice(&n_u32.to_le_bytes());
+    for (oid, val) in map.iter().take(limit) {
+        if !encode_entry(out, oid, val) {
+            return false;
+        }
+    }
+    true
 }
 
 fn compute_cache_mac(body: &[u8]) -> B3Digest {
@@ -935,38 +831,32 @@ impl<'a> Reader<'a> {
         self.pos == self.buf.len()
     }
 
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let s = &self.buf[self.pos..end];
+    fn arr<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let end = self.pos.checked_add(N)?;
+        let slice = self.buf.get(self.pos..end)?;
         self.pos = end;
-        Some(s)
+        slice.try_into().ok()
     }
 
     fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+        Some(u16::from_le_bytes(self.arr()?))
     }
 
     fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        Some(u32::from_le_bytes(self.arr()?))
     }
 
     fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        Some(u64::from_le_bytes(self.arr()?))
     }
 
     fn i64(&mut self) -> Option<i64> {
-        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        Some(i64::from_le_bytes(self.arr()?))
     }
 
-    fn oid(&mut self) -> Option<Oid> {
-        self.take(20)?.try_into().ok()
-    }
-
-    fn b3(&mut self) -> Option<B3Digest> {
-        self.take(32)?.try_into().ok()
+    fn count(&mut self, max: usize) -> Option<usize> {
+        let n = usize::try_from(self.u32()?).ok()?;
+        (n <= max).then_some(n)
     }
 }
 

@@ -312,3 +312,35 @@ fn submodule_coverage_reports_legacy_asserted_and_independently_verified_submodu
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn failed_pin_mismatch_does_not_populate_session_verified_cache() {
+    let root = temp_dir("pin-mismatch-no-cache");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let plain = repo.rev_parse("HEAD").unwrap();
+    let carrying = add_blake3_headers_to_commit(&mut repo, &plain).unwrap();
+    let ctx = ContextKeys::new();
+
+    let mut session = VerifySession::new(true);
+    let wrong_pin = [0xab; 32];
+    let rep = inspect_commit_chain_in_session(&mut repo, &ctx, &carrying, Some(&wrong_pin), false, &mut session).unwrap();
+    assert!(matches!(rep.status, CommitmentStatus::DigestMismatch { .. }));
+    assert_eq!(session.verified_carrying_commits(), 0, "failed tip pin check must not pollute VerifySession.verified");
+
+    // Control: inspecting without the bad pin succeeds and records 1 verified carrying commit.
+    let ok = inspect_commit_chain_in_session(&mut repo, &ctx, &carrying, None, true, &mut session).unwrap();
+    assert_eq!(ok.status, CommitmentStatus::Verified);
+    assert_eq!(session.verified_carrying_commits(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}

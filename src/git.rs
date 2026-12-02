@@ -347,30 +347,34 @@ impl GitRepo {
         }
     }
 
+    fn finish_batch(&mut self, proc: BatchProc, keep: bool) {
+        if keep {
+            self.batch = Some(proc);
+        } else {
+            proc.shutdown();
+        }
+    }
+
+    fn with_batch<T>(&mut self, f: impl FnOnce(&mut BatchProc) -> Result<T, StoreError>) -> Result<T, StoreError> {
+        let mut proc = self.take_batch()?;
+        let res = f(&mut proc);
+        let keep = match &res {
+            Ok(_) => true,
+            Err(e) => e.kind == StoreErrorKind::Missing,
+        };
+        self.finish_batch(proc, keep);
+        res
+    }
+
     /// Query `(ObjKind, byte_len)` for `oid` via `info <oid>` without transferring object contents.
     pub fn object_info(&mut self, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
-        let mut proc = self.take_batch()?;
-        match proc.send_cmd("info", oid) {
-            Ok(info) => {
-                self.batch = Some(proc);
-                Ok(info)
-            }
-            Err(e) => {
-                if e.kind == StoreErrorKind::Missing {
-                    self.batch = Some(proc);
-                } else {
-                    proc.shutdown();
-                }
-                Err(e)
-            }
-        }
+        self.with_batch(|proc| proc.send_cmd("info", oid))
     }
 
     /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or bounded small `Blob`),
     /// checking `size <= MAX_METADATA_OBJECT_BYTES` BEFORE allocating.
     pub fn read_object(&mut self, oid: &Oid) -> Result<(ObjKind, Vec<u8>), StoreError> {
-        let mut proc = self.take_batch()?;
-        let res = (|| -> Result<(ObjKind, Vec<u8>), StoreError> {
+        self.with_batch(|proc| {
             let (kind, size) = proc.send_cmd("contents", oid)?;
             let len = usize::try_from(size).map_err(|_| StoreError::failed("object size exceeds usize"))?;
             if len > MAX_METADATA_OBJECT_BYTES {
@@ -380,21 +384,7 @@ impl GitRepo {
             proc.stdout.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
             proc.read_trailing_lf()?;
             Ok((kind, buf))
-        })();
-        match res {
-            Ok(v) => {
-                self.batch = Some(proc);
-                Ok(v)
-            }
-            Err(e) => {
-                if e.kind == StoreErrorKind::Missing {
-                    self.batch = Some(proc);
-                } else {
-                    proc.shutdown();
-                }
-                Err(e)
-            }
-        }
+        })
     }
 
     /// Stream an object of `expected_kind` to `consumer` with owned response framing.
@@ -414,16 +404,12 @@ impl GitRepo {
         let (kind, size) = match proc.send_cmd("contents", oid) {
             Ok(hdr) => hdr,
             Err(e) => {
-                if e.kind == StoreErrorKind::Missing {
-                    self.batch = Some(proc);
-                } else {
-                    proc.shutdown();
-                }
+                self.finish_batch(proc, e.kind == StoreErrorKind::Missing);
                 return Err(map_store(e));
             }
         };
         if kind != expected_kind {
-            proc.shutdown();
+            self.finish_batch(proc, false);
             return Err(map_mismatch(kind));
         }
         let (out, remaining) = {
@@ -432,22 +418,18 @@ impl GitRepo {
             (r, limited.limit())
         };
         match out {
-            Ok(val) if remaining == 0 => match proc.read_trailing_lf() {
-                Ok(()) => {
-                    self.batch = Some(proc);
-                    Ok(val)
-                }
-                Err(e) => {
-                    proc.shutdown();
-                    Err(map_store(e))
-                }
-            },
+            Ok(val) if remaining == 0 => {
+                let lf = proc.read_trailing_lf();
+                self.finish_batch(proc, lf.is_ok());
+                lf.map_err(&map_store)?;
+                Ok(val)
+            }
             Ok(_) => {
-                proc.shutdown();
+                self.finish_batch(proc, false);
                 Err(map_store(StoreError::failed("cat-file stream left unread bytes")))
             }
             Err(e) => {
-                proc.shutdown();
+                self.finish_batch(proc, false);
                 Err(e)
             }
         }
