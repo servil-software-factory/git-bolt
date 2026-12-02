@@ -742,3 +742,51 @@ fn mismatch_errors_explain_non_collision_causes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn post_commit_prints_blake3_and_final_sha1() {
+    let root = temp_dir("post-commit-prints-b3");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+
+    // 1. Direct __hook-post-commit invocation (works on every Git version): must print the exact
+    //    64-hex canonical BLAKE3 ID matching `git bolt id HEAD` and the 7-hex post-hook SHA-1.
+    fs::write(repo_dir.join("hello.txt"), b"hello\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "hello.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "first"]);
+    let pc = Command::new(bolt_bin()).arg("__hook-post-commit").current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    assert!(pc.status.success(), "__hook-post-commit failed: {}", String::from_utf8_lossy(&pc.stderr));
+    let head_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let head_b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
+    let expected = format!("git-bolt: blake3 {head_b3} (sha1 {})", &head_sha[..7]);
+    let stderr = String::from_utf8_lossy(&pc.stderr);
+    assert!(stderr.contains(&expected), "post-commit must print {expected:?}, got stderr: {stderr:?}");
+
+    // 2. Running __hook-post-commit again on an already-carrying commit is a no-op and prints nothing.
+    let pc2 = Command::new(bolt_bin()).arg("__hook-post-commit").current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    assert!(pc2.status.success());
+    assert!(!String::from_utf8_lossy(&pc2.stderr).contains("git-bolt: blake3"), "no-op post-commit must not reprint blake3 line");
+
+    // 3. End-to-end `git commit` with `git bolt enable --local` on Git 2.56+.
+    let enable =
+        Command::new(bolt_bin()).args(["enable", "--local"]).current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    if enable.status.success() {
+        fs::write(repo_dir.join("hello.txt"), b"hello v2\n").unwrap();
+        run_git_ok(&repo_dir, &home, &["add", "hello.txt"]);
+        let commit_out = run_git(&repo_dir, &home, &["commit", "-m", "second"]);
+        assert!(commit_out.status.success(), "git commit failed: {}", String::from_utf8_lossy(&commit_out.stderr));
+        let head2_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+        let head2_b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
+        let expected2 = format!("git-bolt: blake3 {head2_b3} (sha1 {})", &head2_sha[..7]);
+        let commit_stderr = String::from_utf8_lossy(&commit_out.stderr);
+        assert!(commit_stderr.contains(&expected2), "git commit must display {expected2:?}, got stderr: {commit_stderr:?}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

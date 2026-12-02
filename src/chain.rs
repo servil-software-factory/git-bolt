@@ -1524,16 +1524,22 @@ fn append_bolt_header_lines(dst: &mut Vec<Vec<u8>>, tree_oid: &Oid, tree_dig: &B
 /// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale.
 /// Commits carrying a `gpgsig` or `gpgsig-sha256` signature are left untouched.
 pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid, String> {
+    add_blake3_headers_to_commit_with_digest(repo, oid).map(|(new_oid, _)| new_oid)
+}
+
+/// Stamp commit `oid` with `bolt-*` headers and also return its canonical 32-byte `b3_commit`
+/// digest when a carrying commit was written (or `None` when left untouched).
+pub(crate) fn add_blake3_headers_to_commit_with_digest(repo: &mut GitRepo, oid: &Oid) -> Result<(Oid, Option<B3Digest>), String> {
     let (kind, raw) = repo.read_object(oid).map_err(|e| e.message)?;
     if kind != ObjKind::Commit {
-        return Ok(*oid);
+        return Ok((*oid, None));
     }
     let parsed = parse_commit(raw).map_err(|e| e.message)?;
     if matches!(parsed.class, CommitClass::Carrying { .. }) {
-        return Ok(*oid);
+        return Ok((*oid, None));
     }
     if has_gpgsig_header(&parsed.raw) {
-        return Ok(*oid);
+        return Ok((*oid, None));
     }
 
     let ctx = ContextKeys::new();
@@ -1545,8 +1551,10 @@ pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid
         parent_digs.push(compute_commit_digest(repo, &ctx, p, &mut cache).map_err(|e| e.message)?);
     }
 
+    let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
+    let b3_commit = ctx.hash_commit(&canon);
     let final_bytes = insert_bolt_headers(&parsed.raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
     let new_oid = repo.hash_object_write(ObjKind::Commit, &final_bytes)?;
     cache.persist();
-    Ok(new_oid)
+    Ok((new_oid, Some(b3_commit)))
 }
