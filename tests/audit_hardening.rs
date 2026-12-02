@@ -909,5 +909,30 @@ fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
         assert!(res.is_err(), "graft_first={graft_first}: shallow graft on one merge arm MUST NOT mask missing blob on sibling arm (got {res:?})");
     }
 
+    // 4. Partial/promisor clone (`--filter=blob:none`) missing-object error explains why and gives `git fetch --refetch --no-filter`.
+    let origin_bare = root.join("partial-origin.git");
+    let seed = root.join("partial-seed");
+    let partial = root.join("partial-clone");
+    fs::create_dir_all(&origin_bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    run_git(&origin_bare, &home, &["init", "--bare", "-b", "main"]);
+    run_git(&origin_bare, &home, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(&seed, &home, &["init", "-b", "main"]);
+    fs::write(seed.join("f.txt"), "blob-v1\n").unwrap();
+    run_git(&seed, &home, &["add", "f.txt"]);
+    run_git(&seed, &home, &["commit", "-m", "v1"]);
+    fs::write(seed.join("f.txt"), "blob-v2\n").unwrap();
+    run_git(&seed, &home, &["add", "f.txt"]);
+    run_git(&seed, &home, &["commit", "-m", "v2"]);
+    run_git(&seed, &home, &["push", origin_bare.to_str().unwrap(), "main"]);
+    run_git(&root, &home, &["clone", "--filter=blob:none", &format!("file://{}", origin_bare.display()), partial.to_str().unwrap()]);
+    let pchk = run_bolt_raw(&partial, &home, &["check", "HEAD"]);
+    assert!(!pchk.status.success(), "partial clone missing ancestor blob must fail closed");
+    let p_err = String::from_utf8_lossy(&pchk.stderr);
+    assert!(
+        p_err.contains("partial/promisor clone") && p_err.contains("git fetch --refetch --no-filter"),
+        "expected actionable partial-clone hint, got: {p_err}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

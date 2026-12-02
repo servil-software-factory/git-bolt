@@ -51,10 +51,12 @@ Preserves the frozen `git-bolt-blake3-v1` format and 1.x public library API.
   duplicate headers/tree entries, unmatched gitlinks, tag target types, and cache checksums.
 
 ### Fixed
-- **User-reported bugs & docs (`#51`, `#53`, `#55`):** `git bolt fsck` now counts
+- **User-reported bugs & docs (`#51`, `#53`, `#55`, `ops#53`):** `git bolt fsck` now counts
   verified carrying commits reachable beneath plain ref tips (`#53`); mismatch errors
-  explain non-collision causes and rejected-fetch cleanup (`#51`); `README.md` documents
-  Git 2.56 cherry-pick/rebase stamping and pre-hook summary ordering accurately (`#55`).
+  explain non-collision causes and rejected-fetch cleanup (`#51`); partial/promisor clones
+  (`--filter=blob:none`) emit an actionable missing-object hint (`git fetch --refetch --no-filter`);
+  `README.md` documents Git 2.56 cherry-pick/rebase stamping and pre-hook summary ordering
+  accurately (`#55`).
 - **Audit hardening (Round 3, Round 4, and RC 1.1.0 Delta Audits):**
   - Scrubbed inherited Git environment variables across all subprocess opens; anchored
     submodule containment to canonical superproject worktree + `common_dir`; added

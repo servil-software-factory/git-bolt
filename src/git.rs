@@ -348,6 +348,26 @@ impl GitRepo {
         }
     }
 
+    fn is_partial_clone(&self) -> bool {
+        if self.config_get_checked("extensions.partialclone").ok().flatten().is_some() {
+            return true;
+        }
+        self.run_output(["config", "--get-regexp", "^remote\\..*\\.promisor$"]).is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split_whitespace().nth(1).is_some_and(|v| v.eq_ignore_ascii_case("true")))
+        })
+    }
+
+    fn annotate_missing(&self, mut e: StoreError) -> StoreError {
+        if e.kind == StoreErrorKind::Missing && self.is_partial_clone() {
+            e.message.push_str(
+                " (this repository is a partial/promisor clone and git-bolt disables lazy network fetches; \
+                 run `git fetch --refetch --no-filter` to hydrate local objects or re-clone without `--filter`)",
+            );
+        }
+        e
+    }
+
     fn with_batch<T>(&mut self, f: impl FnOnce(&mut BatchProc) -> Result<T, StoreError>) -> Result<T, StoreError> {
         let mut proc = self.take_batch()?;
         let res = f(&mut proc);
@@ -356,7 +376,7 @@ impl GitRepo {
             Err(e) => e.kind == StoreErrorKind::Missing,
         };
         self.finish_batch(proc, keep);
-        res
+        res.map_err(|e| self.annotate_missing(e))
     }
 
     /// Query `(ObjKind, byte_len)` for `oid` via `info <oid>` without transferring object contents.
@@ -398,7 +418,7 @@ impl GitRepo {
             Ok(hdr) => hdr,
             Err(e) => {
                 self.finish_batch(proc, e.kind == StoreErrorKind::Missing);
-                return Err(map_store(e));
+                return Err(map_store(self.annotate_missing(e)));
             }
         };
         if kind != expected_kind {
