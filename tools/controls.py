@@ -25,8 +25,8 @@ CONTROLS = [
     (
         "ignore_missing_error_policy",
         "src/hooks.rs",
-        '"error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
-        '"error" => {},',
+        'MissingPolicy::Error => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
+        "MissingPolicy::Error => {},",
     ),
     (
         "ignore_malformed_ref_tx_line",

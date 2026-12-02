@@ -597,5 +597,100 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     let map_ok = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &parsed.tree).unwrap();
     assert!(map_ok.contains_key(&ext_carrying), "control: legitimate <common_dir>/modules/sub gitdir must resolve");
 
+    // Verify-side A14 check: stamp the superproject while `sub/.git` points inside modules/,
+    // then steer `sub/.git` back outside to `external/.git`. `verify_checked_out_submodules`
+    // MUST refuse to follow the outside `.git` file (leaving the gitlink unverified), and MUST
+    // verify once `sub/.git` points back inside `<super_common_dir>/modules/sub`.
+    let stamped_super = add_blake3_headers_to_commit(&mut super_repo, &tip).unwrap();
+    run_git(&super_repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&stamped_super)]);
+    fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", external.join(".git").display())).unwrap();
+    let mut rep_outside = verify_commit_chain(&mut super_repo, &ctx, &stamped_super, None, true, true).unwrap();
+    assert_eq!(rep_outside.submodules.asserted_blake3_gitlinks, 1);
+    assert_eq!(rep_outside.submodules.verified_submodules, 0);
+    git_bolt::chain::verify_checked_out_submodules(&mut super_repo, &ctx, &mut rep_outside).unwrap();
+    assert_eq!(
+        rep_outside.submodules.verified_submodules, 0,
+        "A14 verify: outside .git steering must NOT upgrade asserted_blake3_gitlinks to verified_submodules"
+    );
+    assert_eq!(rep_outside.submodules.asserted_blake3_gitlinks, 1);
+
+    // Control: restoring `sub/.git` to `<super_common_dir>/modules/sub` verifies cleanly.
+    fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", modules_sub.display())).unwrap();
+    git_bolt::chain::verify_checked_out_submodules(&mut super_repo, &ctx, &mut rep_outside).unwrap();
+    assert_eq!(rep_outside.submodules.verified_submodules, 1);
+    assert_eq!(rep_outside.submodules.asserted_blake3_gitlinks, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Poisoned `GIT_OBJECT_DIRECTORY` in the caller's environment must not steer `BatchProc`
+/// (`git cat-file --batch-command`) or `GitRepo::cmd` away from the opened repository.
+#[test]
+fn audit_poisoned_git_object_directory_cannot_steer_batch_reads() {
+    let root = temp_dir("audit-poison-objdir");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    let empty_objdir = root.join("empty-objects");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&empty_objdir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let plain = repo.rev_parse("HEAD").unwrap();
+    let carrying = add_blake3_headers_to_commit(&mut repo, &plain).unwrap();
+    run_git(&repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&carrying)]);
+
+    let out = Command::new(git_bolt_bin())
+        .args(["check", "HEAD", "--strict"])
+        .current_dir(&repo_dir)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OBJECT_DIRECTORY", &empty_objdir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "poisoned GIT_OBJECT_DIRECTORY must be scrubbed from BatchProc/cmd; stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Poisoned `GIT_DIR` pointing at a SHA-256 repository must not trick `is_explicit_sha256_repo()`
+/// into silently bypassing hooks inside a SHA-1 repository.
+#[test]
+fn audit_poisoned_sha256_git_dir_cannot_bypass_post_commit_hook() {
+    let root = temp_dir("audit-poison-sha256-bypass");
+    let home = root.join("home");
+    let sha1_repo = root.join("sha1");
+    let sha256_repo = root.join("sha256");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&sha1_repo).unwrap();
+    fs::create_dir_all(&sha256_repo).unwrap();
+
+    run_git(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
+    run_git(&sha1_repo, &home, &["init", "-b", "main"]);
+    fs::write(sha1_repo.join("f.txt"), "data\n").unwrap();
+    run_git(&sha1_repo, &home, &["add", "f.txt"]);
+    run_git(&sha1_repo, &home, &["commit", "-m", "plain-commit"]);
+    let before = String::from_utf8_lossy(&run_git(&sha1_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+
+    let out = Command::new(git_bolt_bin())
+        .args(["__hook-post-commit"])
+        .current_dir(&sha1_repo)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DIR", sha256_repo.join(".git"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "hook must succeed in sha1 repo: {}", String::from_utf8_lossy(&out.stderr));
+    let after = String::from_utf8_lossy(&run_git(&sha1_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(before, after, "poisoned GIT_DIR pointing to a sha256 repo must NOT bypass post-commit stamping");
+
+    let raw = run_git(&sha1_repo, &home, &["cat-file", "commit", "HEAD"]).stdout;
+    let parsed = parse_commit(raw).unwrap();
+    assert!(matches!(parsed.class, git_bolt::chain::CommitClass::Carrying { .. }));
+
     let _ = fs::remove_dir_all(&root);
 }

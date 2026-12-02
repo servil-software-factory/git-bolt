@@ -128,16 +128,8 @@ struct BatchProc {
 
 impl BatchProc {
     fn spawn(real_git: &Path, git_dir: &Path) -> Result<Self, StoreError> {
-        let mut cmd = Command::new(real_git);
-        cmd.arg("--no-replace-objects")
-            .arg("--git-dir")
-            .arg(git_dir)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["cat-file", "--batch-command"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
+        cmd.args(["cat-file", "--batch-command"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|e| StoreError::failed(format!("spawn git cat-file --batch-command: {e}")))?;
         let stdin = BufWriter::new(child.stdin.take().ok_or_else(|| StoreError::failed("no cat-file stdin"))?);
         let stdout = BufReader::with_capacity(64 * 1024, child.stdout.take().ok_or_else(|| StoreError::failed("no cat-file stdout"))?);
@@ -181,30 +173,31 @@ pub struct GitRepo {
     batch: Option<BatchProc>,
 }
 
-fn scrub_git_env(cmd: &mut Command) {
-    // Audit I6 + round-3 A9/A14: Scrub inherited repo-targeting env vars on every open/toplevel
-    // probe so an exported GIT_DIR / GIT_WORK_TREE can never steer resolution to another repo.
+/// Build a hardened `git` command with inherited repo/object-store env vars scrubbed
+/// (Audit I6 + round-3 A9/A14), `--no-replace-objects`, and `GIT_NO_LAZY_FETCH=1`.
+/// Every Git subprocess in the crate flows through this helper so an exported `GIT_DIR`,
+/// `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, or `GIT_ALTERNATE_OBJECT_DIRECTORIES` can
+/// never steer discovery, object reads, or hook probes to another repository.
+pub(crate) fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
+    let mut cmd = Command::new(real_git);
     for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
         cmd.env_remove(var);
     }
+    cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
+    if let Some(gd) = git_dir {
+        cmd.arg("--git-dir").arg(gd);
+    }
+    cmd
 }
 
 impl GitRepo {
     pub fn open(dir: Option<&Path>) -> Result<Self, String> {
         let real_git = resolve_real_git()?;
-        let mut cmd = Command::new(&real_git);
+        let mut cmd = scrubbed_git_cmd(&real_git, None);
         if let Some(d) = dir {
             cmd.arg("-C").arg(d);
         }
-        scrub_git_env(&mut cmd);
-        cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-            "--is-bare-repository",
-            "--show-object-format",
-        ]);
+        cmd.args(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--is-bare-repository", "--show-object-format"]);
         let out = cmd.output().map_err(|e| format!("failed to run git rev-parse: {e}"))?;
         if !out.status.success() {
             return Err(format!("not a git repository: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -238,12 +231,11 @@ impl GitRepo {
         let work_tree_path = if is_bare {
             None
         } else {
-            let mut wt_cmd = Command::new(&real_git);
+            let mut wt_cmd = scrubbed_git_cmd(&real_git, None);
             if let Some(d) = dir {
                 wt_cmd.arg("-C").arg(d);
             }
-            scrub_git_env(&mut wt_cmd);
-            wt_cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args(["rev-parse", "--show-toplevel"]);
+            wt_cmd.args(["rev-parse", "--show-toplevel"]);
             match wt_cmd.output() {
                 Ok(o) if o.status.success() => String::from_utf8(o.stdout)
                     .ok()
@@ -259,9 +251,7 @@ impl GitRepo {
     }
 
     pub fn cmd(&self) -> Command {
-        let mut c = Command::new(&self.real_git);
-        c.arg("--no-replace-objects").arg("--git-dir").arg(&self.git_dir).env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
-        c
+        scrubbed_git_cmd(&self.real_git, Some(&self.git_dir))
     }
 
     pub fn run_output<I, S>(&self, args: I) -> Result<Output, String>

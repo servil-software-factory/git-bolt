@@ -2,10 +2,10 @@
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    AncestryCoverage, ChainErrorKind, CommitClass, CommitmentStatus, VerifyReport, VerifySession, add_blake3_headers_to_commit_with_digest,
+    AncestryCoverage, ChainErrorKind, CommitClass, CommitmentStatus, DigestCache, VerifyReport, VerifySession, add_blake3_headers_to_commit_in_cache,
     inspect_commit_chain, parse_commit, peel_to_commit, verify_checked_out_submodules_with_options, verify_commit_chain_in_session,
 };
-use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git};
+use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, ZERO_OID, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use std::env;
 use std::fs;
@@ -14,6 +14,32 @@ use std::path::Path;
 use std::process::Command;
 
 const MAX_HOOK_STDIN_BYTES: usize = MAX_METADATA_OBJECT_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingPolicy {
+    Ignore,
+    Warn,
+    Error,
+}
+
+impl MissingPolicy {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "ignore" => Ok(Self::Ignore),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            other => Err(format!("invalid bolt.missing policy {other:?} (expected ignore, warn, or error)")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
 
 const HOOKS: [(&str, &str, &str); 4] = [
     ("bolt-post-commit", "post-commit", "__hook-post-commit"),
@@ -30,9 +56,7 @@ fn current_exe_str() -> Result<String, String> {
 
 fn global_git_cmd() -> Result<Command, String> {
     let real_git = resolve_real_git()?;
-    let mut cmd = Command::new(real_git);
-    cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
-    Ok(cmd)
+    Ok(scrubbed_git_cmd(&real_git, None))
 }
 
 fn git_config_set(global: bool, key: &str, value: &str) -> Result<(), String> {
@@ -105,10 +129,8 @@ pub fn disable_bolt(global: bool) -> Result<(), String> {
 
 /// Set the missing-header policy (`ignore` | `warn` | `error`) via `bolt.missing`.
 pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
-    if !matches!(policy, "ignore" | "warn" | "error") {
-        return Err(format!("invalid bolt.missing policy {policy:?} (expected ignore, warn, or error)"));
-    }
-    git_config_set(global, "bolt.missing", policy)
+    let parsed = MissingPolicy::parse(policy)?;
+    git_config_set(global, "bolt.missing", parsed.as_str())
 }
 
 fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
@@ -140,7 +162,8 @@ pub fn run_post_commit_hook() -> Result<(), String> {
     }
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse("HEAD")?;
-    let (new_oid, b3_commit) = add_blake3_headers_to_commit_with_digest(&mut repo, &head_oid)?;
+    let mut cache = DigestCache::open_disk(&repo.common_dir);
+    let (new_oid, b3_commit) = add_blake3_headers_to_commit_in_cache(&mut repo, &head_oid, &mut cache)?;
     if new_oid == head_oid {
         return Ok(());
     }
@@ -155,6 +178,7 @@ pub fn run_post_commit_hook() -> Result<(), String> {
     if !out.status.success() {
         return Err(format!("update-ref after adding BLAKE3 headers failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
+    cache.persist();
     if let Some(b3) = b3_commit {
         let sha1_hex = to_hex(&new_oid);
         eprintln!("git-bolt: blake3 {} (sha1 {})", to_hex(&b3), &sha1_hex[..7]);
@@ -232,12 +256,11 @@ pub struct RefUpdate {
     pub target: RefTarget,
 }
 
-fn load_missing_policy(repo: &GitRepo) -> Result<String, String> {
-    let missing_policy = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
-    if !matches!(missing_policy.as_str(), "ignore" | "warn" | "error") {
-        return Err(format!("invalid bolt.missing config {missing_policy:?}"));
+fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
+    match repo.config_get_checked("bolt.missing")? {
+        None => Ok(MissingPolicy::Ignore),
+        Some(raw) => MissingPolicy::parse(&raw),
     }
-    Ok(missing_policy)
 }
 
 /// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
@@ -262,7 +285,7 @@ fn verify_single_ref(
     ctx: &ContextKeys,
     refname: &str,
     new_oid: &Oid,
-    missing_policy: &str,
+    missing_policy: MissingPolicy,
     skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
@@ -285,7 +308,7 @@ fn verify_single_ref(
     // `bolt-*` headers (e.g. a tampered carrying commit fetched directly onto a local
     // branch via `git fetch origin bad:refs/heads/bad` or `git pull <url> <branch>`),
     // or carries malformed/stale headers, verify the full chain!
-    if skip_local_when_ignore && is_local_ref && b3_pin.is_none() && missing_policy == "ignore" {
+    if skip_local_when_ignore && is_local_ref && b3_pin.is_none() && missing_policy == MissingPolicy::Ignore {
         let (_, raw) = repo.read_object(&commit_oid).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
         if let Ok(parsed) = parse_commit(raw)
             && matches!(parsed.class, CommitClass::Plain)
@@ -299,9 +322,9 @@ fn verify_single_ref(
 
     if !report.tip_carries_lines && !is_local_ref {
         match missing_policy {
-            "error" => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
-            "warn" => eprintln!("git-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
-            _ => {}
+            MissingPolicy::Error => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
+            MissingPolicy::Warn => eprintln!("git-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
+            MissingPolicy::Ignore => {}
         }
     }
     Ok(Some(report.tip_carries_lines))
@@ -322,7 +345,7 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
             RefTarget::Delete | RefTarget::Symbolic(_) => continue,
             RefTarget::Object(oid) => *oid,
         };
-        let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, &missing_policy, true, &mut session)?;
+        let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, missing_policy, true, &mut session)?;
     }
     session.persist_cache();
     Ok(())
@@ -369,12 +392,12 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
         return Ok(());
     }
     // Audit I3: Fail closed on missing or unrecognized phase arguments so miswired hooks do not
-    // silently bypass verification.
+    // silently bypass verification. Git 2.56+ also passes `preparing` before `prepared`.
     match phase {
         "prepared" => {}
         "preparing" | "committed" | "aborted" => return Ok(()),
         other => {
-            return Err(format!("reference-transaction hook requires phase argument ('prepared', 'committed', or 'aborted'), got {other:?}"));
+            return Err(format!("reference-transaction hook requires phase argument ('preparing', 'prepared', 'committed', or 'aborted'), got {other:?}"));
         }
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
@@ -535,7 +558,7 @@ pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
     for (refname, oid) in &refs {
-        if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, &missing_policy, false, &mut session)? {
+        if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, missing_policy, false, &mut session)? {
             checked += 1;
             if carries {
                 carrying_tips += 1;
@@ -583,7 +606,7 @@ pub fn coverage_report_verbose(repo: &mut GitRepo, verbose: bool) -> Result<Stri
             plain_refs.push(refname.clone());
         }
     }
-    let mut out = format!("git-bolt coverage (policy: bolt.missing={missing_policy}): {carrying_refs}/{total_refs} ref tips carry BLAKE3 headers.");
+    let mut out = format!("git-bolt coverage (policy: bolt.missing={}): {carrying_refs}/{total_refs} ref tips carry BLAKE3 headers.", missing_policy.as_str());
     let limit = if verbose { plain_refs.len() } else { plain_refs.len().min(DEFAULT_COVERAGE_PLAIN_LIMIT) };
     for r in &plain_refs[..limit] {
         out.push_str(&format!("\n  plain tip: {}", sanitize_for_tty(r)));

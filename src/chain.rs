@@ -383,31 +383,29 @@ fn hash_blob_streaming_with_deps(
     Ok((dig, deps))
 }
 
-/// Verify that an opened submodule's `git_dir` sits inside either the submodule's own checkout
-/// (`child_path`, standalone `.git/`) or the superproject's `<common_dir>/modules/` directory
-/// (standard Git submodule layout). Blocks `.git`-file `gitdir:` steering to arbitrary outside
-/// repositories (Audit round-3 A14).
-fn submodule_git_dir_is_contained(super_common_dir: &std::path::Path, child_path: &std::path::Path, sub_git_dir: &std::path::Path) -> bool {
-    let Ok(canon_sub) = std::fs::canonicalize(sub_git_dir) else {
-        return false;
+/// Open a checked-out submodule at `child_path` ONLY when its resolved `git_dir` sits inside
+/// either the submodule's own checkout (`child_path`, standalone `.git/`) or the superproject's
+/// `<common_dir>/modules/` directory (standard Git submodule layout). Returns `Ok(None)` when
+/// `.git` steers outside both containment roots (Audit round-3 A14).
+fn open_contained_submodule(super_common_dir: &std::path::Path, child_path: &std::path::Path) -> Result<Option<GitRepo>, String> {
+    let sub_repo = GitRepo::open(Some(child_path))?;
+    let Ok(canon_sub) = std::fs::canonicalize(&sub_repo.git_dir) else {
+        return Ok(None);
     };
     let in_child = std::fs::canonicalize(child_path).is_ok_and(|c| canon_sub.starts_with(&c));
     let in_modules = std::fs::canonicalize(super_common_dir.join("modules")).is_ok_and(|m| canon_sub.starts_with(&m));
-    in_child || in_modules
+    if in_child || in_modules { Ok(Some(sub_repo)) } else { Ok(None) }
 }
 
-/// Resolve any locally checked-out submodule gitlinks inside `root_tree` into a `GitlinkMap`.
-/// Verifies each submodule commit chain before recording its BLAKE3 digest so forged submodule
-/// headers are never copied into `bolt-gitlink`.
-pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid) -> Result<GitlinkMap, ChainError> {
-    let empty = DigestCache::memory_only();
-    resolve_local_gitlinks_cached(repo, ctx, root_tree, &empty)
-}
-
-fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid, cache: &DigestCache) -> Result<GitlinkMap, ChainError> {
-    let mut out = BTreeMap::new();
+/// Walk `root_tree` and invoke `visit(gitlink_oid, &super_common_dir, &child_path)` for every
+/// gitlink entry whose working-tree checkout contains a `.git` entry. When `cache` is provided,
+/// subtrees proven to contain zero gitlinks are skipped in O(1).
+fn walk_checked_out_gitlinks<F>(repo: &mut GitRepo, root_tree: &Oid, cache: Option<&DigestCache>, mut visit: F) -> Result<(), ChainError>
+where
+    F: FnMut(Oid, &std::path::Path, &std::path::Path) -> Result<(), ChainError>,
+{
     let Some(work_tree) = repo.work_tree() else {
-        return Ok(out);
+        return Ok(());
     };
     let super_common_dir = repo.common_dir.clone();
     let mut stack: Vec<(Oid, std::path::PathBuf, usize)> = vec![(*root_tree, work_tree, 0)];
@@ -416,9 +414,9 @@ fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tre
         if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
             continue;
         }
-        // Pack-bound plain tree cache records exact recursive gitlink counts; subtrees proven
-        // to contain zero gitlinks need not be re-read on every commit.
-        if let Some((0, _)) = cache.get_plain_tree_gitlinks(&tree_oid) {
+        if let Some(c) = cache
+            && let Some((0, _)) = c.get_plain_tree_gitlinks(&tree_oid)
+        {
             continue;
         }
         let (kind, raw) = repo.read_object(&tree_oid).map_err(ChainError::store)?;
@@ -432,18 +430,34 @@ fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tre
             let child_path = dir_path.join(name_str);
             if e.is_dir {
                 stack.push((e.oid, child_path, depth + 1));
-            } else if e.is_gitlink
-                && !out.contains_key(&e.oid)
-                && child_path.join(".git").exists()
-                && let Ok(mut sub_repo) = GitRepo::open(Some(&child_path))
-                && submodule_git_dir_is_contained(&super_common_dir, &child_path, &sub_repo.git_dir)
-                && let Ok(rep) = verify_commit_chain(&mut sub_repo, ctx, &e.oid, None, true, true)
-                && let Some(sub_b3) = rep.digest
-            {
-                out.insert(e.oid, sub_b3);
+            } else if e.is_gitlink && child_path.join(".git").exists() {
+                visit(e.oid, &super_common_dir, &child_path)?;
             }
         }
     }
+    Ok(())
+}
+
+/// Resolve any locally checked-out submodule gitlinks inside `root_tree` into a `GitlinkMap`.
+/// Verifies each submodule commit chain before recording its BLAKE3 digest so forged submodule
+/// headers are never copied into `bolt-gitlink`.
+pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid) -> Result<GitlinkMap, ChainError> {
+    let empty = DigestCache::memory_only();
+    resolve_local_gitlinks_cached(repo, ctx, root_tree, &empty)
+}
+
+fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid, cache: &DigestCache) -> Result<GitlinkMap, ChainError> {
+    let mut out = BTreeMap::new();
+    walk_checked_out_gitlinks(repo, root_tree, Some(cache), |gitlink_oid, super_common_dir, child_path| {
+        if !out.contains_key(&gitlink_oid)
+            && let Ok(Some(mut sub_repo)) = open_contained_submodule(super_common_dir, child_path)
+            && let Ok(rep) = verify_commit_chain(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
+            && let Some(sub_b3) = rep.digest
+        {
+            out.insert(gitlink_oid, sub_b3);
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -1379,9 +1393,6 @@ pub fn verify_checked_out_submodules_with_options(
     if report.submodules.asserted_blake3_gitlinks == 0 {
         return Ok(());
     }
-    let Some(work_tree) = repo.work_tree() else {
-        return Ok(());
-    };
     let (kind, raw) = repo.read_object(&report.commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
         return Err(ChainError::malformed("expected commit for submodule verification"));
@@ -1394,35 +1405,16 @@ pub fn verify_checked_out_submodules_with_options(
         return Ok(());
     }
 
-    let mut stack: Vec<(Oid, std::path::PathBuf, usize)> = vec![(parsed.tree, work_tree, 0)];
-    let mut seen: HashSet<(Oid, std::path::PathBuf)> = HashSet::new();
-    while let Some((tree_oid, dir_path, depth)) = stack.pop() {
-        if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
-            continue;
+    walk_checked_out_gitlinks(repo, &parsed.tree, None, |gitlink_oid, super_common_dir, child_path| {
+        if let Some(&expected_sub_b3) = gitlinks.get(&gitlink_oid)
+            && let Some(mut sub_repo) = open_contained_submodule(super_common_dir, child_path).map_err(|m| ChainError::store(StoreError::failed(m)))?
+        {
+            let _ = verify_commit_chain(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_sub_b3), allow_shallow, true)?;
+            report.submodules.asserted_blake3_gitlinks = report.submodules.asserted_blake3_gitlinks.saturating_sub(1);
+            report.submodules.verified_submodules += 1;
         }
-        let (tk, traw) = repo.read_object(&tree_oid).map_err(ChainError::store)?;
-        if tk != ObjKind::Tree {
-            return Err(ChainError::mismatch("expected tree while verifying checked-out submodules"));
-        }
-        for e in parse_git_tree(&traw).map_err(ChainError::mismatch)? {
-            let Ok(name_str) = std::str::from_utf8(&e.name) else {
-                continue;
-            };
-            let child_path = dir_path.join(name_str);
-            if e.is_dir {
-                stack.push((e.oid, child_path, depth + 1));
-            } else if e.is_gitlink
-                && let Some(&expected_sub_b3) = gitlinks.get(&e.oid)
-                && child_path.join(".git").exists()
-            {
-                let mut sub_repo = GitRepo::open(Some(&child_path)).map_err(|m| ChainError::store(StoreError::failed(m)))?;
-                let _ = verify_commit_chain(&mut sub_repo, ctx, &e.oid, Some(&expected_sub_b3), allow_shallow, true)?;
-                report.submodules.asserted_blake3_gitlinks = report.submodules.asserted_blake3_gitlinks.saturating_sub(1);
-                report.submodules.verified_submodules += 1;
-            }
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Verify every reachable carrying commit's BLAKE3 tree and parent chain starting at `tip`.
@@ -1524,12 +1516,19 @@ fn append_bolt_header_lines(dst: &mut Vec<Vec<u8>>, tree_oid: &Oid, tree_dig: &B
 /// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale.
 /// Commits carrying a `gpgsig` or `gpgsig-sha256` signature are left untouched.
 pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid, String> {
-    add_blake3_headers_to_commit_with_digest(repo, oid).map(|(new_oid, _)| new_oid)
+    let mut cache = DigestCache::open_disk(&repo.common_dir);
+    let (new_oid, _) = add_blake3_headers_to_commit_in_cache(repo, oid, &mut cache)?;
+    if new_oid != *oid {
+        cache.persist();
+    }
+    Ok(new_oid)
 }
 
-/// Stamp commit `oid` with `bolt-*` headers and also return its canonical 32-byte `b3_commit`
-/// digest when a carrying commit was written (or `None` when left untouched).
-pub(crate) fn add_blake3_headers_to_commit_with_digest(repo: &mut GitRepo, oid: &Oid) -> Result<(Oid, Option<B3Digest>), String> {
+/// Stamp commit `oid` with `bolt-*` headers using `cache` (without persisting it yet so hook
+/// callers can commit the cache to disk strictly after `git update-ref` succeeds), returning the
+/// rewritten commit OID and its canonical 32-byte `b3_commit` digest when a carrying commit was
+/// written (or `None` when left untouched).
+pub(crate) fn add_blake3_headers_to_commit_in_cache(repo: &mut GitRepo, oid: &Oid, cache: &mut DigestCache) -> Result<(Oid, Option<B3Digest>), String> {
     let (kind, raw) = repo.read_object(oid).map_err(|e| e.message)?;
     if kind != ObjKind::Commit {
         return Ok((*oid, None));
@@ -1543,18 +1542,16 @@ pub(crate) fn add_blake3_headers_to_commit_with_digest(repo: &mut GitRepo, oid: 
     }
 
     let ctx = ContextKeys::new();
-    let mut cache = DigestCache::open_disk(&repo.common_dir);
-    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, &cache).map_err(|e| e.message)?;
-    let tree_dig = compute_tree_digest(repo, &ctx, &parsed.tree, &gitlinks, &mut cache).map_err(|e| e.message)?;
+    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache).map_err(|e| e.message)?;
+    let tree_dig = compute_tree_digest(repo, &ctx, &parsed.tree, &gitlinks, cache).map_err(|e| e.message)?;
     let mut parent_digs = Vec::with_capacity(parsed.parents.len());
     for p in &parsed.parents {
-        parent_digs.push(compute_commit_digest(repo, &ctx, p, &mut cache).map_err(|e| e.message)?);
+        parent_digs.push(compute_commit_digest(repo, &ctx, p, cache).map_err(|e| e.message)?);
     }
 
     let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
     let b3_commit = ctx.hash_commit(&canon);
     let final_bytes = insert_bolt_headers(&parsed.raw, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
     let new_oid = repo.hash_object_write(ObjKind::Commit, &final_bytes)?;
-    cache.persist();
     Ok((new_oid, Some(b3_commit)))
 }
