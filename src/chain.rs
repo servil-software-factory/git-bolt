@@ -7,8 +7,8 @@
 
 use crate::cache::{DiskCache, PackDeps, merge_pack_deps, pack_deps_for_object};
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, HEADER_ALGO_TOKEN, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
-    build_canonical_commit, encode_canonical_tree, git_tree_name_cmp, has_gpgsig_header, split_header_body, validate_tree_entry_name,
+    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, HEADER_ALGO_TOKEN, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
+    build_canonical_commit, encode_canonical_tree_oid, git_tree_name_cmp, has_gpgsig_header, split_header_body, validate_tree_entry_name,
 };
 use crate::git::{
     GitOid, GitRepo, GitTreeEntry, ObjKind, ObjectFormat, Oid, StoreError, StoreErrorKind, parse_commit_tree_and_parents_oid, parse_git_tree_oid,
@@ -444,12 +444,24 @@ pub fn hash_blob_streaming(repo: &mut GitRepo, ctx: &ContextKeys, oid: &Oid, cac
     hash_blob_streaming_oid(repo, ctx, &GitOid::Sha1(*oid), cache)
 }
 
+fn ensure_oid_matches_repo(repo: &GitRepo, oid: &GitOid) -> Result<(), ChainError> {
+    if oid.format() != repo.object_format {
+        return Err(ChainError::malformed(format!(
+            "object ID format {} does not match repository object format {}",
+            oid.format().as_str(),
+            repo.object_format.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn hash_blob_streaming_with_deps(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     oid: &GitOid,
     cache: &mut DigestCache,
 ) -> Result<(B3Digest, Option<PackDeps>), ChainError> {
+    ensure_oid_matches_repo(repo, oid)?;
     if let Some(hit) = cache.get_blob_with_deps(oid) {
         return Ok(hit);
     }
@@ -691,6 +703,7 @@ fn walk_tree(
     gitlinks: &GitlinkOidMap,
     cache: &mut DigestCache,
 ) -> Result<(Option<B3Digest>, SubmoduleCoverage, Option<PackDeps>), ChainError> {
+    ensure_oid_matches_repo(repo, root_oid)?;
     let need_digest = ctx.is_some();
     let use_plain_cache = gitlinks.is_empty();
     if use_plain_cache
@@ -703,7 +716,7 @@ fn walk_tree(
     struct Frame {
         oid: GitOid,
         entries: IntoIter<GitTreeEntry>,
-        canon: Vec<CanonicalTreeEntry>,
+        canon: Vec<CanonicalTreeEntryOid>,
         max_child_height: usize,
         legacy_gl: usize,
         asserted_gl: usize,
@@ -735,18 +748,18 @@ fn walk_tree(
                     Some(&b3) => {
                         top.asserted_gl = checked_add_cov(top.asserted_gl, 1)?;
                         matched_gitlinks.insert(e.oid);
-                        GitlinkTarget::Blake3(b3)
+                        GitlinkTargetOid::Blake3(b3)
                     }
                     None => {
                         top.legacy_gl = checked_add_cov(top.legacy_gl, 1)?;
                         match e.oid {
-                            GitOid::Sha1(b) => GitlinkTarget::LegacySha1(b),
-                            GitOid::Sha256(b) => GitlinkTarget::LegacySha256(b),
+                            GitOid::Sha1(b) => GitlinkTargetOid::LegacySha1(b),
+                            GitOid::Sha256(b) => GitlinkTargetOid::LegacySha256(b),
                         }
                     }
                 };
                 if need_digest {
-                    top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Gitlink(target) });
+                    top.canon.push(CanonicalTreeEntryOid { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTargetOid::Gitlink(target) });
                 }
             } else if e.is_dir {
                 let cached = if use_plain_cache {
@@ -763,7 +776,7 @@ fn walk_tree(
                     top.asserted_gl = checked_add_cov(top.asserted_gl, child_asserted)?;
                     if need_digest && let Some(d) = dig_opt {
                         top.deps = merge_pack_deps(top.deps.take(), child_deps.as_ref());
-                        top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Tree(d) });
+                        top.canon.push(CanonicalTreeEntryOid { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTargetOid::Tree(d) });
                     }
                 } else {
                     if cur_depth >= MAX_TREE_DEPTH || !active.insert(e.oid) {
@@ -779,7 +792,12 @@ fn walk_tree(
                     }
                     let cdeps = if need_digest && use_plain_cache { pack_deps_for_object(cache.disk.as_ref(), &e.oid) } else { None };
                     if need_digest {
-                        top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Tree([0u8; 32]) });
+                        top.canon.push(CanonicalTreeEntryOid {
+                            mode: e.mode,
+                            mode_val: e.mode_val,
+                            name: e.name,
+                            target: CanonicalTreeTargetOid::Tree([0u8; 32]),
+                        });
                     }
                     stack.push(Frame {
                         oid: e.oid,
@@ -794,14 +812,14 @@ fn walk_tree(
             } else if let Some(ctx) = ctx {
                 let (d, bdeps) = hash_blob_streaming_with_deps(repo, ctx, &e.oid, cache)?;
                 top.deps = merge_pack_deps(top.deps.take(), bdeps.as_ref());
-                top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Blob(d) });
+                top.canon.push(CanonicalTreeEntryOid { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTargetOid::Blob(d) });
             }
         } else {
             let done = stack.pop().unwrap();
             active.remove(&done.oid);
             let dig_opt = match ctx {
                 Some(ctx) => {
-                    let encoded = encode_canonical_tree(&done.canon).map_err(ChainError::mismatch)?;
+                    let encoded = encode_canonical_tree_oid(&done.canon).map_err(ChainError::mismatch)?;
                     Some(ctx.hash_dir(&encoded))
                 }
                 None => None,
@@ -821,7 +839,7 @@ fn walk_tree(
                 parent.asserted_gl = checked_add_cov(parent.asserted_gl, done.asserted_gl)?;
                 if let Some(dig) = dig_opt {
                     parent.deps = merge_pack_deps(parent.deps.take(), done.deps.as_ref());
-                    parent.canon.last_mut().unwrap().target = CanonicalTreeTarget::Tree(dig);
+                    parent.canon.last_mut().unwrap().target = CanonicalTreeTargetOid::Tree(dig);
                 }
             } else {
                 // Audit C4: Reject any `bolt-gitlink` header that matches no gitlink entry in the
@@ -856,6 +874,7 @@ fn compute_commit_digest_with_deps(
     cache: &mut DigestCache,
     mut staged: Option<&mut HashMap<GitOid, (B3Digest, Option<PackDeps>)>>,
 ) -> Result<(B3Digest, Option<PackDeps>), ChainError> {
+    ensure_oid_matches_repo(repo, root_oid)?;
     if let Some(hit) = staged.as_deref().and_then(|m| m.get(root_oid).cloned()).or_else(|| cache.get_commit_with_deps(root_oid)) {
         return Ok(hit);
     }
@@ -898,7 +917,7 @@ fn compute_commit_digest_with_deps(
                 // still fully verified (never masking a missing blob on another arm!).
                 let empty_gl = GitlinkOidMap::new();
                 let _ = compute_tree_digest_with_coverage(repo, ctx, &p.tree, &empty_gl, cache)?;
-                if repo.shallow_oids.contains(&oid) && !p.parents.is_empty() {
+                if repo.is_shallow_graft(&oid) && !p.parents.is_empty() {
                     active.remove(&oid);
                     shallow_blocked.insert(oid);
                     if first_shallow_graft.is_none() {
@@ -1198,18 +1217,19 @@ impl VerifySession {
         Self { cache: DigestCache::memory_only(), allow_shallow, has_shallow, pending_disk_dir: Some((common_dir.to_path_buf(), format)), bound_repo: None }
     }
 
-    /// Bind the session to `repo`'s `(common_dir, object_format, shallow_oids)` snapshot; if a
-    /// caller reuses the same `VerifySession` across a different repository or after mutating
+    /// Bind the session to `repo`'s `(common_dir, object_format, effective_shallow_oids)` snapshot;
+    /// if a caller reuses the same `VerifySession` across a different repository or after mutating
     /// `repo.shallow`, invalidate cached state so memos from one object store can never answer for another.
     fn ensure_repo_binding(&mut self, repo: &GitRepo) {
-        let same = self.bound_repo.as_ref().is_some_and(|(dir, fmt, sh)| dir == &repo.common_dir && *fmt == repo.object_format && sh == &repo.shallow_oids);
+        let effective = repo.effective_shallow_oids();
+        let same = self.bound_repo.as_ref().is_some_and(|(dir, fmt, sh)| dir == &repo.common_dir && *fmt == repo.object_format && sh == &effective);
         if !same {
             if self.bound_repo.is_some() {
                 self.cache = DigestCache::memory_only();
                 self.pending_disk_dir = None;
-                self.has_shallow = !repo.shallow_oids.is_empty();
+                self.has_shallow = !effective.is_empty();
             }
-            self.bound_repo = Some((repo.common_dir.clone(), repo.object_format, repo.shallow_oids.clone()));
+            self.bound_repo = Some((repo.common_dir.clone(), repo.object_format, effective));
         }
     }
 
@@ -1263,7 +1283,7 @@ fn ancestry_from_grafts(grafts: &BTreeSet<GitOid>) -> AncestryCoverageOid {
 /// is a parent of a recorded `.git/shallow` graft commit; if any non-graft
 /// object is missing, returns `Err(StoreError)` so corrupt stores still fail closed.
 fn plain_shallow_grafts(repo: &mut GitRepo, start_oid: &GitOid) -> Result<Vec<GitOid>, StoreError> {
-    if repo.shallow_oids.is_empty() {
+    if !repo.has_shallow_grafts() {
         return Ok(Vec::new());
     }
     let mut grafts = BTreeSet::new();
@@ -1283,7 +1303,7 @@ fn plain_shallow_grafts(repo: &mut GitRepo, start_oid: &GitOid) -> Result<Vec<Gi
         if matches!(parsed.class, CommitClassOid::Carrying { .. }) {
             continue;
         }
-        if repo.shallow_oids.contains(&oid) {
+        if repo.is_shallow_graft(&oid) {
             grafts.insert(oid);
             continue;
         }
@@ -1421,7 +1441,7 @@ pub fn inspect_commit_chain_in_session_oid(
     session: &mut VerifySession,
 ) -> Result<VerifyReportOid, StoreError> {
     session.ensure_repo_binding(repo);
-    session.ensure_disk_cache_loaded(!repo.shallow_oids.is_empty());
+    session.ensure_disk_cache_loaded(repo.has_shallow_grafts());
     let allow_shallow = session.allow_shallow;
 
     if let Some(info) = session.cache.get_verified(tip).cloned() {
@@ -1438,7 +1458,7 @@ pub fn inspect_commit_chain_in_session_oid(
 
     let mut carrying_commits = 0usize;
     let mut plain_commits = 0usize;
-    let repo_has_shallow = session.has_shallow || !repo.shallow_oids.is_empty();
+    let repo_has_shallow = session.has_shallow || repo.has_shallow_grafts();
 
     // Iterative post-order DFS over unverified commits so every commit records its exact
     // own `reachable_grafts` and `tip_submodules`, while merging into `session.cache`
@@ -1511,7 +1531,7 @@ pub fn inspect_commit_chain_in_session_oid(
                 fail!(chain_err_to_status(e)?);
             }
         };
-        let is_graft = allow_shallow && repo.shallow_oids.contains(&oid);
+        let is_graft = allow_shallow && repo.is_shallow_graft(&oid);
         let mut reachable_grafts: BTreeSet<GitOid> = BTreeSet::new();
 
         let (status, unknown_companion_algorithms, tip_submodules, pack_deps, can_cache_verified) = match &parsed.class {
@@ -1691,8 +1711,16 @@ pub fn verify_checked_out_submodules_oid_with_options(
     walk_checked_out_gitlinks(repo, &parsed.tree, &mut scan_cache, |gitlink_oid, canon_wt, canon_modules, child_path| {
         if let Some(&expected_sub_b3) = gitlinks.get(&gitlink_oid)
             && let Some(mut sub_repo) = open_contained_submodule(canon_wt, canon_modules, child_path).map_err(|m| ChainError::store(StoreError::failed(m)))?
-            && sub_repo.object_format == gitlink_oid.format()
         {
+            if sub_repo.object_format != gitlink_oid.format() {
+                return Err(ChainError::mismatch(format!(
+                    "checked-out submodule at {} uses object format {}, expected {} for asserted gitlink {}",
+                    child_path.display(),
+                    sub_repo.object_format.as_str(),
+                    gitlink_oid.format().as_str(),
+                    gitlink_oid.to_hex()
+                )));
+            }
             let _ = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_sub_b3), allow_shallow, true)?;
             verified_now = checked_add_cov(verified_now, 1)?;
         }

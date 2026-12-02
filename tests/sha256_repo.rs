@@ -300,5 +300,21 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     assert!(matches!(parsed_tip.class, CommitClassOid::Carrying { .. }));
     assert!(matches!(tip, GitOid::Sha256(_)));
 
+    // Audit RC regression checks:
+    // 1. Legacy 1.x `hash_object_write` must fail closed on SHA-256 without writing an object.
+    assert!(grepo.hash_object_write(git_bolt::git::ObjKind::Blob, b"should-not-write").is_err());
+    // 2. Foreign-format OID lookup must fail closed even when a DigestCache holds a SHA-1 entry
+    //    warmed from the SHA-1 repository.
+    let mut sha1_grepo = GitRepo::open(Some(&sha1_repo)).unwrap();
+    let sha1_tip = sha1_grepo.rev_parse_oid("HEAD").unwrap();
+    let mut foreign_cache = git_bolt::chain::DigestCache::memory_only();
+    let _ = git_bolt::chain::compute_commit_digest_oid(&mut sha1_grepo, &ContextKeys::new(), &sha1_tip, &mut foreign_cache).unwrap();
+    assert!(git_bolt::chain::compute_commit_digest_oid(&mut grepo, &ContextKeys::new(), &sha1_tip, &mut foreign_cache).is_err());
+    // 3. 1.x `parse_ref_transaction_lines` rejects 64-hex old IDs and 64-zero new IDs.
+    let zero64 = "0".repeat(64);
+    let one40 = "1".repeat(40);
+    assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{zero64} {one40} refs/heads/main\n").as_bytes()).is_err());
+    assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{one40} {zero64} refs/heads/main\n").as_bytes()).is_err());
+
     let _ = fs::remove_dir_all(&root);
 }

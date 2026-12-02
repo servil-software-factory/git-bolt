@@ -37,8 +37,8 @@ CONTROLS = [
     (
         "disable_no_shallow_enforcement",
         "src/chain.rs",
-        "let is_graft = allow_shallow && repo.shallow_oids.contains(&oid);",
-        "let is_graft = repo.shallow_oids.contains(&oid);",
+        "let is_graft = allow_shallow && repo.is_shallow_graft(&oid);",
+        "let is_graft = repo.is_shallow_graft(&oid);",
     ),
     (
         "allow_conflicting_expect_pin",

@@ -126,14 +126,31 @@ pub fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir:
     }
 }
 
+/// 1.x SHA-1 gitlink target (preserved unchanged for semver compatibility).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitlinkTarget {
+    LegacySha1([u8; 20]),
+    Blake3(B3Digest),
+}
+
+/// Format-aware gitlink target (`Sha1` legacy `0x01`, `Blake3` `0x02`, or `Sha256` legacy `0x03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitlinkTargetOid {
     LegacySha1([u8; 20]),
     Blake3(B3Digest),
     LegacySha256([u8; 32]),
 }
 
-impl GitlinkTarget {
+impl From<GitlinkTarget> for GitlinkTargetOid {
+    fn from(g: GitlinkTarget) -> Self {
+        match g {
+            GitlinkTarget::LegacySha1(s) => Self::LegacySha1(s),
+            GitlinkTarget::Blake3(b) => Self::Blake3(b),
+        }
+    }
+}
+
+impl GitlinkTargetOid {
     fn write_tagged(&self, dst: &mut Vec<u8>) {
         match self {
             Self::LegacySha1(sha1) => {
@@ -159,6 +176,23 @@ pub enum CanonicalTreeTarget {
     Gitlink(GitlinkTarget),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalTreeTargetOid {
+    Blob(B3Digest),
+    Tree(B3Digest),
+    Gitlink(GitlinkTargetOid),
+}
+
+impl From<CanonicalTreeTarget> for CanonicalTreeTargetOid {
+    fn from(t: CanonicalTreeTarget) -> Self {
+        match t {
+            CanonicalTreeTarget::Blob(b) => Self::Blob(b),
+            CanonicalTreeTarget::Tree(t) => Self::Tree(t),
+            CanonicalTreeTarget::Gitlink(g) => Self::Gitlink(g.into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTreeEntry {
     pub mode: Vec<u8>,
@@ -173,7 +207,21 @@ impl CanonicalTreeEntry {
     }
 }
 
-fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTreeTarget) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalTreeEntryOid {
+    pub mode: Vec<u8>,
+    pub mode_val: u32,
+    pub name: Vec<u8>,
+    pub target: CanonicalTreeTargetOid,
+}
+
+impl CanonicalTreeEntryOid {
+    pub fn is_dir(&self) -> bool {
+        self.mode_val == 0o040000
+    }
+}
+
+fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTreeTargetOid) -> Result<(), String> {
     if mode.is_empty() || mode.starts_with(b"0") || !mode.bytes_all_octal() {
         return Err(format!("non-canonical tree entry mode {:?}", String::from_utf8_lossy(mode)));
     }
@@ -183,8 +231,8 @@ fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTr
         return Err(format!("tree mode {:?} disagrees with mode_val {mode_val:#o}", mode_str));
     }
     match (parsed, target) {
-        (0o040000, CanonicalTreeTarget::Tree(_)) | (0o160000, CanonicalTreeTarget::Gitlink(_)) => Ok(()),
-        (m, CanonicalTreeTarget::Blob(_)) if m != 0o040000 && m != 0o160000 => Ok(()),
+        (0o040000, CanonicalTreeTargetOid::Tree(_)) | (0o160000, CanonicalTreeTargetOid::Gitlink(_)) => Ok(()),
+        (m, CanonicalTreeTargetOid::Blob(_)) if m != 0o040000 && m != 0o160000 => Ok(()),
         _ => Err(format!("tree entry mode {mode_str:?} incompatible with target kind")),
     }
 }
@@ -199,8 +247,8 @@ impl OctalBytes for [u8] {
     }
 }
 
-/// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR`.
-pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
+/// Encode format-aware sorted tree entries (`Sha1` or `Sha256`) into the canonical byte format hashed under `CTX_DIR`.
+pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(entries.len() * 48);
     let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
     for (idx, e) in entries.iter().enumerate() {
@@ -220,11 +268,18 @@ pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, 
         out.extend_from_slice(&e.name);
         out.push(0);
         match e.target {
-            CanonicalTreeTarget::Blob(id) | CanonicalTreeTarget::Tree(id) => out.extend_from_slice(&id),
-            CanonicalTreeTarget::Gitlink(g) => g.write_tagged(&mut out),
+            CanonicalTreeTargetOid::Blob(id) | CanonicalTreeTargetOid::Tree(id) => out.extend_from_slice(&id),
+            CanonicalTreeTargetOid::Gitlink(g) => g.write_tagged(&mut out),
         }
     }
     Ok(out)
+}
+
+/// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR` (1.x SHA-1 compatibility API).
+pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
+    let converted: Vec<CanonicalTreeEntryOid> =
+        entries.iter().map(|e| CanonicalTreeEntryOid { mode: e.mode.clone(), mode_val: e.mode_val, name: e.name.clone(), target: e.target.into() }).collect();
+    encode_canonical_tree_oid(&converted)
 }
 
 fn is_stripped_commit_header(line: &[u8]) -> bool {

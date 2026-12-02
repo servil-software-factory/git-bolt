@@ -88,8 +88,8 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
     let exe = current_exe_str()?;
     let q_exe = posix_single_quote(&exe);
     for event in HOOK_EVENTS {
-        run_git_config(global, &[&format!("hook.bolt-{event}.event"), event], &[])?;
-        run_git_config(global, &[&format!("hook.bolt-{event}.command"), &format!("{q_exe} __hook-{event}")], &[])?;
+        run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
+        run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &format!("{q_exe} __hook-{event}")], &[])?;
     }
     Ok(())
 }
@@ -367,7 +367,7 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
-    let mut session = VerifySession::new_with_disk_cache(true, &repo.common_dir, repo.object_format, !repo.shallow_oids.is_empty());
+    let mut session = VerifySession::new_with_disk_cache(true, &repo.common_dir, repo.object_format, repo.has_shallow_grafts());
 
     for u in updates {
         let new_oid = match &u.target {
@@ -403,30 +403,42 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
     verify_ref_batch_oid(repo, &converted)
 }
 
-fn parse_ref_tx_token_any(tok: &str, label: &str) -> Result<RefTargetOid, String> {
+fn parse_ref_tx_token_with_format(tok: &str, label: &str, expected: Option<ObjectFormat>) -> Result<(RefTargetOid, Option<ObjectFormat>), String> {
     if let Some(sym) = tok.strip_prefix("ref:") {
         if sym.is_empty() {
             return Err(format!("malformed reference-transaction {label}: empty symbolic target"));
         }
-        Ok(RefTargetOid::Symbolic(sym.to_owned()))
+        Ok((RefTargetOid::Symbolic(sym.to_owned()), None))
     } else {
         let fmt = match tok.len() {
             40 => ObjectFormat::Sha1,
             64 => ObjectFormat::Sha256,
             _ => return Err(format!("malformed reference-transaction {label} {tok:?}: expected 40-hex sha1 or 64-hex sha256 oid")),
         };
+        if let Some(exp) = expected
+            && fmt != exp
+        {
+            return Err(format!(
+                "malformed reference-transaction {label} {tok:?}: expected {} ({} hex chars), got {}",
+                exp.as_str(),
+                exp.hex_len(),
+                fmt.as_str()
+            ));
+        }
         let oid = GitOid::from_hex(tok, fmt).map_err(|e| format!("malformed reference-transaction {label} {tok:?}: {e}"))?;
-        if oid.is_zero() { Ok(RefTargetOid::Delete) } else { Ok(RefTargetOid::Object(oid)) }
+        let target = if oid.is_zero() { RefTargetOid::Delete } else { RefTargetOid::Object(oid) };
+        Ok((target, Some(fmt)))
     }
 }
 
-fn parse_ref_transaction_lines_any(stdin_bytes: &[u8]) -> Result<Vec<RefUpdateOid>, String> {
+fn parse_ref_transaction_lines_with_format(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdateOid>, Option<ObjectFormat>), String> {
     let text = std::str::from_utf8(stdin_bytes).map_err(|_| "reference-transaction stdin is not valid UTF-8".to_string())?;
     if text.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let trimmed = text.strip_suffix('\n').unwrap_or(text);
     let mut updates = Vec::new();
+    let mut detected_fmt = expected;
     for line in trimmed.split('\n') {
         if line.is_empty() {
             return Err("malformed reference-transaction record: empty line".into());
@@ -440,16 +452,23 @@ fn parse_ref_transaction_lines_any(stdin_bytes: &[u8]) -> Result<Vec<RefUpdateOi
         if refname.is_empty() || refname.contains(' ') {
             return Err("malformed reference-transaction record: invalid refname".into());
         }
-        let _ = parse_ref_tx_token_any(old_s, "old ID")?;
-        let target = parse_ref_tx_token_any(new_s, "new ID")?;
+        let (_, old_fmt) = parse_ref_tx_token_with_format(old_s, "old ID", detected_fmt)?;
+        if detected_fmt.is_none() {
+            detected_fmt = old_fmt;
+        }
+        let (target, new_fmt) = parse_ref_tx_token_with_format(new_s, "new ID", detected_fmt)?;
+        if detected_fmt.is_none() {
+            detected_fmt = new_fmt;
+        }
         updates.push(RefUpdateOid { refname: refname.to_owned(), target });
     }
-    Ok(updates)
+    Ok((updates, detected_fmt))
 }
 
 /// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`) (SHA-1 1.x compatibility API).
 pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>, String> {
-    parse_ref_transaction_lines_any(stdin_bytes)?
+    let (updates, _) = parse_ref_transaction_lines_with_format(stdin_bytes, Some(ObjectFormat::Sha1))?;
+    updates
         .into_iter()
         .map(|u| {
             let target = match u.target {
@@ -476,24 +495,24 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
         }
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
-    let updates = parse_ref_transaction_lines_any(&stdin_bytes)?;
+    let (updates, detected_fmt) = parse_ref_transaction_lines_with_format(&stdin_bytes, None)?;
     let needs_repo = updates.iter().any(|u| {
         matches!(u.target, RefTargetOid::Object(_)) || (matches!(u.target, RefTargetOid::Symbolic(_)) && u.refname.contains(crate::hex::BLAKE3_PREFIX))
     });
     if !needs_repo {
+        if let Some(fmt) = detected_fmt
+            && let Ok(repo) = GitRepo::open(None)
+            && fmt != repo.object_format
+        {
+            return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
+        }
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
-    for u in &updates {
-        if let RefTargetOid::Object(oid) = u.target
-            && oid.format() != repo.object_format
-        {
-            return Err(format!(
-                "reference-transaction OID format {} does not match repository object format {}",
-                oid.format().as_str(),
-                repo.object_format.as_str()
-            ));
-        }
+    if let Some(fmt) = detected_fmt
+        && fmt != repo.object_format
+    {
+        return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
     }
     verify_ref_batch_oid(&mut repo, &updates)
 }

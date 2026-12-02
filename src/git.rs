@@ -355,6 +355,33 @@ impl GitRepo {
         Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_oids, batch: None })
     }
 
+    /// Whether `oid` is an active shallow graft in this repository.
+    /// For SHA-1 repositories, `self.shallow` (the 1.x public field) is authoritative so callers
+    /// that mutate `repo.shallow` after `open` observe immediate effect.
+    pub(crate) fn is_shallow_graft(&self, oid: &GitOid) -> bool {
+        match (self.object_format, *oid) {
+            (ObjectFormat::Sha1, GitOid::Sha1(b)) => self.shallow.contains(&b),
+            (ObjectFormat::Sha256, GitOid::Sha256(_)) => self.shallow_oids.contains(oid),
+            _ => false,
+        }
+    }
+
+    /// Whether this repository currently has any active shallow grafts.
+    pub(crate) fn has_shallow_grafts(&self) -> bool {
+        match self.object_format {
+            ObjectFormat::Sha1 => !self.shallow.is_empty(),
+            ObjectFormat::Sha256 => !self.shallow_oids.is_empty(),
+        }
+    }
+
+    /// Snapshot of all active shallow grafts in format-tagged form (single source of truth).
+    pub(crate) fn effective_shallow_oids(&self) -> HashSet<GitOid> {
+        match self.object_format {
+            ObjectFormat::Sha1 => self.shallow.iter().copied().map(GitOid::Sha1).collect(),
+            ObjectFormat::Sha256 => self.shallow_oids.clone(),
+        }
+    }
+
     pub fn cmd(&self) -> Command {
         scrubbed_git_cmd(&self.real_git, Some(&self.git_dir))
     }
@@ -412,6 +439,9 @@ impl GitRepo {
     }
 
     pub fn hash_object_write(&self, kind: ObjKind, bytes: &[u8]) -> Result<Oid, String> {
+        if self.object_format != ObjectFormat::Sha1 {
+            return Err("hash_object_write requires a sha1 repository; use hash_object_write_oid for sha256".into());
+        }
         self.hash_object_write_oid(kind, bytes)?.as_sha1()
     }
 

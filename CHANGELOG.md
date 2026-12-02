@@ -2,6 +2,45 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## 1.2.0 — 2026-12-02
+
+Frictionless, automatic deployment across **both SHA-1 and native Git SHA-256 repositories**
+(`extensions.objectFormat = sha256`) from a single `git bolt enable`. Backed by a
+two-family release-candidate delta audit (`openai/gpt-6.2-astra` + `anthropic/claude-fable-5.2`)
+and synchronized Lean 4 formal proofs. Preserves 100% of the frozen `git-bolt-blake3-v1`
+format and `1.x` public library API.
+
+### Added
+- **Full native Git SHA-256 repository support (`#70`):**
+  - Every hook (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) and
+    every CLI command (`enable`, `disable`, `check`, `id`, `fsck`, `coverage`, `policy`)
+    detects `extensions.objectFormat` automatically per repository and behaves identically
+    in SHA-1 and SHA-256 repositories with zero per-repo configuration.
+  - **Canonical BLAKE3 ID invariance across SHA-1 → SHA-256 migration:** converting a
+    carrying SHA-1 repo to SHA-256 (`git fast-export --all | git fast-import`) preserves
+    the exact same 64-hex canonical BLAKE3 commit ID (for trees without unasserted
+    submodules), and new SHA-256 commits anchor migrated history via that identical
+    BLAKE3 ID (`tests/sha256_repo.rs`).
+  - **Signed commits in SHA-256 repos:** automatically re-signs `gpgsig-sha256` headers
+    under `bolt.resign = true` while rejecting foreign `gpgsig` headers.
+  - **Format-isolated local disk cache (`GBC2`):** SHA-256 packfile `.idx` v2 (32-byte
+    OIDs) and loose-object caching under separate `GBC2` magic (`GBC1` for SHA-1).
+  - **Unmigrated SHA-256 submodule gitlink tag (`0x03 || sha256[32]`):** specified in
+    `SPEC.md §2.2` and formally proved domain-separated from `0x01` (legacy SHA-1) and
+    `0x02` (asserted BLAKE3) in Lean 4 (`#72`, zero `sorry`), with 11/11 Lean→Rust L3
+    differential conformance vectors.
+  - **Format-aware `1.x`-compatible library API:** new `ObjectFormat`, `GitOid`,
+    `VerifyReportOid`, `AncestryCoverageOid`, `GitlinkTargetOid`, `CanonicalTreeEntryOid`,
+    and `*_oid` functions. All existing `1.x` SHA-1 public types and functions remain
+    unchanged and fail closed if called on a SHA-256 repository.
+- **Idempotent global/local `git bolt enable` (`--replace-all`):** re-enabling after an
+  upgrade overwrites cleanly even if duplicate hook entries existed in `.gitconfig`.
+
+### Changed
+- **Simplicity Pass (`#71`):** deleted the 92-line duplicate `tree_has_gitlink` iterative
+  DFS (reusing count-only `walk_tree(ctx: None)`) and `DiskCache::load_existing` wrapper
+  (−99 net LOC).
+
 ## 1.1.0 — 2026-12-02
 
 Driven directly by early user and dogfooding feedback after 1.0.0, backed by a 7-run
