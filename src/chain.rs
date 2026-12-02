@@ -135,13 +135,6 @@ impl DigestCache {
         Some(memo)
     }
 
-    fn get_plain_tree_gitlinks(&self, oid: &GitOid) -> Option<(usize, usize)> {
-        if let Some(m) = self.trees_plain.get(oid) {
-            return Some((m.legacy_gitlinks, m.height));
-        }
-        self.disk.as_ref()?.get_tree_plain(oid).map(|(_, h, legacy, _)| (legacy, h))
-    }
-
     pub fn get_commit_oid(&self, oid: &GitOid) -> Option<B3Digest> {
         self.commits.get(oid)?.digest
     }
@@ -547,102 +540,14 @@ fn open_contained_submodule(canon_work_tree: &Path, canon_modules: Option<&Path>
 /// Walk `root_tree` and invoke `visit(gitlink_oid, &canon_work_tree, canon_modules, &child_path)`
 /// for every gitlink entry whose real, symlink-free working-tree checkout contains a `.git` entry.
 /// Skips nonexistent or symlinked working-tree directories before descending and caps total
-/// visited nodes so shared-subtree DAGs cannot cause exponential path expansion.
-/// Memoized object-only check for whether `tree_oid` or any of its subtrees contains at
-/// least one `160000` gitlink entry. Lets `walk_checked_out_gitlinks` skip gitlink-free
-/// subtrees in O(tree objects) without touching disk or consuming the checkout scan budget.
-fn tree_has_gitlink(repo: &mut GitRepo, root_oid: &GitOid, cache: Option<&DigestCache>, memo: &mut HashMap<GitOid, bool>) -> Result<bool, ChainError> {
-    if let Some(&has) = memo.get(root_oid) {
-        return Ok(has);
-    }
-    if let Some(c) = cache
-        && let Some((gl, _)) = c.get_plain_tree_gitlinks(root_oid)
-    {
-        let has = gl > 0;
-        memo.insert(*root_oid, has);
-        return Ok(has);
-    }
-    struct Frame {
-        oid: GitOid,
-        children: IntoIter<GitOid>,
-        has: bool,
-    }
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut active: HashSet<GitOid> = HashSet::new();
-    let push_tree = |repo: &mut GitRepo,
-                     oid: GitOid,
-                     stack: &mut Vec<Frame>,
-                     active: &mut HashSet<GitOid>,
-                     memo: &mut HashMap<GitOid, bool>|
-     -> Result<Option<bool>, ChainError> {
-        if let Some(&h) = memo.get(&oid) {
-            return Ok(Some(h));
-        }
-        if let Some(c) = cache
-            && let Some((gl, _)) = c.get_plain_tree_gitlinks(&oid)
-        {
-            let h = gl > 0;
-            memo.insert(oid, h);
-            return Ok(Some(h));
-        }
-        if stack.len() >= MAX_TREE_DEPTH || !active.insert(oid) {
-            return Err(ChainError::mismatch("git tree cycle or excessive depth"));
-        }
-        let (kind, raw) = repo.read_object_oid(&oid).map_err(ChainError::store)?;
-        if kind != ObjKind::Tree {
-            return Err(ChainError::mismatch("expected tree while scanning gitlinks"));
-        }
-        let mut subtrees = Vec::new();
-        let mut has = false;
-        for e in parse_git_tree_oid(&raw, repo.object_format).map_err(ChainError::mismatch)? {
-            if e.is_gitlink {
-                has = true;
-            } else if e.is_dir {
-                subtrees.push(e.oid);
-            }
-        }
-        if has {
-            active.remove(&oid);
-            memo.insert(oid, true);
-            return Ok(Some(true));
-        }
-        stack.push(Frame { oid, children: subtrees.into_iter(), has: false });
-        Ok(None)
-    };
-    if let Some(h) = push_tree(repo, *root_oid, &mut stack, &mut active, memo)? {
-        return Ok(h);
-    }
-    while let Some(top) = stack.last_mut() {
-        if top.has {
-            let done = stack.pop().unwrap();
-            active.remove(&done.oid);
-            memo.insert(done.oid, true);
-            if let Some(parent) = stack.last_mut() {
-                parent.has = true;
-            }
-            continue;
-        }
-        if let Some(child) = top.children.next() {
-            if let Some(true) = push_tree(repo, child, &mut stack, &mut active, memo)?
-                && let Some(parent) = stack.last_mut()
-            {
-                parent.has = true;
-            }
-        } else {
-            let done = stack.pop().unwrap();
-            active.remove(&done.oid);
-            memo.insert(done.oid, done.has);
-            if done.has
-                && let Some(parent) = stack.last_mut()
-            {
-                parent.has = true;
-            }
-        }
-    }
-    Ok(memo.get(root_oid).copied().unwrap_or(false))
+/// Memoized object-only check for whether `oid` or any of its subtrees contains at
+/// least one `160000` gitlink entry, reusing `walk_tree(ctx: None)` (zero blob I/O).
+fn tree_has_gitlink(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache) -> Result<bool, ChainError> {
+    let (_, cov, _) = walk_tree(repo, None, oid, &GitlinkOidMap::new(), cache)?;
+    Ok(cov.legacy_sha1_gitlinks > 0)
 }
 
-fn walk_checked_out_gitlinks<F>(repo: &mut GitRepo, root_tree: &GitOid, cache: Option<&DigestCache>, mut visit: F) -> Result<(), ChainError>
+fn walk_checked_out_gitlinks<F>(repo: &mut GitRepo, root_tree: &GitOid, cache: &mut DigestCache, mut visit: F) -> Result<(), ChainError>
 where
     F: FnMut(GitOid, &Path, Option<&Path>, &Path) -> Result<(), ChainError>,
 {
@@ -652,8 +557,7 @@ where
     let Ok(canon_wt) = std::fs::canonicalize(&work_tree) else {
         return Ok(());
     };
-    let mut has_gl_memo: HashMap<GitOid, bool> = HashMap::new();
-    if !tree_has_gitlink(repo, root_tree, cache, &mut has_gl_memo)? {
+    if !tree_has_gitlink(repo, root_tree, cache)? {
         return Ok(());
     }
     let canon_modules = std::fs::canonicalize(repo.common_dir.join("modules")).ok();
@@ -664,7 +568,7 @@ where
         if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
             continue;
         }
-        if !tree_has_gitlink(repo, &tree_oid, cache, &mut has_gl_memo)? {
+        if !tree_has_gitlink(repo, &tree_oid, cache)? {
             continue;
         }
         visited_nodes += 1;
@@ -681,7 +585,7 @@ where
             };
             let child_path = dir_path.join(name_str);
             if e.is_dir {
-                if tree_has_gitlink(repo, &e.oid, cache, &mut has_gl_memo)? && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
+                if tree_has_gitlink(repo, &e.oid, cache)? && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
                     stack.push((e.oid, child_path, depth + 1));
                 }
             } else if e.is_gitlink && std::fs::symlink_metadata(child_path.join(".git")).is_ok() {
@@ -696,8 +600,8 @@ where
 /// Verifies each submodule commit chain before recording its BLAKE3 digest so forged submodule
 /// headers are never copied into `bolt-gitlink`.
 pub fn resolve_local_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
-    let empty = DigestCache::memory_only();
-    resolve_local_gitlinks_cached(repo, ctx, root_tree, &empty)
+    let mut empty = DigestCache::memory_only();
+    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut empty)
 }
 
 /// Resolve locally checked-out SHA-1 submodule gitlinks (1.x compatibility API).
@@ -706,9 +610,9 @@ pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: 
     gitlinks_to_sha1_map(&gl).map_err(ChainError::malformed)
 }
 
-fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid, cache: &DigestCache) -> Result<GitlinkOidMap, ChainError> {
+fn resolve_local_gitlinks_cached(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid, cache: &mut DigestCache) -> Result<GitlinkOidMap, ChainError> {
     let mut out = BTreeMap::new();
-    walk_checked_out_gitlinks(repo, root_tree, Some(cache), |gitlink_oid, canon_wt, canon_modules, child_path| {
+    walk_checked_out_gitlinks(repo, root_tree, cache, |gitlink_oid, canon_wt, canon_modules, child_path| {
         if !out.contains_key(&gitlink_oid)
             && let Ok(Some(mut sub_repo)) = open_contained_submodule(canon_wt, canon_modules, child_path)
             && sub_repo.object_format == gitlink_oid.format()
@@ -1783,7 +1687,8 @@ pub fn verify_checked_out_submodules_oid_with_options(
     }
 
     let mut verified_now = 0usize;
-    walk_checked_out_gitlinks(repo, &parsed.tree, None, |gitlink_oid, canon_wt, canon_modules, child_path| {
+    let mut scan_cache = DigestCache::memory_only();
+    walk_checked_out_gitlinks(repo, &parsed.tree, &mut scan_cache, |gitlink_oid, canon_wt, canon_modules, child_path| {
         if let Some(&expected_sub_b3) = gitlinks.get(&gitlink_oid)
             && let Some(mut sub_repo) = open_contained_submodule(canon_wt, canon_modules, child_path).map_err(|m| ChainError::store(StoreError::failed(m)))?
             && sub_repo.object_format == gitlink_oid.format()

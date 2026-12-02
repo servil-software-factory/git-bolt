@@ -486,7 +486,7 @@ impl DiskCache {
             verified_commits: HashMap::new(),
             dirty: false,
         };
-        cache.load_existing();
+        let _ = cache.try_load_existing();
         Some(cache)
     }
 
@@ -576,10 +576,6 @@ impl DiskCache {
             self.verified_commits.insert(oid, (deps.clone(), dig, legacy_gl));
             self.dirty = true;
         }
-    }
-
-    fn load_existing(&mut self) {
-        let _ = self.try_load_existing();
     }
 
     fn try_load_existing(&mut self) -> Option<()> {
