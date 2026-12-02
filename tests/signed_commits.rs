@@ -675,6 +675,127 @@ fn post_merge_with_disabled_reflog_does_not_rewrite_foreign_merge_commit() {
     assert!(pm.status.success());
     let after = String::from_utf8(run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
     assert_eq!(before, after, "post-merge must fail safe when reflog evidence of a local merge is absent");
+    assert!(
+        String::from_utf8_lossy(&pm.stderr).contains("skipped merge commit"),
+        "expected helpful stderr notice when reflog is disabled, got: {}",
+        String::from_utf8_lossy(&pm.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
+    let root = temp_dir("pgp-multi-and-sub224");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Build a valid OpenPGP v4 signature packet containing a 9000-byte hashed notation subpacket
+    // (two-octet subpacket length with first octet > 223: 9000 - 192 = 8808 => b0 = 192 + 34 = 226!)
+    // followed by a valid hashed Issuer Fingerprint (subpacket 33, v4 + 20 bytes).
+    let fpr_bytes = [0x42u8; 20];
+    let mut hashed = Vec::new();
+    // Subpacket 1: length = 9000 (type 20 = notation + 8999 zero bytes); b0 = 226 (in 224..=254!), b1 = 104
+    let sub1_len = 9000usize;
+    let enc = sub1_len - 192;
+    let b0 = u8::try_from(192 + (enc >> 8)).unwrap();
+    let b1 = u8::try_from(enc & 0xff).unwrap();
+    assert!((224..=254).contains(&b0));
+    hashed.push(b0);
+    hashed.push(b1);
+    hashed.push(20); // notation data subpacket type
+    hashed.resize(hashed.len() + (sub1_len - 1), 0);
+    // Subpacket 2: Issuer Fingerprint (len 22 = type 33 + version 4 + 20 bytes)
+    hashed.push(22);
+    hashed.push(33);
+    hashed.push(4);
+    hashed.extend_from_slice(&fpr_bytes);
+
+    let mut body = vec![4, 0, 1, 8]; // v4, sigtype 0, RSA, SHA-256
+    body.extend_from_slice(&u16::try_from(hashed.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&hashed);
+    body.extend_from_slice(&0u16.to_be_bytes()); // unhashed len 0
+    body.extend_from_slice(&[0, 0]); // hash left 16 bits
+
+    let mut pkt = vec![0xc2, 255]; // new-format tag 2, 5-octet length
+    pkt.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+    pkt.extend_from_slice(&body);
+
+    let b64 = base64_encode(&pkt);
+    let single_armor = format!("-----BEGIN PGP SIGNATURE-----\n\n{b64}\n=AAAA\n-----END PGP SIGNATURE-----");
+    let double_armor = format!("{single_armor}\n{single_armor}");
+
+    // Mock gpg script that prints VALIDSIG for single_armor and re-signs cleanly.
+    let mock_gpg = root.join("mock-gpg.sh");
+    let fpr_hex = "42".repeat(20);
+    let script = format!(
+        "#!/bin/sh\n\
+         for a in \"$@\"; do\n\
+           if [ \"$a\" = \"--verify\" ]; then\n\
+             echo \"[GNUPG:] VALIDSIG {fpr_hex} 2026-12-02 1796200000 0 4 0 1 8 00 {fpr_hex}\" >&2\n\
+             exit 0\n\
+           fi\n\
+         done\n\
+         echo \"[GNUPG:] SIG_CREATED D 1 8 00 1796200000 {fpr_hex}\" >&2\n\
+         cat <<'EOF'\n\
+         {single_armor}\n\
+         EOF\n"
+    );
+    fs::write(&mock_gpg, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "PGP Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "p@example.org"]);
+    run_git_ok(&repo_dir, &home, &["config", "gpg.format", "openpgp"]);
+    run_git_ok(&repo_dir, &home, &["config", "gpg.program", mock_gpg.to_str().unwrap()]);
+    run_git_ok(&repo_dir, &home, &["config", "user.signingkey", &fpr_hex]);
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "a.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "base"]);
+
+    let raw = String::from_utf8(run_git_ok(&repo_dir, &home, &["cat-file", "commit", "HEAD"]).stdout).unwrap();
+    let inject = |armor: &str| {
+        let mut hdr = String::from("gpgsig ");
+        for (i, line) in armor.lines().enumerate() {
+            if i > 0 {
+                hdr.push_str("\n ");
+            }
+            hdr.push_str(line);
+        }
+        raw.replacen("\n\n", &format!("\n{hdr}\n\n"), 1)
+    };
+
+    // 1. Single OpenPGP sig with subpacket length first-octet 226 (in 224..=254) MUST succeed!
+    let repo = git_bolt::git::GitRepo::open(Some(&repo_dir)).unwrap();
+    let single_oid = repo.hash_object_write(git_bolt::git::ObjKind::Commit, inject(&single_armor).as_bytes()).unwrap();
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &git_bolt::hex::to_hex(&single_oid)]);
+    let ok_hook = run_bolt(&repo_dir, &home, &["__hook-post-commit"]);
+    assert!(ok_hook.status.success(), "hook failed: {}", String::from_utf8_lossy(&ok_hook.stderr));
+    assert!(
+        String::from_utf8_lossy(&ok_hook.stderr).contains("re-signed)"),
+        "expected re-sign with subpacket len 226 to succeed, got: {}",
+        String::from_utf8_lossy(&ok_hook.stderr)
+    );
+
+    // 2. Concatenated multi-signature armor MUST be rejected (never collapse two signatures into one)!
+    let double_oid = repo.hash_object_write(git_bolt::git::ObjKind::Commit, inject(&double_armor).as_bytes()).unwrap();
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &git_bolt::hex::to_hex(&double_oid)]);
+    let dup_hook = run_bolt(&repo_dir, &home, &["__hook-post-commit"]);
+    assert!(dup_hook.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_hook.stderr).contains("trailing data after END marker"),
+        "expected multi-signature armor rejection, got: {}",
+        String::from_utf8_lossy(&dup_hook.stderr)
+    );
+    let head_after = String::from_utf8(run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+    assert_eq!(head_after, git_bolt::hex::to_hex(&double_oid), "multi-signature commit must be preserved untouched");
 
     let _ = fs::remove_dir_all(&root);
 }

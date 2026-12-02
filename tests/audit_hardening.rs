@@ -812,3 +812,102 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
+    use git_bolt::canonical::ContextKeys;
+    use git_bolt::chain::{add_blake3_headers_to_commit, inspect_commit_chain};
+    use git_bolt::git::GitRepo;
+    use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
+    use git_bolt::hooks::{RefTarget, RefUpdate, verify_ref_batch};
+
+    // 1. Descriptive hyphenated branch names with `blake3-` >= 40 chars are NOT pins!
+    assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-migrate-hashing-subsystem-to-new-streaming-api").unwrap(), None);
+    // Suffixed hex pins and unhyphenated >= 40-char non-hex tokens still fail closed.
+    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{}-rc1", "a".repeat(64))).is_err());
+    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{}", "z".repeat(40))).is_err());
+
+    // 2. Symbolic ref update under a `+blake3-<64-hex>` pinned refname MUST be rejected!
+    let root = temp_dir("audit-rc110");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "base.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "root"]);
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let pinned_ref = format!("refs/tags/v1+blake3-{}", "a".repeat(64));
+    let sym_err = verify_ref_batch(&mut repo, &[RefUpdate { refname: pinned_ref.clone(), target: RefTarget::Symbolic("refs/heads/main".to_owned()) }]);
+    assert!(sym_err.is_err(), "pinned ref targeting a symref must be rejected");
+    let tx_line = format!("{} ref:refs/heads/main {pinned_ref}\n", "0".repeat(40));
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .current_dir(&repo_dir)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["__hook-reference-transaction", "prepared"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(hook.stdin.as_mut().unwrap(), tx_line.as_bytes()).unwrap();
+    let hook_out = hook.wait_with_output().unwrap();
+    assert!(!hook_out.status.success(), "reference-transaction hook must reject pinned symref-only batch");
+
+    // 3. Plain merge parent with 1 shallow graft arm + 1 missing-blob sibling arm MUST fail in BOTH parent orders!
+    for graft_first in [true, false] {
+        let mdir = root.join(if graft_first { "merge-graft-first" } else { "merge-missing-first" });
+        fs::create_dir_all(&mdir).unwrap();
+        run_git(&mdir, &home, &["init", "-b", "main"]);
+        fs::write(mdir.join("r.txt"), "root\n").unwrap();
+        run_git(&mdir, &home, &["add", "r.txt"]);
+        run_git(&mdir, &home, &["commit", "-m", "root"]);
+
+        // Arm A (will become shallow graft): two commits deep so it has a parent when grafted
+        run_git(&mdir, &home, &["checkout", "-q", "-b", "arm-graft"]);
+        fs::write(mdir.join("g.txt"), "graft-arm\n").unwrap();
+        run_git(&mdir, &home, &["add", "g.txt"]);
+        run_git(&mdir, &home, &["commit", "-m", "graft commit"]);
+        let graft_sha = String::from_utf8(run_git(&mdir, &home, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+
+        // Arm B (sibling arm with unique blob we will delete!)
+        run_git(&mdir, &home, &["checkout", "-q", "main"]);
+        run_git(&mdir, &home, &["checkout", "-q", "-b", "arm-missing"]);
+        let unique_content = format!("missing-blob-content-{graft_first}\n");
+        fs::write(mdir.join("missing.txt"), &unique_content).unwrap();
+        run_git(&mdir, &home, &["add", "missing.txt"]);
+        run_git(&mdir, &home, &["commit", "-m", "sibling commit"]);
+        let blob_sha = String::from_utf8(run_git(&mdir, &home, &["rev-parse", "HEAD:missing.txt"]).stdout).unwrap().trim().to_owned();
+
+        // Merge in chosen parent order so plain merge M has parents (arm-graft, arm-missing) or vice versa.
+        if graft_first {
+            run_git(&mdir, &home, &["checkout", "-q", "arm-graft"]);
+            run_git(&mdir, &home, &["merge", "--no-ff", "-m", "plain merge", "arm-missing"]);
+        } else {
+            run_git(&mdir, &home, &["checkout", "-q", "arm-missing"]);
+            run_git(&mdir, &home, &["merge", "--no-ff", "-m", "plain merge", "arm-graft"]);
+        }
+
+        // Create a carrying commit on top of the plain merge.
+        fs::write(mdir.join("tip.txt"), "tip\n").unwrap();
+        run_git(&mdir, &home, &["add", "tip.txt"]);
+        run_git(&mdir, &home, &["commit", "-m", "carrying tip"]);
+        let mut mr = GitRepo::open(Some(&mdir)).unwrap();
+        let raw_tip = mr.rev_parse("HEAD").unwrap();
+        let carrying_tip = add_blake3_headers_to_commit(&mut mr, &raw_tip).unwrap();
+        run_git(&mdir, &home, &["update-ref", "HEAD", &to_hex(&carrying_tip)]);
+
+        // Now mark `arm-graft` as a `.git/shallow` graft AND delete the loose blob from `arm-missing`!
+        fs::write(mdir.join(".git/shallow"), format!("{graft_sha}\n")).unwrap();
+        let blob_path = mdir.join(".git/objects").join(&blob_sha[..2]).join(&blob_sha[2..]);
+        fs::remove_file(&blob_path).expect("remove loose sibling blob");
+
+        let mut mr2 = GitRepo::open(Some(&mdir)).unwrap();
+        let res = inspect_commit_chain(&mut mr2, &ContextKeys::new(), &carrying_tip, None, true, true);
+        assert!(res.is_err(), "graft_first={graft_first}: shallow graft on one merge arm MUST NOT mask missing blob on sibling arm (got {res:?})");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

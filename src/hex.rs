@@ -41,8 +41,10 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
 }
 
 /// Optional advanced feature: extract an immutable `+blake3-<64-hex>` commit digest pin from a ref name.
-/// Fails closed on any 64-char `blake3-` token with non-lowercase-hex chars, any token of
-/// length >= 40, all-hex tokens of length >= 8 and != 64, conflicting pins, or walk operators (`^`, `~`, `..`).
+/// Fails closed on any 64-char `blake3-` token with non-lowercase-hex chars, all-hex tokens of
+/// length >= 8 and != 64, non-hyphenated tokens of length >= 40, revspec walk suffixes on hex pins,
+/// conflicting pins, or walk operators (`^`, `~`, `..`) — while allowing descriptive hyphenated
+/// branch names like `blake3-migrate-hashing-subsystem-to-new-streaming-api`.
 pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>, String> {
     let mut found: Option<[u8; 32]> = None;
     for token in refname.split(['/', '.', '+']) {
@@ -50,8 +52,15 @@ pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>
             if payload.len() == BLAKE3_HEX_LEN {
                 let dig = decode_lower_hex::<32>(payload)?;
                 found = agree(found, Some(dig), |_, _| format!("conflicting blake3 digest pins in refname {refname:?}"))?;
-            } else if payload.len() >= 40 || (payload.len() >= 8 && payload.bytes().all(|b| b.is_ascii_hexdigit())) || payload.contains(['~', '^', '@', ':']) {
-                return Err(format!("malformed blake3 digest pin token {token:?}"));
+            } else {
+                let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
+                let looks_like_hex_pin = payload.len() >= 8 && payload.bytes().all(|b| b.is_ascii_hexdigit());
+                let looks_like_suffixed_pin =
+                    payload.contains(['~', '^', '@', ':', '-']) && first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit());
+                let looks_like_unhyphenated_digest = payload.len() >= 40 && !payload.contains('-');
+                if looks_like_hex_pin || looks_like_suffixed_pin || looks_like_unhyphenated_digest {
+                    return Err(format!("malformed blake3 digest pin token {token:?}"));
+                }
             }
         }
     }

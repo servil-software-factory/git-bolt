@@ -47,10 +47,10 @@ CONTROLS = [
         "    let want_dig = expected_digest.copied().or(pin_dig);",
     ),
     (
-        "ignore_cache_mac_check",
+        "ignore_cache_checksum_check",
         "src/cache.rs",
-        "if compute_cache_mac(body).as_slice() != stored_mac {",
-        "if false && compute_cache_mac(body).as_slice() != stored_mac {",
+        "if compute_cache_checksum(body).as_slice() != stored_checksum {",
+        "if false && compute_cache_checksum(body).as_slice() != stored_checksum {",
     ),
     (
         "skip_ssh_pubkey_match",
@@ -61,8 +61,8 @@ CONTROLS = [
     (
         "skip_gpg_like_signer_match",
         "src/sign.rs",
-        "if orig_fpr != new_fpr || orig_signer != new_signer {",
-        "if false && (orig_fpr != new_fpr || orig_signer != new_signer) {",
+        "if orig_fpr != new_fpr {",
+        "if false && orig_fpr != new_fpr {",
     ),
     (
         "skip_orig_ssh_sig_verify",

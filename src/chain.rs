@@ -482,6 +482,96 @@ fn open_contained_submodule(canon_work_tree: &Path, canon_modules: Option<&Path>
 /// for every gitlink entry whose real, symlink-free working-tree checkout contains a `.git` entry.
 /// Skips nonexistent or symlinked working-tree directories before descending and caps total
 /// visited nodes so shared-subtree DAGs cannot cause exponential path expansion.
+/// Memoized object-only check for whether `tree_oid` or any of its subtrees contains at
+/// least one `160000` gitlink entry. Lets `walk_checked_out_gitlinks` skip gitlink-free
+/// subtrees in O(tree objects) without touching disk or consuming the checkout scan budget.
+fn tree_has_gitlink(repo: &mut GitRepo, root_oid: &Oid, cache: Option<&DigestCache>, memo: &mut HashMap<Oid, bool>) -> Result<bool, ChainError> {
+    if let Some(&has) = memo.get(root_oid) {
+        return Ok(has);
+    }
+    if let Some(c) = cache
+        && let Some((gl, _)) = c.get_plain_tree_gitlinks(root_oid)
+    {
+        let has = gl > 0;
+        memo.insert(*root_oid, has);
+        return Ok(has);
+    }
+    struct Frame {
+        oid: Oid,
+        children: IntoIter<Oid>,
+        has: bool,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut active: HashSet<Oid> = HashSet::new();
+    let push_tree =
+        |repo: &mut GitRepo, oid: Oid, stack: &mut Vec<Frame>, active: &mut HashSet<Oid>, memo: &mut HashMap<Oid, bool>| -> Result<Option<bool>, ChainError> {
+            if let Some(&h) = memo.get(&oid) {
+                return Ok(Some(h));
+            }
+            if let Some(c) = cache
+                && let Some((gl, _)) = c.get_plain_tree_gitlinks(&oid)
+            {
+                let h = gl > 0;
+                memo.insert(oid, h);
+                return Ok(Some(h));
+            }
+            if stack.len() >= MAX_TREE_DEPTH || !active.insert(oid) {
+                return Err(ChainError::mismatch("git tree cycle or excessive depth"));
+            }
+            let (kind, raw) = repo.read_object(&oid).map_err(ChainError::store)?;
+            if kind != ObjKind::Tree {
+                return Err(ChainError::mismatch("expected tree while scanning gitlinks"));
+            }
+            let mut subtrees = Vec::new();
+            let mut has = false;
+            for e in parse_git_tree(&raw).map_err(ChainError::mismatch)? {
+                if e.is_gitlink {
+                    has = true;
+                } else if e.is_dir {
+                    subtrees.push(e.oid);
+                }
+            }
+            if has {
+                active.remove(&oid);
+                memo.insert(oid, true);
+                return Ok(Some(true));
+            }
+            stack.push(Frame { oid, children: subtrees.into_iter(), has: false });
+            Ok(None)
+        };
+    if let Some(h) = push_tree(repo, *root_oid, &mut stack, &mut active, memo)? {
+        return Ok(h);
+    }
+    while let Some(top) = stack.last_mut() {
+        if top.has {
+            let done = stack.pop().unwrap();
+            active.remove(&done.oid);
+            memo.insert(done.oid, true);
+            if let Some(parent) = stack.last_mut() {
+                parent.has = true;
+            }
+            continue;
+        }
+        if let Some(child) = top.children.next() {
+            if let Some(true) = push_tree(repo, child, &mut stack, &mut active, memo)?
+                && let Some(parent) = stack.last_mut()
+            {
+                parent.has = true;
+            }
+        } else {
+            let done = stack.pop().unwrap();
+            active.remove(&done.oid);
+            memo.insert(done.oid, done.has);
+            if done.has
+                && let Some(parent) = stack.last_mut()
+            {
+                parent.has = true;
+            }
+        }
+    }
+    Ok(memo.get(root_oid).copied().unwrap_or(false))
+}
+
 fn walk_checked_out_gitlinks<F>(repo: &mut GitRepo, root_tree: &Oid, cache: Option<&DigestCache>, mut visit: F) -> Result<(), ChainError>
 where
     F: FnMut(Oid, &Path, Option<&Path>, &Path) -> Result<(), ChainError>,
@@ -492,6 +582,10 @@ where
     let Ok(canon_wt) = std::fs::canonicalize(&work_tree) else {
         return Ok(());
     };
+    let mut has_gl_memo: HashMap<Oid, bool> = HashMap::new();
+    if !tree_has_gitlink(repo, root_tree, cache, &mut has_gl_memo)? {
+        return Ok(());
+    }
     let canon_modules = std::fs::canonicalize(repo.common_dir.join("modules")).ok();
     let mut stack: Vec<(Oid, PathBuf, usize)> = vec![(*root_tree, canon_wt.clone(), 0)];
     let mut seen: HashSet<(Oid, PathBuf)> = HashSet::new();
@@ -500,14 +594,12 @@ where
         if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
             continue;
         }
+        if !tree_has_gitlink(repo, &tree_oid, cache, &mut has_gl_memo)? {
+            continue;
+        }
         visited_nodes += 1;
         if visited_nodes > MAX_CHECKOUT_SCAN_NODES {
             return Err(ChainError::malformed("checked-out submodule scan exceeded node budget"));
-        }
-        if let Some(c) = cache
-            && let Some((0, _)) = c.get_plain_tree_gitlinks(&tree_oid)
-        {
-            continue;
         }
         let (kind, raw) = repo.read_object(&tree_oid).map_err(ChainError::store)?;
         if kind != ObjKind::Tree {
@@ -519,7 +611,7 @@ where
             };
             let child_path = dir_path.join(name_str);
             if e.is_dir {
-                if std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
+                if tree_has_gitlink(repo, &e.oid, cache, &mut has_gl_memo)? && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
                     stack.push((e.oid, child_path, depth + 1));
                 }
             } else if e.is_gitlink && std::fs::symlink_metadata(child_path.join(".git")).is_ok() {
@@ -630,7 +722,9 @@ fn walk_tree(
         return Err(ChainError::mismatch(format!("expected tree for {}, got {}", to_hex(root_oid), kind.as_str())));
     }
     let entries = parse_git_tree(&raw).map_err(ChainError::mismatch)?;
-    validate_raw_tree_entries(&entries).map_err(ChainError::mismatch)?;
+    if need_digest {
+        validate_raw_tree_entries(&entries).map_err(ChainError::mismatch)?;
+    }
     let root_deps = if need_digest && use_plain_cache { pack_deps_for_object(cache.disk.as_ref(), root_oid) } else { None };
     let mut stack =
         vec![Frame { oid: *root_oid, entries: entries.into_iter(), canon: Vec::new(), max_child_height: 0, legacy_gl: 0, asserted_gl: 0, deps: root_deps }];
@@ -684,7 +778,9 @@ fn walk_tree(
                         return Err(ChainError::mismatch(format!("expected subtree for {}, got {}", to_hex(&e.oid), ck.as_str())));
                     }
                     let centries = parse_git_tree(&craw).map_err(ChainError::mismatch)?;
-                    validate_raw_tree_entries(&centries).map_err(ChainError::mismatch)?;
+                    if need_digest {
+                        validate_raw_tree_entries(&centries).map_err(ChainError::mismatch)?;
+                    }
                     let cdeps = if need_digest && use_plain_cache { pack_deps_for_object(cache.disk.as_ref(), &e.oid) } else { None };
                     if need_digest {
                         top.canon.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target: CanonicalTreeTarget::Tree([0u8; 32]) });
@@ -765,11 +861,16 @@ fn compute_commit_digest_with_deps(
 
     let mut stack: Vec<(Oid, Option<ParsedCommit>)> = vec![(*root_oid, None)];
     let mut active: HashSet<Oid> = HashSet::new();
+    let mut shallow_blocked: HashSet<Oid> = HashSet::new();
+    let mut first_shallow_graft: Option<Oid> = None;
 
     while let Some((oid, parsed_opt)) = stack.pop() {
         let parsed = match parsed_opt {
             Some(p) => p,
             None => {
+                if shallow_blocked.contains(&oid) || staged.as_deref().is_some_and(|m| m.contains_key(&oid)) || cache.get_commit(&oid).is_some() {
+                    continue;
+                }
                 if !active.insert(oid) {
                     return Err(ChainError::mismatch(format!("commit graph cycle at {}", to_hex(&oid))));
                 }
@@ -790,16 +891,26 @@ fn compute_commit_digest_with_deps(
                     }
                     continue;
                 }
-                // Audit I1: Always verify this plain commit's tree/blobs BEFORE checking shallow
-                // truncation or descending into parents so a missing blob/tree is never masked by
-                // a downstream `.git/shallow` graft.
+                // Audit I1 + RC-2: Always verify this plain commit's tree/blobs BEFORE checking
+                // shallow truncation, and if it IS a `.git/shallow` graft, mark it shallow-blocked
+                // instead of early-returning so every sibling merge arm above declared grafts is
+                // still fully verified (never masking a missing blob on another arm!).
                 let empty_gl = GitlinkMap::new();
                 let _ = compute_tree_digest_with_coverage(repo, ctx, &p.tree, &empty_gl, cache)?;
                 if repo.shallow.contains(&oid) && !p.parents.is_empty() {
-                    return Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", to_hex(&oid))));
+                    active.remove(&oid);
+                    shallow_blocked.insert(oid);
+                    if first_shallow_graft.is_none() {
+                        first_shallow_graft = Some(oid);
+                    }
+                    continue;
                 }
-                let missing_parents: Vec<Oid> =
-                    p.parents.iter().copied().filter(|pid| staged.as_deref().is_none_or(|m| !m.contains_key(pid)) && cache.get_commit(pid).is_none()).collect();
+                let missing_parents: Vec<Oid> = p
+                    .parents
+                    .iter()
+                    .copied()
+                    .filter(|pid| !shallow_blocked.contains(pid) && staged.as_deref().is_none_or(|m| !m.contains_key(pid)) && cache.get_commit(pid).is_none())
+                    .collect();
                 if !missing_parents.is_empty() {
                     stack.push((oid, Some(p)));
                     for pid in missing_parents.into_iter().rev() {
@@ -811,6 +922,10 @@ fn compute_commit_digest_with_deps(
             }
         };
         active.remove(&oid);
+        if parsed.parents.iter().any(|pid| shallow_blocked.contains(pid)) {
+            shallow_blocked.insert(oid);
+            continue;
+        }
         let empty_gl = GitlinkMap::new();
         let (tree_dig, _, tree_deps) = compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, &empty_gl, cache)?;
         let mut deps = merge_pack_deps(pack_deps_for_object(cache.disk.as_ref(), &oid), tree_deps.as_ref());
@@ -831,6 +946,10 @@ fn compute_commit_digest_with_deps(
         } else {
             cache.put_commit_digest(oid, dig, deps);
         }
+    }
+
+    if let Some(graft) = first_shallow_graft {
+        return Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", to_hex(&graft))));
     }
 
     staged

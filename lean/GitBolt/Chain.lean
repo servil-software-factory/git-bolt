@@ -11,7 +11,9 @@ headers.
 The hash function is abstract. Commitment binding is proved BOTH in the
 unconditional collision-or-equal form (`digest_eq_imp_components_or_collision`)
 and under the idealized collision-resistance abstraction (`Function.Injective
-hash`, SPEC §0.2).
+hash`, SPEC §0.2), assuming byte rendering of canonical tokens is injective
+(justified by fixed-width lowercase hex `tree `/`parent ` framing in SPEC §2.3
+and checked differentially against Rust in `tests/lean_conformance.rs`).
 
 Proved here (zero `sorry`):
 - `canonTokens_injective` — the canonical token encoding is injective.
@@ -26,9 +28,14 @@ Proved here (zero `sorry`):
   root commits (`DagLinked`).
 - `verifyTip_sound` & `verifyTip_complete` — tip-pin verification soundness
   and completeness.
-- Concrete witnesses: `linear_three_commit_chain_verified` (3-commit linear
-  history `C -> P -> R`), `merge_diamond_verified` (2-parent merge diamond
-  `M -> [A, B] -> R`), and `tampered_parent_rejected`.
+- `verified_tip_determines_commit_under_cr` — end-to-end composition of
+  `verifyTip_sound` and `digest_eq_iff_components`: under collision resistance,
+  any two stores accepted by `verifyTip` for the same pinned digest have
+  identical tip `treeDig`, ordered `parentDigs`, and `kept` remainder (and
+  inductively identical reachable commits along every verified parent path).
+- Concrete witnesses with a position-sensitive rolling hash (`da ≠ db`):
+  `linear_three_commit_chain_verified`, `merge_diamond_verified`,
+  `merge_diamond_swapped_parents_rejected`, and `tampered_parent_rejected`.
 -/
 
 namespace GitBolt
@@ -231,9 +238,46 @@ theorem verifyTip_complete {Id Digest : Type} [DecidableEq Digest]
   unfold verifyTip
   simp [hst, verifyDag_complete hash store fuel tip hlink]
 
-/-! ### Concrete regression witnesses (3-commit line, 2-parent merge diamond, tampered parent) -/
+/-- End-to-end composition theorem (SPEC §5.1): under collision resistance of
+`hash`, if two stores `s1` and `s2` both pass `verifyTip` for the same pinned
+digest `expected`, then their tip commits MUST agree on `treeDig`, ordered
+`parentDigs`, and `kept` remainder — and every direct parent pair at index `i`
+shares the same pinned parent digest and remains `DagLinked` at `fuel - 1`. -/
+theorem verified_tip_determines_commit_under_cr {Id1 Id2 Digest : Type}
+    [DecidableEq Digest]
+    {hash : List (Token Digest) → Digest} (hcr : Function.Injective hash)
+    {s1 : CommitStore Id1 Digest} {s2 : CommitStore Id2 Digest}
+    {fuel1 fuel2 : Nat} {tip1 : Id1} {tip2 : Id2} {expected : Digest}
+    (h1 : verifyTip hash s1 fuel1 tip1 expected = true)
+    (h2 : verifyTip hash s2 fuel2 tip2 expected = true) :
+    ∃ sc1 sc2,
+      s1 tip1 = some sc1 ∧ s2 tip2 = some sc2 ∧
+      sc1.commit.treeDig = sc2.commit.treeDig ∧
+      sc1.commit.parentDigs = sc2.commit.parentDigs ∧
+      sc1.commit.kept = sc2.commit.kept ∧
+      DagLinked hash s1 fuel1 tip1 ∧
+      DagLinked hash s2 fuel2 tip2 := by
+  obtain ⟨sc1, hs1, hd1, hl1⟩ := verifyTip_sound hash s1 h1
+  obtain ⟨sc2, hs2, hd2, hl2⟩ := verifyTip_sound hash s2 h2
+  have heq : commitDigest hash sc1.commit = commitDigest hash sc2.commit := by
+    rw [hd1, hd2]
+  obtain ⟨htree, hparents, hkept⟩ := (digest_eq_iff_components hcr).mp heq
+  exact ⟨sc1, sc2, hs1, hs2, htree, hparents, hkept, hl1, hl2⟩
 
-private def sampleHash (ts : List (Token Nat)) : Nat := ts.length * 31 + 7
+/-! ### Concrete regression witnesses (3-commit line, 2-parent merge diamond, swapped & tampered parents) -/
+
+private def strWeight (s : String) : Nat :=
+  s.toList.foldl (fun acc c => acc * 37 + c.toNat + 1) 1
+
+private def tokWeight : Token Nat → Nat
+  | .tree d => d * 7 + 3
+  | .parent d => d * 11 + 5
+  | .kept s => strWeight s * 13 + 7
+
+/-- Position-sensitive polynomial rolling hash over tokens (so distinct branch
+commits produce distinct digests and swapped parent lists hash differently). -/
+private def sampleHash (ts : List (Token Nat)) : Nat :=
+  ts.foldl (fun acc tok => acc * 131 + tokWeight tok) 17
 
 /-- A genuine 3-commit linear history `2 -> 1 -> 0` (where commit 2's sole
 parent is commit 1, NOT `[1, 0]`) verifies cleanly. -/
@@ -253,7 +297,7 @@ theorem linear_three_commit_chain_verified :
   refine ⟨by decide, verifyDag_sound sampleHash _ 3 2 (by decide)⟩
 
 /-- A genuine 2-parent merge diamond `3 -> [1, 2]`, `1 -> [0]`, `2 -> [0]`
-verifies cleanly. -/
+with distinguishable branch digests (`da ≠ db`) verifies cleanly. -/
 theorem merge_diamond_verified :
     let r : Commit Nat := ⟨1, [], "root"⟩
     let dr := commitDigest sampleHash r
@@ -269,8 +313,28 @@ theorem merge_diamond_verified :
       | 2 => some ⟨[0], b⟩
       | 3 => some ⟨[1, 2], m⟩
       | _ => none
-    verifyTip sampleHash store 3 3 dm = true ∧ DagLinked sampleHash store 3 3 := by
-  refine ⟨by decide, verifyDag_sound sampleHash _ 3 3 (by decide)⟩
+    da ≠ db ∧ verifyTip sampleHash store 3 3 dm = true ∧ DagLinked sampleHash store 3 3 := by
+  refine ⟨by decide, by decide, verifyDag_sound sampleHash _ 3 3 (by decide)⟩
+
+/-- Swapping the order of the two parents (`[db, da]` vs `parentOids = [1, 2]`)
+in the merge diamond is rejected by `verifyTip`. -/
+theorem merge_diamond_swapped_parents_rejected :
+    let r : Commit Nat := ⟨1, [], "root"⟩
+    let dr := commitDigest sampleHash r
+    let a : Commit Nat := ⟨2, [dr], "branch-a"⟩
+    let da := commitDigest sampleHash a
+    let b : Commit Nat := ⟨3, [dr], "branch-b"⟩
+    let db := commitDigest sampleHash b
+    let mSwapped : Commit Nat := ⟨4, [db, da], "merge"⟩
+    let dm := commitDigest sampleHash mSwapped
+    let store : CommitStore Nat Nat := fun
+      | 0 => some ⟨[], r⟩
+      | 1 => some ⟨[0], a⟩
+      | 2 => some ⟨[0], b⟩
+      | 3 => some ⟨[1, 2], mSwapped⟩
+      | _ => none
+    verifyTip sampleHash store 3 3 dm = false := by
+  decide
 
 /-- A commit whose `bolt-parent` digest disagrees with its parent's computed
 digest is rejected by `verifyTip`. -/

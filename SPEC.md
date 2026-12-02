@@ -186,8 +186,8 @@ To parse an optional commit pin from a ref name:
 1. Split the ref name on `'/'` into path segments, and split each segment on `'.'` or `'+'` into tokens.
 2. For any token starting with `"blake3-"`, let `payload` be the remainder:
    - If `payload` is exactly 64 ASCII hex characters, decode it strictly as lowercase hex (rejecting uppercase). If multiple pins appear in the same ref name and disagree, reject.
-   - Otherwise, if `payload` has length `>= 40` (chosen to catch truncated or mistyped SHA-1/SHA-256/BLAKE3 hashes while allowing short human labels like `blake3-v2`), or has length `>= 8` consisting exclusively of ASCII hex digits, or contains any of `'~'`, `'^'`, `'@'`, `':'`, reject as a malformed pin.
-3. If a valid pin was found and the ref string contains `'^'`, `'~'`, or `".."`, reject as an ambiguous revision walk.
+   - Otherwise, reject as a malformed pin if `payload` has length `>= 8` consisting exclusively of ASCII hex digits, OR begins with `>= 8` ASCII hex digits followed by `'-'`, `'~'`, `'^'`, `'@'`, or `':'`, OR has length `>= 40` with no `'-'` separator (catching truncated/mistyped hashes while allowing descriptive hyphenated branch names such as `blake3-migrate-hashing-subsystem-to-new-streaming-api`).
+3. If a valid pin was found and the ref string contains `'^'`, `'~'`, or `".."`, reject as an ambiguous revision walk. Digest-pinned refs MUST be direct refs (symbolic targets under a pinned refname are rejected).
 
 When enforced on an annotated tag ref (such as `refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's `b3_commit` ID.
 

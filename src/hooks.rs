@@ -232,6 +232,13 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     // reflogs cannot fail open and rewrite (or re-sign) a fast-forwarded foreign merge commit.
     let reflog_subj = String::from_utf8_lossy(&reflog.stdout);
     if !reflog.status.success() || !reflog_subj.contains(": Merge made by ") {
+        if reflog.status.success() && reflog_subj.trim().is_empty() {
+            let on_remote = repo.run_output(["for-each-ref", "--contains", &to_hex(&head_oid), "refs/remotes/"])?;
+            if !(on_remote.status.success() && !on_remote.stdout.is_empty()) {
+                let sha1_hex = to_hex(&head_oid);
+                eprintln!("git-bolt: skipped merge commit {} (reflog unavailable; enable core.logAllRefUpdates to stamp merges automatically)", &sha1_hex[..7]);
+            }
+        }
         return Ok(());
     }
     let on_remote = repo.run_output(["for-each-ref", "--contains", &to_hex(&head_oid), "refs/remotes/"])?;
@@ -371,7 +378,13 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
 
     for u in updates {
         let new_oid = match &u.target {
-            RefTarget::Delete | RefTarget::Symbolic(_) => continue,
+            RefTarget::Delete => continue,
+            RefTarget::Symbolic(_) => {
+                if extract_blake3_pin_from_refname(&u.refname)?.is_some() {
+                    return Err(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname)));
+                }
+                continue;
+            }
             RefTarget::Object(oid) => *oid,
         };
         let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, missing_policy, true, &mut session)?;
@@ -435,7 +448,10 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
     let updates = parse_ref_transaction_lines(&stdin_bytes)?;
-    if !updates.iter().any(|u| matches!(u.target, RefTarget::Object(_))) {
+    let needs_repo = updates
+        .iter()
+        .any(|u| matches!(u.target, RefTarget::Object(_)) || (matches!(u.target, RefTarget::Symbolic(_)) && u.refname.contains(crate::hex::BLAKE3_PREFIX)));
+    if !needs_repo {
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
@@ -586,10 +602,15 @@ pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
 pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result<String, String> {
     let mut refs = repo.for_each_ref(None)?;
     let sym = repo.run_output(["symbolic-ref", "-q", "HEAD"])?;
-    if sym.status.code() == Some(1)
-        && let Ok(head_oid) = repo.rev_parse("HEAD")
-    {
-        refs.push(("HEAD".to_owned(), head_oid));
+    match sym.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            let head_oid = repo.rev_parse("HEAD")?;
+            refs.push(("HEAD".to_owned(), head_oid));
+        }
+        _ => {
+            return Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&sym.stderr).trim()));
+        }
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;

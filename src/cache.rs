@@ -545,8 +545,8 @@ impl DiskCache {
             return None;
         }
         let body = &bytes[..bytes.len() - 32];
-        let stored_mac = &bytes[bytes.len() - 32..];
-        if compute_cache_mac(body).as_slice() != stored_mac {
+        let stored_checksum = &bytes[bytes.len() - 32..];
+        if compute_cache_checksum(body).as_slice() != stored_checksum {
             return None;
         }
 
@@ -670,8 +670,8 @@ impl DiskCache {
             return;
         }
 
-        let mac = compute_cache_mac(&out);
-        out.extend_from_slice(&mac);
+        let checksum = compute_cache_checksum(&out);
+        out.extend_from_slice(&checksum);
 
         if out.len() > MAX_CACHE_FILE_BYTES {
             return;
@@ -724,7 +724,7 @@ fn write_section<V>(out: &mut Vec<u8>, map: &HashMap<Oid, V>, limit: usize, mut 
     true
 }
 
-fn compute_cache_mac(body: &[u8]) -> B3Digest {
+fn compute_cache_checksum(body: &[u8]) -> B3Digest {
     initialize();
     let key = context_key(CTX_LOCAL_CACHE);
     *convenience::hash_with(Mode::DeriveKeyWith(&key), body).as_bytes()

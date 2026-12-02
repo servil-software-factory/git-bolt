@@ -417,19 +417,30 @@ fn verify_gpg_like_sig(program: &str, tmp_dir: &Path, label: &str, payload: &[u8
     if !out.status.success() {
         return Err(format!("{program} --verify ({label}) failed: {}", stderr.trim()));
     }
-    let fpr = stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("[GNUPG:] VALIDSIG ").and_then(|rest| rest.split_whitespace().next()))
-        .ok_or_else(|| format!("{program} --verify ({label}) did not emit [GNUPG:] VALIDSIG"))?;
-    Ok(fpr.to_ascii_uppercase())
+    let mut valid_fpr: Option<String> = None;
+    for line in stderr.lines() {
+        if let Some(status) = line.strip_prefix("[GNUPG:] ") {
+            if let Some(rest) = status.strip_prefix("VALIDSIG ") {
+                let fpr = rest.split_whitespace().next().ok_or_else(|| format!("{program} --verify ({label}) emitted malformed VALIDSIG"))?;
+                if valid_fpr.is_some() {
+                    return Err(format!("{program} --verify ({label}) reported multiple signatures; refusing to collapse multi-signature block"));
+                }
+                valid_fpr = Some(fpr.to_ascii_uppercase());
+            } else if matches!(status.split_whitespace().next(), Some("BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG")) {
+                return Err(format!("{program} --verify ({label}) reported rejected signature status: {status}"));
+            }
+        }
+    }
+    valid_fpr.ok_or_else(|| format!("{program} --verify ({label}) did not emit [GNUPG:] VALIDSIG"))
 }
 
 fn sign_gpg_like(repo: &GitRepo, stripped: &StrippedSig, unsigned: &[u8]) -> Result<String, String> {
     let format = stripped.format;
-    let orig_signer = extract_gpg_like_signer_id(format, &stripped.orig_armor)?;
+    // Validate single-block / single-packet wire structure (and bounded ASN.1 depth for X.509).
+    let _orig_signer = extract_gpg_like_signer_id(format, &stripped.orig_armor)?;
     let program = match format {
         SigFormat::OpenPgp => cfg_nonempty(repo, "gpg.openpgp.program")?.or(cfg_nonempty(repo, "gpg.program")?).unwrap_or_else(|| "gpg".to_owned()),
-        SigFormat::X509 => cfg_nonempty(repo, "gpg.x509.program")?.unwrap_or_else(|| "gpgsm".to_owned()),
+        SigFormat::X509 => cfg_nonempty(repo, "gpg.x509.program")?.or(cfg_nonempty(repo, "gpgsm.program")?).unwrap_or_else(|| "gpgsm".to_owned()),
         SigFormat::Ssh => return Err("internal error: ssh passed to sign_gpg_like".into()),
     };
     let key = match cfg_nonempty(repo, "user.signingkey")? {
@@ -468,8 +479,8 @@ fn sign_gpg_like(repo: &GitRepo, stripped: &StrippedSig, unsigned: &[u8]) -> Res
             return Err(format!("unexpected {} signature armor output", format.as_str()));
         }
         let new_fpr = verify_gpg_like_sig(&program, &tmp_dir, "new", unsigned, &norm)?;
-        let new_signer = extract_gpg_like_signer_id(format, &norm)?;
-        if orig_fpr != new_fpr || orig_signer != new_signer {
+        let _new_signer = extract_gpg_like_signer_id(format, &norm)?;
+        if orig_fpr != new_fpr {
             return Err(format!("configured {} signing key differs from the key that signed the commit", format.as_str()));
         }
         Ok(norm)
@@ -493,6 +504,12 @@ fn dearmor(armor: &str, labels: &[&str], pgp_headers: bool, kind: &str) -> Resul
     let mut in_body = !pgp_headers;
     let mut saw_end = false;
     for line in norm.lines() {
+        if saw_end {
+            if !line.trim().is_empty() {
+                return Err(format!("{kind} signature armor contains trailing data after END marker"));
+            }
+            continue;
+        }
         if !saw_begin {
             if labels.iter().any(|l| line == format!("-----BEGIN {l}-----")) {
                 saw_begin = true;
@@ -501,7 +518,7 @@ fn dearmor(armor: &str, labels: &[&str], pgp_headers: bool, kind: &str) -> Resul
         }
         if labels.iter().any(|l| line == format!("-----END {l}-----")) {
             saw_end = true;
-            break;
+            continue;
         }
         if !in_body {
             if line.is_empty() {
@@ -651,13 +668,14 @@ fn scan_openpgp_subpackets(mut area: &[u8], fp: &mut Option<Vec<u8>>, key_id: &m
     while !area.is_empty() {
         let (len, hdr): (usize, usize) = match area[0] {
             0..=191 => (usize::from(area[0]), 1),
-            192..=223 => {
+            // RFC 4880 §5.2.3.1 / RFC 9580 §5.2.3.7: signature subpacket two-octet
+            // lengths cover first octets 192..=254 (unlike packet-body partial lengths).
+            192..=254 => {
                 if area.len() < 2 {
                     return Err("truncated OpenPGP subpacket length".into());
                 }
                 (((usize::from(area[0]) - 192) << 8) + usize::from(area[1]) + 192, 2)
             }
-            224..=254 => return Err("invalid OpenPGP subpacket length octet".into()),
             255 => {
                 if area.len() < 5 {
                     return Err("truncated OpenPGP subpacket length".into());
