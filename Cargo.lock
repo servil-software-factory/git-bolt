@@ -19,7 +19,7 @@ checksum = "3360fcf56b8c8707d84d4e52f68f1058a047ba82ddadc2b00290de4febc5b370"
 
 [[package]]
 name = "git-bolt"
-version = "1.1.0+532ec3944b8898349c7679cbe1d1f46b32d3e4a0"
+version = "1.1.0+dev"
 dependencies = [
  "blake3-servil-core",
 ]

@@ -1,6 +1,6 @@
 [package]
 name = "git-bolt"
-version = "1.1.0+532ec3944b8898349c7679cbe1d1f46b32d3e4a0"
+version = "1.1.0+dev"
 edition = "2024"
 description = "git-bolt: transparent BLAKE3 integrity overlay for Git"
 repository = "https://github.com/servil-software-factory/git-bolt"
