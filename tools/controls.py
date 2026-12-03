@@ -100,6 +100,12 @@ CONTROLS = [
         "if st.tree_claim.is_some() {",
         "if false && st.tree_claim.is_some() {",
     ),
+    (
+        "ignore_git_dir_in_ref_tx",
+        "src/hooks.rs",
+        "Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),",
+        "Some(_) => GitRepo::open(None),",
+    ),
 ]
 
 
@@ -138,6 +144,20 @@ def main():
             if res.returncode != 100 or "failed" not in (res.stdout + res.stderr):
                 print(f"FAIL: planted fault {name} exited {res.returncode} (expected 100):\n{res.stdout}\n{res.stderr}", file=sys.stderr)
                 return 1
+            if name == "ignore_git_dir_in_ref_tx":
+                exe_name = "git-bolt.exe" if os.name == "nt" else "git-bolt"
+                mut_bin = os.path.join(target_dir, "debug", exe_name)
+                if not os.path.isfile(mut_bin):
+                    print(f"FAIL: mutated binary missing at {mut_bin}", file=sys.stderr)
+                    return 1
+                smoke = subprocess.run([sys.executable, os.path.join(work, "tools", "smoke_user_env.py"), "--bin", mut_bin], cwd=work, env=env, capture_output=True, text=True)
+                smoke_out = smoke.stdout + smoke.stderr
+                if smoke.returncode == 0:
+                    print("FAIL: clean-$HOME smoke suite did NOT catch planted fault ignore_git_dir_in_ref_tx!", file=sys.stderr)
+                    return 1
+                if "[1/11] global enable + SHA-1 commits: OK" not in smoke_out or "reference-transaction hook" not in smoke_out or "clone-from-non-repo" not in smoke_out:
+                    print(f"FAIL: smoke suite failed for an unrelated reason on ignore_git_dir_in_ref_tx:\n{smoke_out}", file=sys.stderr)
+                    return 1
             caught += 1
             print(f"  CAUGHT ({caught}/{len(CONTROLS)}): {name}")
 
