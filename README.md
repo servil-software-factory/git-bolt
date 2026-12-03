@@ -1,10 +1,12 @@
 # git-bolt
 
-SHA-1 is broken. In 2017, researchers published two different PDFs with the same SHA-1 hash, and later work made chosen-prefix collisions practical. Git still names every commit with SHA-1.
+SHA-1 is broken. In 2017, researchers published two different PDFs with the same SHA-1 hash, and later work made chosen-prefix collisions practical. Many Git repositories still name every commit with SHA-1.
 
-Git leans on a detector for known collision techniques. SHA-256 repositories exist, but GitHub won't host them.
+Git's native SHA-256 format is now supported on GitHub, while existing SHA-1 repositories continue relying on SHA1DC's collision-technique detector until they are converted.
 
-**git-bolt** is a set of native Git hooks that fit your workflow and stamp every commit you create with a 256-bit BLAKE3 commitment over its full tree and prior history.
+**git-bolt** is an additional, backwards-compatible strengthening alongside Git's SHA-256 support: a set of native Git hooks that fit your workflow and stamp every commit you create—in both SHA-1 and native SHA-256 repositories—with a 256-bit BLAKE3 commitment over its full tree and prior history.
+
+**Our recommendation:** install `git-bolt` right now—it is fast, easy, and backwards-compatible with every tool and collaborator you already work with. Then upgrade your repositories to Git's native SHA-256 format when you can. Upgrading to SHA-256 is a larger transition because rewriting object IDs can disrupt tools or collaborators that interoperate with your repository. Whether you upgrade right away or later, `git-bolt` works the same way before, during, and after the transition, so install `git-bolt` now and upgrade to SHA-256 too whenever you can.
 
 - **Works automatically across BOTH SHA-1 and native SHA-256 Git repos.** Install `git-bolt`, run `git bolt enable` once, and keep typing plain `git` in every SHA-1 *and* SHA-256 (`git init --object-format=sha256`) repo on your machine — zero per-repo setup, existing GitHub/CI/tools unchanged.
 - **Same canonical BLAKE3 commit ID across SHA-1 → SHA-256 migration.** Converting a repository from SHA-1 to SHA-256 (`git fast-export --all | git fast-import`) preserves the exact same 64-hex canonical BLAKE3 commit ID (for trees without unasserted submodules), and new SHA-256 commits continue anchoring prior history by that identical ID.
@@ -122,7 +124,7 @@ Read these limits before using git-bolt:
 ## Documentation
 
 - [ADVANCED.md](ADVANCED.md) — optional stronger patterns: `bolt.missing` enforcement, digest-bound (`+blake3-`) and signet-bound (`.blincs-`) identifiers, manual checks, and moving to a pure-BLAKE3 store.
-- [DESIGN.md](DESIGN.md) — problem statement, why transparent adoption matters, why BLAKE3 instead of Git's SHA-256 mode, and the SHA-1-free canonical object model.
+- [DESIGN.md](DESIGN.md) — problem statement, why transparent adoption matters, how BLAKE3 strengthens Git alongside Git's SHA-256 support, and the SHA-1-free canonical object model.
 - [SPEC.md](SPEC.md) — normative byte formats, context strings, commit headers, verification rules, and what a Git Bolt commitment binds (and reliance boundaries).
 - [SECURITY.md](SECURITY.md) — threat model, what git-bolt stops, what it does not stop, and vulnerability reporting.
 - [QUALITY.md](QUALITY.md) — dependencies, compiler and script checks, causal testing, planted-fault controls, and what is not yet done.

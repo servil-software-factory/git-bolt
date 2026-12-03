@@ -44,16 +44,14 @@ The experimental pure-BLAKE3 storage prototype and its benchmarks live in a sepa
 
 One exception exists for submodules: if a submodule is not checked out locally at commit time (or if its local commit chain fails verification), its tree entry embeds its 20-byte legacy SHA-1 commit ID with a distinct tag byte (`0x01` instead of `0x02`). A SHA-1 collision inside an unmigrated submodule is therefore not detected.
 
-## Why BLAKE3, and why not Git's SHA-256 mode?
+## How git-bolt strengthens Git alongside SHA-256 mode
 
-Git already ships an `objectFormat = sha256` repository format and an interoperability design for translating between SHA-1 and SHA-256 repositories. Why build an overlay using BLAKE3 instead?
+Git ships an `objectFormat = sha256` repository format (now hosted on GitHub as well) alongside an interoperability design for translating between SHA-1 and SHA-256 repositories. `git-bolt` is designed as an additional, backwards-compatible strengthening alongside Git's SHA-256 support:
 
-Two reasons:
+1. **Install today, convert to SHA-256 when you can.** Installing `git-bolt` is fast, easy, and backwards-compatible with every tool and collaborator you already work with. Upgrading an existing SHA-1 (`SHA1DC`) repository to SHA-256 is a larger transition because rewriting object IDs can disrupt tools, forks, tags, submodules, or collaborators that interoperate with the repository. Whether you convert right away or later, `git-bolt` works the same way before, during, and after the transition—preserving the exact same 64-hex canonical BLAKE3 commit ID across a SHA-1 → SHA-256 conversion while continuing to anchor history in SHA-256.
+2. **Cryptographic diversity, hash speed, and clean domain separation.** Even on a native SHA-256 repository, `git-bolt` adds an independent 256-bit BLAKE3 commitment over the canonical object graph alongside SHA-256. BLAKE3 hashes several times faster than SHA-256 and SHA1DC on a single core (and scales cleanly across cores in a pure-BLAKE3 store) while providing native `derive_key` context separation for blobs, trees, and commits without ad hoc prefixes.
 
-1. **No waiting for host support.** Git's SHA-256 repositories cannot push to or pull from ordinary SHA-1 remotes (including GitHub) without bidirectional translation on both sides, which major forges have still not deployed years after the format shipped. `git-bolt` works on ordinary GitHub repositories today with stock `git`.
-2. **Hash speed and clean domain separation.** BLAKE3 hashes several times faster than SHA-256 and SHA1DC on a single core (and scales cleanly across cores in a pure-BLAKE3 store) while providing native `derive_key` context separation for blobs, trees, and commits without ad hoc prefixes.
-
-The trade-off is equally clear: `git-bolt` is an overlay, not an upstream Git format. Stock Git continues hashing objects with SHA1DC underneath, verification runs only on machines where `git-bolt` is installed, and locally signed commits (`gpgsig`) require re-signing in `post-commit` (`bolt.resign = true` by default) to carry `bolt-*` headers without invalidating their signatures.
+The trade-off is equally clear: `git-bolt` is an additive overlay alongside Git's object format. Stock Git continues hashing objects with SHA1DC (or SHA-256) underneath, verification runs on machines where `git-bolt` is installed, and locally signed commits (`gpgsig` / `gpgsig-sha256`) require re-signing in `post-commit` (`bolt.resign = true` by default) to carry `bolt-*` headers while keeping their signatures valid.
 
 ## Compatibility constraints
 
@@ -71,6 +69,6 @@ Recorded at the 1.0 design freeze. Changing any of these after 1.0 requires a ne
 3. **Gitlink matching (C4).** Every `bolt-gitlink` header must match a gitlink entry in the commit's *root* tree; the check runs once, after the root tree is fully walked (never at intermediate subtrees). Unmatched headers are `Malformed`. Canonical tree entries keep the `0x01` (legacy SHA-1) vs `0x02` (asserted BLAKE3) tag distinction.
 4. **Shallow semantics (I1).** `.git/shallow` grafts bound only the ancestry of plain tips verified without an expected digest; a graft never swallows a missing blob/tree/object, and `--no-shallow` refuses shallow histories outright.
 5. **`bolt.missing` default.** Default is `ignore` (transparent adoption: plain commits never block local work). `error` is an opt-in coverage/hygiene policy for incoming tips — explicitly *not* an authentication boundary; authenticity comes only from out-of-band pins (`+blake3-<64-hex>` ref names or `--expect`).
-6. **SHA-256 repositories.** v1 operates on SHA-1 object-format repositories only; `extensions.objectFormat = sha256` repositories are refused at open (`src/git.rs`), never reinterpreted.
+6. **SHA-256 repositories.** Initially refused at 1.0 until native SHA-256 support shipped in 1.2.0 (`extensions.objectFormat = sha256`, with unmigrated SHA-256 submodule gitlinks tagged `0x03 || sha256[32]` in `SPEC.md` §2.2); unrecognized object formats remain refused at open (`src/git.rs`), never reinterpreted.
 7. **`git-signet` boundary.** `signet-*` headers are stripped from canonical bytes exactly like signature headers; signer identity is a separate layer (`SPEC.md` §5) and no part of v1 commitments.
 8. **Outcome determinism.** A verification outcome is a function of the stored objects, the shallow set, and the expected digest alone — never of walk order, caching, or session state.
