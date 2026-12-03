@@ -41,6 +41,8 @@ def clean_env(home: Path, bin_dir: Path) -> dict[str, str]:
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
     env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
     return env
 
@@ -195,11 +197,13 @@ def run_smoke(bin_path: Path) -> None:
 
         bad_clone = tmp / "clone-tampered"
         bad_res = run(["git", "clone", file_url(bad_up), str(bad_clone)], non_repo, env, check=False)
-        require(bad_res.returncode != 0, "global reference-transaction hook MUST reject tampered upstream bolt-tree on clone")
+        bad_clone_err = bad_res.stderr.decode("utf-8", errors="replace")
+        require(bad_res.returncode != 0 and "bolt-tree mismatch" in bad_clone_err, f"global hook MUST reject tampered clone with bolt-tree mismatch, got:\n{bad_clone_err}")
 
         # Also verify `git fetch` of a forged ref into an existing clone fails closed without creating the ref.
         bad_fetch = run(["git", "fetch", file_url(bad_up), "refs/heads/main:refs/remotes/tampered/main"], clone_non_repo, env, check=False)
-        require(bad_fetch.returncode != 0, "global reference-transaction hook MUST reject tampered upstream bolt-tree on fetch")
+        bad_fetch_err = bad_fetch.stderr.decode("utf-8", errors="replace")
+        require(bad_fetch.returncode != 0 and "bolt-tree mismatch" in bad_fetch_err, f"global hook MUST reject tampered fetch with bolt-tree mismatch, got:\n{bad_fetch_err}")
         ref_check = run(["git", "show-ref", "--verify", "refs/remotes/tampered/main"], clone_non_repo, env, check=False)
         require(ref_check.returncode != 0, "rejected tampered fetch MUST NOT create destination ref")
         print("  [6/11] tampered upstream clone & fetch rejected (fail-closed): OK")
@@ -231,7 +235,11 @@ def run_smoke(bin_path: Path) -> None:
         wrong_b3 = ("f" if tip_b3[0] != "f" else "0") + tip_b3[1:]
         bad_tag = f"v1.0.1+blake3-{wrong_b3}"
         bad_tag_res = run(["git", "tag", bad_tag, "HEAD"], upstream, env, check=False)
-        require(bad_tag_res.returncode != 0, "global reference-transaction hook MUST reject mismatched digest-bound tag")
+        bad_tag_err = bad_tag_res.stderr.decode("utf-8", errors="replace")
+        require(
+            bad_tag_res.returncode != 0 and "BLAKE3 digest mismatch" in bad_tag_err,
+            f"global hook MUST reject mismatched digest-bound tag with mismatch diagnostic, got:\n{bad_tag_err}",
+        )
         print("  [9/11] digest-bound tag accepted & mismatched pin rejected: OK")
 
         # 10. Native SHA-256 repository: commit, clone from SHA-1 repo, rebase.

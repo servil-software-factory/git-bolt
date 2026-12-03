@@ -355,7 +355,7 @@ impl GitRepo {
             }
         }
 
-        let work_tree_path = if is_bare {
+        let work_tree_path = if is_bare || explicit_git_dir.is_some() {
             None
         } else {
             let mut wt_cmd = scrubbed_git_cmd(&real_git, explicit_git_dir);
@@ -426,7 +426,11 @@ impl GitRepo {
     }
 
     pub(crate) fn require_sha1(&self, api: &str) -> Result<(), String> {
-        if self.object_format == ObjectFormat::Sha1 { Ok(()) } else { Err(format!("{api} requires a sha1 repository; use {api}_oid for sha256")) }
+        self.require_sha1_with(api, &format!("{api}_oid"))
+    }
+
+    pub(crate) fn require_sha1_with(&self, api: &str, replacement: &str) -> Result<(), String> {
+        if self.object_format == ObjectFormat::Sha1 { Ok(()) } else { Err(format!("{api} requires a sha1 repository; use {replacement} for sha256")) }
     }
 
     /// Resolve `HEAD` as a symbolic ref name (`Some("refs/heads/...")`) or `None` if detached.

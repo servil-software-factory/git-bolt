@@ -189,7 +189,10 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid, parsed: Option<&ParsedCommit
 
 fn head_on_remote(repo: &GitRepo, head_hex: &str) -> Result<bool, String> {
     let on_remote = repo.run_output(["for-each-ref", "--contains", head_hex, "refs/remotes/"])?;
-    Ok(on_remote.status.success() && !on_remote.stdout.is_empty())
+    if !on_remote.status.success() {
+        return Err(format!("git for-each-ref --contains failed: {}", String::from_utf8_lossy(&on_remote.stderr).trim()));
+    }
+    Ok(!on_remote.stdout.is_empty())
 }
 
 pub fn run_post_commit_hook() -> Result<(), String> {

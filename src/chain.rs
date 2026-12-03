@@ -1751,7 +1751,7 @@ pub fn verify_checked_out_submodules_with_options(
     report: &mut VerifyReport,
     allow_shallow: bool,
 ) -> Result<(), ChainError> {
-    repo.require_sha1("verify_checked_out_submodules").map_err(ChainError::malformed)?;
+    repo.require_sha1_with("verify_checked_out_submodules", "verify_checked_out_submodules_oid_with_options").map_err(ChainError::malformed)?;
     report.submodules = verify_submodules_for_commit(repo, ctx, &GitOid::Sha1(report.commit_oid), report.submodules, allow_shallow)?;
     Ok(())
 }

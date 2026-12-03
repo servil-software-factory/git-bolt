@@ -2,6 +2,42 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## 1.2.1 — 2026-12-03
+
+Patch release fixing global `git clone` under Git 2.56+ native hooks, adding an end-to-end
+clean-`$HOME` real-user smoke suite, and landing a `1.x`-compatible simplicity and
+consistency pass backed by a fresh-context two-family cumulative RC audit
+(`openai/gpt-6.2-astra` + `anthropic/claude-fable-5.2`). Preserves 100% of the frozen
+`git-bolt-blake3-v1` format and `1.x` public library API.
+
+### Fixed
+- **Global `git clone` under native hooks (`#75`, `#76`):** `reference-transaction` now
+  honors Git's explicit `GIT_DIR` when invoked during `git clone` from a non-Git directory
+  or from inside another repository (both SHA-1 and SHA-256), leaving `work_tree_path`
+  unset in explicit-`GIT_DIR` mode (saving an extra `git rev-parse` subprocess and ensuring
+  the caller's cwd is never treated as the cloned work tree).
+- **Fail-closed `post-merge` remote check:** `head_on_remote` now returns an error if
+  `git for-each-ref --contains` fails rather than authorizing `post-merge` stamping.
+- **SHA-256 hint accuracy:** `verify_checked_out_submodules` on a SHA-256 repository now
+  names the exact replacement `verify_checked_out_submodules_oid_with_options`.
+
+### Changed & Added
+- **Clean-`$HOME` real-user smoke suite (`#78`):** `tools/smoke_user_env.py` installs the
+  compiled `git-bolt` binary into an isolated temporary `bin/` + `$HOME`, runs
+  `git bolt enable` once globally, and verifies 11 real-user Git 2.56+ workflows (`clone`,
+  shallow `--depth=1` + `--no-shallow`, `--recurse-submodules`, `fetch`/`pull`, tampered
+  clone/fetch rejection, `rebase`, `worktree`, digest-bound tags, native SHA-256, and
+  `disable`), wired into `tools/land.py` alongside planted-fault Control #16.
+- **1.x Simplicity & Consistency Pass (`#79`):** skipped the empty last-pack OID scan in
+  `cache::check_disjoint`, introduced zero-allocation streaming `HeaderBlocks` and shared
+  `TreeOrderValidator`, unified `bolt-*` header dispatch and staged verification
+  publication, added additive `CommitmentStatus::failure_message()` / `is_failure()`,
+  `StoreError::missing_msg()`, and `From<ChainError/StoreError> for String`, reused
+  already-parsed `HEAD` on `post-merge`, documented the `verify` CLI alias, and synced
+  `SPEC.md` to `1.x` dual-format (`sha1`/`sha256`) rules.
+- **Docs (`#77`):** framed `git-bolt` clearly as additive strengthening alongside Git's
+  native SHA-256 support.
+
 ## 1.2.0 — 2026-12-02
 
 Frictionless, automatic deployment across **both SHA-1 and native Git SHA-256 repositories**

@@ -392,3 +392,35 @@ fn simplicity_pass_status_helpers_error_conversions_and_header_blocks() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("git bolt check|verify"));
 }
+
+#[test]
+fn rc121_sha256_submodule_hint_names_exact_replacement() {
+    let root = temp_dir("rc121-sha256-hint");
+    let home = root.join("home");
+    let repo_dir = root.join("repo256");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &home, &["init", "--object-format=sha256", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "hi\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    let ctx = ContextKeys::new();
+    let mut dummy = git_bolt::chain::VerifyReport {
+        commit_oid: [0u8; 20],
+        digest: None,
+        status: CommitmentStatus::Verified,
+        unknown_companion_algorithms: Vec::new(),
+        ancestry: git_bolt::chain::AncestryCoverage::CompleteToRoots,
+        submodules: git_bolt::chain::SubmoduleCoverage::default(),
+        carrying_commits: 1,
+        plain_commits: 0,
+        tip_carries_lines: true,
+        shallow_boundary_hit: false,
+    };
+    let err = verify_checked_out_submodules(&mut repo, &ctx, &mut dummy).unwrap_err();
+    assert!(err.message.contains("verify_checked_out_submodules_oid_with_options"), "expected exact replacement hint, got: {}", err.message);
+    let _ = fs::remove_dir_all(&root);
+}
