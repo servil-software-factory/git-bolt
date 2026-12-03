@@ -372,7 +372,7 @@ impl ObjectIndex {
             let Some(dstr) = dname.to_str() else {
                 continue;
             };
-            if dstr.len() != 2 || !dstr.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            if dstr.len() != 2 || !is_lower_hex(dstr) {
                 continue;
             }
             let dpath = dir_ent.path();
@@ -384,10 +384,7 @@ impl ObjectIndex {
                 let file_ent = file_ent.ok()?;
                 let fname = file_ent.file_name();
                 let fstr = fname.to_str()?;
-                if fstr.starts_with("tmp_obj_") {
-                    continue;
-                }
-                if fstr.len() != loose_rest_len || !fstr.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                if fstr.starts_with("tmp_obj_") || fstr.len() != loose_rest_len || !is_lower_hex(fstr) {
                     continue;
                 }
                 if loose.len() >= MAX_LOOSE_SCAN {
@@ -407,18 +404,20 @@ impl ObjectIndex {
 
     fn check_disjoint(format: ObjectFormat, packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>) -> bool {
         let mut probes = 0usize;
+        let mut probe_disjoint = |p: &PackInfo, oid: &GitOid| -> bool {
+            probes += 1;
+            probes <= MAX_OVERLAP_PROBES && !p.contains(oid)
+        };
         for oid in loose.keys() {
-            for p in packs {
-                probes += 1;
-                if probes > MAX_OVERLAP_PROBES {
-                    return false;
-                }
-                if p.contains(oid) {
-                    return false;
-                }
+            if packs.iter().any(|p| !probe_disjoint(p, oid)) {
+                return false;
             }
         }
         for (i, pi) in packs.iter().enumerate() {
+            let later = &packs[i + 1..];
+            if later.is_empty() {
+                break;
+            }
             for idx in 0..pi.object_count() {
                 let Some(raw) = pi.oid_at(idx) else {
                     return false;
@@ -426,14 +425,8 @@ impl ObjectIndex {
                 let Ok(oid) = GitOid::from_bytes(raw, format) else {
                     return false;
                 };
-                for pj in &packs[i + 1..] {
-                    probes += 1;
-                    if probes > MAX_OVERLAP_PROBES {
-                        return false;
-                    }
-                    if pj.contains(&oid) {
-                        return false;
-                    }
+                if later.iter().any(|pj| !probe_disjoint(pj, &oid)) {
+                    return false;
                 }
             }
         }
@@ -457,6 +450,21 @@ impl ObjectIndex {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeEntry {
+    deps: PackDeps,
+    dig: B3Digest,
+    height: usize,
+    legacy_gl: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommitEntry {
+    deps: PackDeps,
+    dig: B3Digest,
+    legacy_gl: usize,
+}
+
 /// Validated pack- and loose-bound persistent local digest cache (`<common_dir>/bolt-cache`).
 #[derive(Debug)]
 pub struct DiskCache {
@@ -464,10 +472,8 @@ pub struct DiskCache {
     index: ObjectIndex,
     blobs_pack: HashMap<GitOid, (u32, B3Digest)>,
     blobs_loose: HashMap<GitOid, (FileFingerprint, B3Digest)>,
-    /// Pack-only plain tree digests: `oid -> (deps, b3_dir, height, legacy_gitlinks)`.
-    trees_pack: HashMap<GitOid, (PackDeps, B3Digest, usize, usize)>,
-    /// Pack-only verified carrying commits: `oid -> (deps, b3_commit, legacy_gitlinks)`.
-    verified_commits: HashMap<GitOid, (PackDeps, B3Digest, usize)>,
+    trees_pack: HashMap<GitOid, TreeEntry>,
+    verified_commits: HashMap<GitOid, CommitEntry>,
     dirty: bool,
 }
 
@@ -542,38 +548,37 @@ impl DiskCache {
         if !self.index.store_is_disjoint {
             return None;
         }
-        let (deps, dig, height, legacy_gl) = self.trees_pack.get(oid)?;
-        Some((*dig, *height, *legacy_gl, deps.clone()))
+        let e = self.trees_pack.get(oid)?;
+        Some((e.dig, e.height, e.legacy_gl, e.deps.clone()))
     }
 
     pub fn put_tree_plain(&mut self, oid: GitOid, deps: Option<&PackDeps>, dig: B3Digest, height: usize, legacy_gl: usize) {
         let Some(deps) = deps.filter(|d| self.is_valid_pack_composite(&oid, d)) else {
             return;
         };
-        if self.trees_pack.get(&oid).is_none_or(|(d, b, h, l)| d != deps || *b != dig || *h != height || *l != legacy_gl) {
-            self.trees_pack.insert(oid, (deps.clone(), dig, height, legacy_gl));
+        let entry = TreeEntry { deps: deps.clone(), dig, height, legacy_gl };
+        if self.trees_pack.get(&oid) != Some(&entry) {
+            self.trees_pack.insert(oid, entry);
             self.dirty = true;
         }
     }
 
     /// Iterate all load-time-validated pack-only verified carrying commits (empty if the store is
-    /// not disjoint or the repository has `.git/shallow` grafts).
-    pub fn verified_commits(&self, has_shallow: bool) -> Vec<(GitOid, B3Digest, usize, PackDeps)> {
-        if !self.index.store_is_disjoint || has_shallow {
+    /// not disjoint; callers are responsible for excluding shallow repositories).
+    pub fn verified_commits(&self) -> Vec<(GitOid, B3Digest, usize, PackDeps)> {
+        if !self.index.store_is_disjoint {
             return Vec::new();
         }
-        self.verified_commits.iter().map(|(&oid, (deps, dig, legacy_gl))| (oid, *dig, *legacy_gl, deps.clone())).collect()
+        self.verified_commits.iter().map(|(&oid, e)| (oid, e.dig, e.legacy_gl, e.deps.clone())).collect()
     }
 
-    pub fn put_verified_commit(&mut self, oid: GitOid, has_shallow: bool, deps: Option<&PackDeps>, dig: B3Digest, legacy_gl: usize) {
-        if has_shallow {
-            return;
-        }
+    pub fn put_verified_commit(&mut self, oid: GitOid, deps: Option<&PackDeps>, dig: B3Digest, legacy_gl: usize) {
         let Some(deps) = deps.filter(|d| self.is_valid_pack_composite(&oid, d)) else {
             return;
         };
-        if self.verified_commits.get(&oid).is_none_or(|(d, b, l)| d != deps || *b != dig || *l != legacy_gl) {
-            self.verified_commits.insert(oid, (deps.clone(), dig, legacy_gl));
+        let entry = CommitEntry { deps: deps.clone(), dig, legacy_gl };
+        if self.verified_commits.get(&oid) != Some(&entry) {
+            self.verified_commits.insert(oid, entry);
             self.dirty = true;
         }
     }
@@ -612,14 +617,14 @@ impl DiskCache {
         // 1. Pack-only verified carrying commits (highest leverage first in entry budget)
         let verified_commits = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, deps_opt, dig, legacy_gl) = (r.oid(fmt)?, decode_mapped_deps(r, &old_to_new)?, r.arr::<32>()?, usize::try_from(r.u32()?).ok()?);
-            Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|d| (oid, (d, dig, legacy_gl))))
+            Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|deps| (oid, CommitEntry { deps, dig, legacy_gl })))
         })?;
 
         // 2. Pack-only plain trees
         let trees_pack = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, deps_opt, dig, height, legacy_gl) =
                 (r.oid(fmt)?, decode_mapped_deps(r, &old_to_new)?, r.arr::<32>()?, usize::try_from(r.u32()?).ok()?, usize::try_from(r.u32()?).ok()?);
-            Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|d| (oid, (d, dig, height, legacy_gl))))
+            Some(deps_opt.filter(|d| self.is_valid_pack_composite(&oid, d)).map(|deps| (oid, TreeEntry { deps, dig, height, legacy_gl })))
         })?;
 
         // 3. Loose blobs
@@ -649,6 +654,44 @@ impl DiskCache {
         Some(())
     }
 
+    fn encode_body(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(cache_magic_for(self.index.format));
+        put_u32_count(&mut out, self.index.packs.len())?;
+        for p in &self.index.packs {
+            out.extend_from_slice(p.pack_hash.as_bytes());
+            p.pack_fp.encode(&mut out);
+            p.idx_fp.encode(&mut out);
+        }
+
+        let mut budget = MAX_CACHE_ENTRIES;
+        write_section(&mut out, &self.verified_commits, &mut budget, |out, e| {
+            encode_deps(out, &e.deps)?;
+            out.extend_from_slice(&e.dig);
+            put_u32_count(out, e.legacy_gl)
+        })?;
+        write_section(&mut out, &self.trees_pack, &mut budget, |out, e| {
+            encode_deps(out, &e.deps)?;
+            out.extend_from_slice(&e.dig);
+            put_u32_count(out, e.height)?;
+            put_u32_count(out, e.legacy_gl)
+        })?;
+        write_section(&mut out, &self.blobs_loose, &mut budget, |out, (fp, dig)| {
+            fp.encode(out);
+            out.extend_from_slice(dig);
+            Some(())
+        })?;
+        write_section(&mut out, &self.blobs_pack, &mut budget, |out, (pack_idx, dig)| {
+            out.extend_from_slice(&pack_idx.to_le_bytes());
+            out.extend_from_slice(dig);
+            Some(())
+        })?;
+
+        let checksum = compute_cache_checksum(&out);
+        out.extend_from_slice(&checksum);
+        (out.len() <= MAX_CACHE_FILE_BYTES).then_some(out)
+    }
+
     /// Atomically persist the validated cache to `<common_dir>/bolt-cache`.
     /// Must be called ONLY after the enclosing hook operation succeeded.
     /// I/O errors are ignored so read-only stores never fail a hook.
@@ -656,72 +699,9 @@ impl DiskCache {
         if !self.dirty {
             return;
         }
-        let mut budget = MAX_CACHE_ENTRIES;
-        let vc_n = self.verified_commits.len().min(budget);
-        budget -= vc_n;
-        let tp_n = self.trees_pack.len().min(budget);
-        budget -= tp_n;
-        let bl_n = self.blobs_loose.len().min(budget);
-        budget -= bl_n;
-        let bp_n = self.blobs_pack.len().min(budget);
-
-        let mut out = Vec::new();
-        out.extend_from_slice(cache_magic_for(self.index.format));
-
-        let Ok(pack_len_u32) = u32::try_from(self.index.packs.len()) else {
+        let Some(out) = self.encode_body() else {
             return;
         };
-        out.extend_from_slice(&pack_len_u32.to_le_bytes());
-        for p in &self.index.packs {
-            out.extend_from_slice(p.pack_hash.as_bytes());
-            p.pack_fp.encode(&mut out);
-            p.idx_fp.encode(&mut out);
-        }
-
-        let sections_ok = write_section(&mut out, &self.verified_commits, vc_n, |out, oid, (deps, dig, legacy_gl)| {
-            let Ok(legacy_u32) = u32::try_from(*legacy_gl) else {
-                return false;
-            };
-            out.extend_from_slice(oid.as_bytes());
-            if !encode_deps(out, deps) {
-                return false;
-            }
-            out.extend_from_slice(dig);
-            out.extend_from_slice(&legacy_u32.to_le_bytes());
-            true
-        }) && write_section(&mut out, &self.trees_pack, tp_n, |out, oid, (deps, dig, height, legacy_gl)| {
-            let (Ok(height_u32), Ok(legacy_u32)) = (u32::try_from(*height), u32::try_from(*legacy_gl)) else {
-                return false;
-            };
-            out.extend_from_slice(oid.as_bytes());
-            if !encode_deps(out, deps) {
-                return false;
-            }
-            out.extend_from_slice(dig);
-            out.extend_from_slice(&height_u32.to_le_bytes());
-            out.extend_from_slice(&legacy_u32.to_le_bytes());
-            true
-        }) && write_section(&mut out, &self.blobs_loose, bl_n, |out, oid, (fp, dig)| {
-            out.extend_from_slice(oid.as_bytes());
-            fp.encode(out);
-            out.extend_from_slice(dig);
-            true
-        }) && write_section(&mut out, &self.blobs_pack, bp_n, |out, oid, (pack_idx, dig)| {
-            out.extend_from_slice(oid.as_bytes());
-            out.extend_from_slice(&pack_idx.to_le_bytes());
-            out.extend_from_slice(dig);
-            true
-        });
-        if !sections_ok {
-            return;
-        }
-
-        let checksum = compute_cache_checksum(&out);
-        out.extend_from_slice(&checksum);
-
-        if out.len() > MAX_CACHE_FILE_BYTES {
-            return;
-        }
 
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!("bolt-cache.tmp.{}.{}", std::process::id(), seq);
@@ -736,6 +716,15 @@ impl DiskCache {
         }
         let _ = fs::remove_file(&tmp_path);
     }
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn put_u32_count(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    out.extend_from_slice(&u32::try_from(n).ok()?.to_le_bytes());
+    Some(())
 }
 
 fn read_section<V>(
@@ -757,17 +746,15 @@ fn read_section<V>(
     Some(map)
 }
 
-fn write_section<V>(out: &mut Vec<u8>, map: &HashMap<GitOid, V>, limit: usize, mut encode_entry: impl FnMut(&mut Vec<u8>, &GitOid, &V) -> bool) -> bool {
-    let Ok(n_u32) = u32::try_from(limit) else {
-        return false;
-    };
-    out.extend_from_slice(&n_u32.to_le_bytes());
+fn write_section<V>(out: &mut Vec<u8>, map: &HashMap<GitOid, V>, budget: &mut usize, mut encode_val: impl FnMut(&mut Vec<u8>, &V) -> Option<()>) -> Option<()> {
+    let limit = map.len().min(*budget);
+    *budget -= limit;
+    put_u32_count(out, limit)?;
     for (oid, val) in map.iter().take(limit) {
-        if !encode_entry(out, oid, val) {
-            return false;
-        }
+        out.extend_from_slice(oid.as_bytes());
+        encode_val(out, val)?;
     }
-    true
+    Some(())
 }
 
 fn compute_cache_checksum(body: &[u8]) -> B3Digest {
@@ -776,15 +763,12 @@ fn compute_cache_checksum(body: &[u8]) -> B3Digest {
     *convenience::hash_with(Mode::DeriveKeyWith(&key), body).as_bytes()
 }
 
-fn encode_deps(out: &mut Vec<u8>, deps: &PackDeps) -> bool {
-    let Ok(len_u16) = u16::try_from(deps.0.len()) else {
-        return false;
-    };
-    out.extend_from_slice(&len_u16.to_le_bytes());
+fn encode_deps(out: &mut Vec<u8>, deps: &PackDeps) -> Option<()> {
+    out.extend_from_slice(&u16::try_from(deps.0.len()).ok()?.to_le_bytes());
     for &p in &deps.0 {
         out.extend_from_slice(&p.to_le_bytes());
     }
-    true
+    Some(())
 }
 
 /// Decode a `PackDeps` list and remap old pack indices through `old_to_new`.

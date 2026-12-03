@@ -344,3 +344,51 @@ fn failed_pin_mismatch_does_not_populate_session_verified_cache() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn simplicity_pass_status_helpers_error_conversions_and_header_blocks() {
+    // 1. Additive CommitmentStatus::failure_message() / is_failure() across all 6 variants.
+    assert_eq!(CommitmentStatus::Verified.failure_message(), None);
+    assert!(!CommitmentStatus::Verified.is_failure());
+    assert_eq!(CommitmentStatus::Absent.failure_message(), None);
+    assert_eq!(CommitmentStatus::Stale.failure_message(), None);
+    assert_eq!(CommitmentStatus::Unsupported { algorithms: vec!["v2".into()] }.failure_message(), None);
+    let mal = CommitmentStatus::Malformed { message: "bad header".into() };
+    assert_eq!(mal.failure_message(), Some("bad header"));
+    assert!(mal.is_failure());
+    let mis = CommitmentStatus::DigestMismatch { message: "mismatch".into() };
+    assert_eq!(mis.failure_message(), Some("mismatch"));
+    assert!(mis.is_failure());
+
+    // 2. Additive String conversions & StoreError::missing_msg.
+    let ce = git_bolt::chain::ChainError::malformed("broken");
+    assert_eq!(String::from(ce), "broken");
+    let se = git_bolt::git::StoreError::missing_msg("gone");
+    assert_eq!(se.kind, git_bolt::git::StoreErrorKind::Missing);
+    assert_eq!(String::from(se), "gone");
+
+    // 3. Streaming HeaderBlocks preserves edge cases (empty header, trailing LF, orphan leading
+    //    continuation, and continued committer header) across canonicalization and header insertion.
+    let tree_b3 = [0x11u8; 32];
+    let tree_oid = git_bolt::git::GitOid::Sha1([0x22u8; 20]);
+    let gl = git_bolt::chain::GitlinkOidMap::new();
+
+    let orphan_raw = b" orphan-cont\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 1 +0000\n cont-line\n\nmsg\n";
+    let canon = git_bolt::canonical::build_canonical_commit(&tree_b3, &[], orphan_raw);
+    let canon_s = std::str::from_utf8(&canon).unwrap();
+    assert!(canon_s.contains("\n orphan-cont\nauthor A "), "orphan leading continuation must be preserved verbatim");
+    assert!(canon_s.contains("committer C <c@x> 1 +0000\n cont-line\n\nmsg\n"));
+
+    let stamped = git_bolt::chain::insert_bolt_headers_oid(orphan_raw, &tree_oid, &tree_b3, &[], &gl);
+    let stamped_s = std::str::from_utf8(&stamped).unwrap();
+    assert!(stamped_s.contains("committer C <c@x> 1 +0000\n cont-line\nbolt-tree blake3 "), "bolt headers must follow committer continuation lines");
+
+    let trailing_lf_no_body = b"author A <a@x> 1 +0000\n";
+    let stamped_tlf = git_bolt::chain::insert_bolt_headers_oid(trailing_lf_no_body, &tree_oid, &tree_b3, &[], &gl);
+    assert!(stamped_tlf.ends_with(b"\n") && !stamped_tlf.windows(2).any(|w| w == b"\n\n"), "body-less trailing LF must not turn into \\n\\n separator");
+
+    // 4. CLI USAGE lists the `verify` alias cleanly.
+    let help = Command::new(env!("CARGO_BIN_EXE_git-bolt")).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("git bolt check|verify"));
+}

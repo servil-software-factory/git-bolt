@@ -182,11 +182,21 @@ impl StoreError {
     }
 
     pub fn missing_oid(oid: &GitOid) -> Self {
-        Self { kind: StoreErrorKind::Missing, message: format!("missing git object {}", oid.to_hex()) }
+        Self::missing_msg(format!("missing git object {}", oid.to_hex()))
+    }
+
+    pub fn missing_msg(msg: impl Into<String>) -> Self {
+        Self { kind: StoreErrorKind::Missing, message: msg.into() }
     }
 
     pub fn failed(msg: impl Into<String>) -> Self {
         Self { kind: StoreErrorKind::Failed, message: msg.into() }
+    }
+}
+
+impl From<StoreError> for String {
+    fn from(e: StoreError) -> Self {
+        e.message
     }
 }
 
@@ -415,6 +425,23 @@ impl GitRepo {
         GitOid::from_hex(s.trim(), self.object_format).map_err(|e| format!("bad oid for {rev:?}: {e}"))
     }
 
+    pub(crate) fn require_sha1(&self, api: &str) -> Result<(), String> {
+        if self.object_format == ObjectFormat::Sha1 { Ok(()) } else { Err(format!("{api} requires a sha1 repository; use {api}_oid for sha256")) }
+    }
+
+    /// Resolve `HEAD` as a symbolic ref name (`Some("refs/heads/...")`) or `None` if detached.
+    /// Decodes UTF-8 strictly and strips only the trailing Git line terminator (`\r`/`\n`).
+    pub(crate) fn head_symref(&self) -> Result<Option<String>, String> {
+        let out = self.run_output(["symbolic-ref", "-q", "HEAD"])?;
+        match out.status.code() {
+            Some(0) => {
+                Ok(Some(String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 symbolic-ref HEAD".to_string())?.trim_end_matches(['\r', '\n']).to_owned()))
+            }
+            Some(1) => Ok(None),
+            _ => Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        }
+    }
+
     pub fn rev_parse(&self, rev: &str) -> Result<Oid, String> {
         self.rev_parse_oid(rev)?.as_sha1()
     }
@@ -451,9 +478,7 @@ impl GitRepo {
     }
 
     pub fn hash_object_write(&self, kind: ObjKind, bytes: &[u8]) -> Result<Oid, String> {
-        if self.object_format != ObjectFormat::Sha1 {
-            return Err("hash_object_write requires a sha1 repository; use hash_object_write_oid for sha256".into());
-        }
+        self.require_sha1("hash_object_write")?;
         self.hash_object_write_oid(kind, bytes)?.as_sha1()
     }
 

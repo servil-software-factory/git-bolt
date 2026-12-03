@@ -54,11 +54,9 @@ pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>
                 found = agree(found, Some(dig), |_, _| format!("conflicting blake3 digest pins in refname {refname:?}"))?;
             } else {
                 let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
-                let looks_like_hex_pin = payload.len() >= 8 && payload.bytes().all(|b| b.is_ascii_hexdigit());
-                let looks_like_suffixed_pin =
-                    payload.contains(['~', '^', '@', ':', '-']) && first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit());
+                let looks_like_hex_pin = first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit());
                 let looks_like_unhyphenated_digest = payload.len() >= 40 && !payload.contains('-');
-                if looks_like_hex_pin || looks_like_suffixed_pin || looks_like_unhyphenated_digest {
+                if looks_like_hex_pin || looks_like_unhyphenated_digest {
                     return Err(format!("malformed blake3 digest pin token {token:?}"));
                 }
             }

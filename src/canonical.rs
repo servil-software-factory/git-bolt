@@ -1,8 +1,9 @@
-//! Canonical SHA-1-free BLAKE3 object model for `git-bolt` (`SPEC.md §2`).
+//! Canonical Git-hash-free BLAKE3 object model for `git-bolt` (`SPEC.md §2`).
 //!
 //! Blobs (`b3_blob`), trees (`b3_tree`), and commits (`b3_commit`) are hashed over canonical,
-//! SHA-1-free, signature-free byte encodings so that adding or removing `bolt-*` headers never
-//! changes a commit's BLAKE3 ID.
+//! Git-hash-free, signature-free byte encodings so that adding or removing `bolt-tree` /
+//! `bolt-parent` / signature headers never changes a commit's BLAKE3 ID (whereas adding a
+//! `bolt-gitlink` assertion intentionally upgrades a legacy submodule entry to a `0x02` BLAKE3 entry).
 
 use crate::hex::to_hex;
 use blake3_servil_core::throughput::{TreeHasher, context_key};
@@ -95,9 +96,92 @@ pub fn split_header_body(raw: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
+/// One logical Git commit header block: its opening line (`None` for leading orphan
+/// space-prefixed continuation lines per `SPEC.md §2.3`) and the exact raw slice spanning
+/// that line plus any immediately following space-prefixed continuation lines.
+pub(crate) struct HeaderBlock<'a> {
+    pub(crate) first: Option<&'a [u8]>,
+    pub(crate) raw: &'a [u8],
+}
+
+/// Zero-allocation streaming iterator over logical header blocks in `header_bytes`,
+/// matching `header_bytes.split(|&b| b == b'\n')` line boundaries verbatim (including
+/// empty `header_bytes`, trailing `\n`, and leading orphan continuations).
+pub(crate) struct HeaderBlocks<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> HeaderBlocks<'a> {
+    pub(crate) fn new(header_bytes: &'a [u8]) -> Self {
+        Self { bytes: header_bytes, pos: 0, done: false }
+    }
+
+    fn peek_line_end(&self, start: usize) -> usize {
+        self.bytes[start..].iter().position(|&b| b == b'\n').map_or(self.bytes.len(), |rel| start + rel)
+    }
+}
+
+impl<'a> Iterator for HeaderBlocks<'a> {
+    type Item = HeaderBlock<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let start = self.pos;
+        let first_end = self.peek_line_end(start);
+        let first_line = &self.bytes[start..first_end];
+        let first = if first_line.starts_with(b" ") { None } else { Some(first_line) };
+        let mut end = first_end;
+        loop {
+            if end == self.bytes.len() {
+                self.done = true;
+                self.pos = end;
+                break;
+            }
+            let next_start = end + 1;
+            let next_end = self.peek_line_end(next_start);
+            if self.bytes[next_start..next_end].starts_with(b" ") {
+                end = next_end;
+            } else {
+                self.pos = next_start;
+                break;
+            }
+        }
+        Some(HeaderBlock { first, raw: &self.bytes[start..end] })
+    }
+}
+
+/// Reassemble raw commit header chunks (joined with `\n`) and optional body (after `\n\n`).
+pub(crate) fn join_header_body<T: AsRef<[u8]>>(chunks: &[T], body: Option<&[u8]>) -> Vec<u8> {
+    let total: usize = chunks.iter().map(|c| c.as_ref().len() + 1).sum::<usize>() + body.map_or(0, |b| b.len() + 2);
+    let mut out = Vec::with_capacity(total);
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(chunk.as_ref());
+    }
+    if let Some(b) = body {
+        out.extend_from_slice(b"\n\n");
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+pub(crate) const fn is_dir_mode(mode_val: u32) -> bool {
+    mode_val == 0o040000
+}
+
+fn is_all_octal(raw: &[u8]) -> bool {
+    raw.iter().all(|&b| matches!(b, b'0'..=b'7'))
+}
+
 /// Validate an octal Git tree mode string and strip leading zeros (`040000` -> `40000`).
 pub fn canonicalize_mode(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
-    if raw.is_empty() || !raw.iter().all(|&b| matches!(b, b'0'..=b'7')) {
+    if raw.is_empty() || !is_all_octal(raw) {
         return Err(format!("malformed tree mode {:?}", String::from_utf8_lossy(raw)));
     }
     let val = u32::from_str_radix(std::str::from_utf8(raw).unwrap(), 8).map_err(|_| "tree mode overflow".to_string())?;
@@ -203,7 +287,7 @@ pub struct CanonicalTreeEntry {
 
 impl CanonicalTreeEntry {
     pub fn is_dir(&self) -> bool {
-        self.mode_val == 0o040000
+        is_dir_mode(self.mode_val)
     }
 }
 
@@ -217,12 +301,18 @@ pub struct CanonicalTreeEntryOid {
 
 impl CanonicalTreeEntryOid {
     pub fn is_dir(&self) -> bool {
-        self.mode_val == 0o040000
+        is_dir_mode(self.mode_val)
+    }
+}
+
+impl From<&CanonicalTreeEntry> for CanonicalTreeEntryOid {
+    fn from(e: &CanonicalTreeEntry) -> Self {
+        Self { mode: e.mode.clone(), mode_val: e.mode_val, name: e.name.clone(), target: e.target.into() }
     }
 }
 
 fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTreeTargetOid) -> Result<(), String> {
-    if mode.is_empty() || mode.starts_with(b"0") || !mode.bytes_all_octal() {
+    if mode.is_empty() || mode.starts_with(b"0") || !is_all_octal(mode) {
         return Err(format!("non-canonical tree entry mode {:?}", String::from_utf8_lossy(mode)));
     }
     let mode_str = std::str::from_utf8(mode).map_err(|_| "non-UTF-8 tree mode".to_string())?;
@@ -237,32 +327,48 @@ fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTr
     }
 }
 
-trait OctalBytes {
-    fn bytes_all_octal(&self) -> bool;
+/// Incremental per-entry tree-name, non-adjacent duplicate, and strict Git tree sort-order validator.
+pub(crate) struct TreeOrderValidator<'a> {
+    seen_names: HashSet<&'a [u8]>,
+    prev: Option<(&'a [u8], bool)>,
 }
 
-impl OctalBytes for [u8] {
-    fn bytes_all_octal(&self) -> bool {
-        self.iter().all(|b| matches!(b, b'0'..=b'7'))
+impl<'a> TreeOrderValidator<'a> {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self { seen_names: HashSet::with_capacity(cap), prev: None }
     }
+
+    pub(crate) fn push(&mut self, name: &'a [u8], is_dir: bool) -> Result<(), String> {
+        validate_tree_entry_name(name)?;
+        if !self.seen_names.insert(name) {
+            return Err(format!("duplicate tree entry {:?}", String::from_utf8_lossy(name)));
+        }
+        if let Some((prev_name, prev_is_dir)) = self.prev
+            && git_tree_name_cmp(prev_name, prev_is_dir, name, is_dir) != Ordering::Less
+        {
+            return Err(format!("unsorted tree entries: {:?} >= {:?}", String::from_utf8_lossy(prev_name), String::from_utf8_lossy(name)));
+        }
+        self.prev = Some((name, is_dir));
+        Ok(())
+    }
+}
+
+/// Validate entry names, reject duplicates (including non-adjacent), and verify strict Git tree sort order.
+pub(crate) fn validate_sorted_unique<'a>(entries: impl IntoIterator<Item = (&'a [u8], bool)>, cap: usize) -> Result<(), String> {
+    let mut v = TreeOrderValidator::with_capacity(cap);
+    for (name, is_dir) in entries {
+        v.push(name, is_dir)?;
+    }
+    Ok(())
 }
 
 /// Encode format-aware sorted tree entries (`Sha1` or `Sha256`) into the canonical byte format hashed under `CTX_DIR`.
 pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(entries.len() * 48);
-    let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
-    for (idx, e) in entries.iter().enumerate() {
+    let mut order = TreeOrderValidator::with_capacity(entries.len());
+    for e in entries {
         validate_canonical_tree_mode(&e.mode, e.mode_val, &e.target)?;
-        validate_tree_entry_name(&e.name)?;
-        if !seen_names.insert(e.name.as_slice()) {
-            return Err(format!("duplicate tree entry {:?}", String::from_utf8_lossy(&e.name)));
-        }
-        if idx > 0 {
-            let prev = &entries[idx - 1];
-            if git_tree_name_cmp(&prev.name, prev.is_dir(), &e.name, e.is_dir()) != Ordering::Less {
-                return Err(format!("unsorted tree entries: {:?} >= {:?}", String::from_utf8_lossy(&prev.name), String::from_utf8_lossy(&e.name)));
-            }
-        }
+        order.push(&e.name, e.is_dir())?;
         out.extend_from_slice(&e.mode);
         out.push(b' ');
         out.extend_from_slice(&e.name);
@@ -277,24 +383,19 @@ pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Ve
 
 /// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR` (1.x SHA-1 compatibility API).
 pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
-    let converted: Vec<CanonicalTreeEntryOid> =
-        entries.iter().map(|e| CanonicalTreeEntryOid { mode: e.mode.clone(), mode_val: e.mode_val, name: e.name.clone(), target: e.target.into() }).collect();
+    let converted: Vec<CanonicalTreeEntryOid> = entries.iter().map(Into::into).collect();
     encode_canonical_tree_oid(&converted)
 }
 
+const GPGSIG_PREFIXES: [&[u8]; 2] = [b"gpgsig ", b"gpgsig-sha256 "];
+const STRIPPED_HEADER_PREFIXES: [&[u8]; 9] =
+    [b"tree ", b"parent ", b"bolt-tree ", b"bolt-parent ", b"bolt-gitlink ", b"signet-tree ", b"signet-parent ", GPGSIG_PREFIXES[0], GPGSIG_PREFIXES[1]];
+
 fn is_stripped_commit_header(line: &[u8]) -> bool {
-    line.starts_with(b"tree ")
-        || line.starts_with(b"parent ")
-        || line.starts_with(b"bolt-tree ")
-        || line.starts_with(b"bolt-parent ")
-        || line.starts_with(b"bolt-gitlink ")
-        || line.starts_with(b"signet-tree ")
-        || line.starts_with(b"signet-parent ")
-        || line.starts_with(b"gpgsig ")
-        || line.starts_with(b"gpgsig-sha256 ")
+    STRIPPED_HEADER_PREFIXES.iter().any(|p| line.starts_with(p))
 }
 
-/// Build the SHA-1-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
+/// Build the Git-hash-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
 /// from `tree_b3`, ordered `parent_b3s`, and a raw Git commit.
 pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8]) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
@@ -307,24 +408,12 @@ pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_c
         out.extend_from_slice(to_hex(p).as_bytes());
         out.push(b'\n');
     }
-    let mut skipping_cont = false;
     let mut kept_any = false;
-    for line in header_bytes.split(|&b| b == b'\n') {
-        if line.starts_with(b" ") {
-            if skipping_cont {
-                continue;
-            }
-            out.extend_from_slice(line);
-            out.push(b'\n');
-            kept_any = true;
+    for block in HeaderBlocks::new(header_bytes) {
+        if block.first.is_some_and(is_stripped_commit_header) {
             continue;
         }
-        if is_stripped_commit_header(line) {
-            skipping_cont = true;
-            continue;
-        }
-        skipping_cont = false;
-        out.extend_from_slice(line);
+        out.extend_from_slice(block.raw);
         out.push(b'\n');
         kept_any = true;
     }
@@ -340,5 +429,5 @@ pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_c
 /// Return `true` if `raw_commit` carries a `gpgsig` or `gpgsig-sha256` signature header.
 pub fn has_gpgsig_header(raw_commit: &[u8]) -> bool {
     let (header_bytes, _) = split_header_body(raw_commit);
-    header_bytes.split(|&b| b == b'\n').any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "))
+    header_bytes.split(|&b| b == b'\n').any(|line| GPGSIG_PREFIXES.iter().any(|p| line.starts_with(p)))
 }

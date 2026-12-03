@@ -2,9 +2,9 @@
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, StampOutcome, VerifyReport, VerifyReportOid, VerifySession,
-    inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, verify_checked_out_submodules_oid_with_options,
-    verify_commit_chain_in_session_oid,
+    AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid,
+    VerifySession, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache,
+    verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
@@ -136,10 +136,14 @@ fn hook_disabled() -> bool {
     env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1")
 }
 
-fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), String> {
+fn stamp_head(repo: &mut GitRepo, head_oid: GitOid, parsed: Option<&ParsedCommitOid>) -> Result<(), String> {
     let resign_enabled = load_resign_enabled(repo)?;
     let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
-    let (new_oid, b3_commit, resigned) = match stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)? {
+    let outcome = match parsed {
+        Some(p) => stamp_parsed_commit_in_cache(repo, p, &mut cache, resign_enabled)?,
+        None => stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)?,
+    };
+    let (new_oid, b3_commit, resigned) = match outcome {
         StampOutcome::Unchanged => return Ok(()),
         StampOutcome::SkippedSigned => {
             let oid_hex = head_oid.to_hex();
@@ -156,12 +160,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), String> {
         }
         StampOutcome::Stamped { new_oid, b3_commit, resigned } => (new_oid, b3_commit, resigned),
     };
-    let sym = repo.run_output(["symbolic-ref", "-q", "HEAD"])?;
-    let target_ref = match sym.status.code() {
-        Some(0) => String::from_utf8(sym.stdout).map_err(|_| "non-UTF-8 symbolic-ref HEAD".to_string())?.trim_end_matches(['\r', '\n']).to_owned(),
-        Some(1) => "HEAD".to_owned(),
-        _ => return Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&sym.stderr).trim())),
-    };
+    let target_ref = repo.head_symref()?.unwrap_or_else(|| "HEAD".to_owned());
     if let Some(pin) = extract_blake3_pin_from_refname(&target_ref)?
         && pin != b3_commit
     {
@@ -188,13 +187,18 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), String> {
     Ok(())
 }
 
+fn head_on_remote(repo: &GitRepo, head_hex: &str) -> Result<bool, String> {
+    let on_remote = repo.run_output(["for-each-ref", "--contains", head_hex, "refs/remotes/"])?;
+    Ok(on_remote.status.success() && !on_remote.stdout.is_empty())
+}
+
 pub fn run_post_commit_hook() -> Result<(), String> {
     if hook_disabled() {
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
-    stamp_head(&mut repo, head_oid)
+    stamp_head(&mut repo, head_oid, None)
 }
 
 pub fn run_post_merge_hook() -> Result<(), String> {
@@ -203,11 +207,11 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     }
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
-    let (kind, raw) = repo.read_object_oid(&head_oid).map_err(|e| e.message)?;
+    let (kind, raw) = repo.read_object_oid(&head_oid)?;
     if kind != ObjKind::Commit {
         return Ok(());
     }
-    let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
+    let parsed = parse_commit_oid(raw, repo.object_format)?;
     if parsed.parents.len() < 2 {
         return Ok(());
     }
@@ -217,19 +221,15 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     let reflog_subj = String::from_utf8_lossy(&reflog.stdout);
     let head_hex = head_oid.to_hex();
     if !reflog.status.success() || !reflog_subj.contains(": Merge made by ") {
-        if reflog.status.success() && reflog_subj.trim().is_empty() {
-            let on_remote = repo.run_output(["for-each-ref", "--contains", &head_hex, "refs/remotes/"])?;
-            if !(on_remote.status.success() && !on_remote.stdout.is_empty()) {
-                eprintln!("git-bolt: skipped merge commit {} (reflog unavailable; enable core.logAllRefUpdates to stamp merges automatically)", &head_hex[..7]);
-            }
+        if reflog.status.success() && reflog_subj.trim().is_empty() && !head_on_remote(&repo, &head_hex)? {
+            eprintln!("git-bolt: skipped merge commit {} (reflog unavailable; enable core.logAllRefUpdates to stamp merges automatically)", &head_hex[..7]);
         }
         return Ok(());
     }
-    let on_remote = repo.run_output(["for-each-ref", "--contains", &head_hex, "refs/remotes/"])?;
-    if on_remote.status.success() && !on_remote.stdout.is_empty() {
+    if head_on_remote(&repo, &head_hex)? {
         return Ok(());
     }
-    stamp_head(&mut repo, head_oid)
+    stamp_head(&mut repo, head_oid, Some(&parsed))
 }
 
 pub fn run_post_rewrite_hook() -> Result<(), String> {
@@ -256,7 +256,7 @@ pub fn run_post_rewrite_hook() -> Result<(), String> {
     if saw_any && !head_was_rewritten {
         return Ok(());
     }
-    stamp_head(&mut repo, head_oid)
+    stamp_head(&mut repo, head_oid, None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,35 +403,31 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
     verify_ref_batch_oid(repo, &converted)
 }
 
-fn parse_ref_tx_token_with_format(tok: &str, label: &str, expected: Option<ObjectFormat>) -> Result<(RefTargetOid, Option<ObjectFormat>), String> {
+fn parse_ref_tx_token(tok: &str, label: &str, detected: &mut Option<ObjectFormat>) -> Result<RefTargetOid, String> {
     if let Some(sym) = tok.strip_prefix("ref:") {
         if sym.is_empty() {
             return Err(format!("malformed reference-transaction {label}: empty symbolic target"));
         }
-        Ok((RefTargetOid::Symbolic(sym.to_owned()), None))
-    } else {
-        let fmt = match tok.len() {
-            40 => ObjectFormat::Sha1,
-            64 => ObjectFormat::Sha256,
-            _ => return Err(format!("malformed reference-transaction {label} {tok:?}: expected 40-hex sha1 or 64-hex sha256 oid")),
-        };
-        if let Some(exp) = expected
-            && fmt != exp
-        {
-            return Err(format!(
-                "malformed reference-transaction {label} {tok:?}: expected {} ({} hex chars), got {}",
-                exp.as_str(),
-                exp.hex_len(),
-                fmt.as_str()
-            ));
-        }
-        let oid = GitOid::from_hex(tok, fmt).map_err(|e| format!("malformed reference-transaction {label} {tok:?}: {e}"))?;
-        let target = if oid.is_zero() { RefTargetOid::Delete } else { RefTargetOid::Object(oid) };
-        Ok((target, Some(fmt)))
+        return Ok(RefTargetOid::Symbolic(sym.to_owned()));
     }
+    let fmt = match tok.len() {
+        40 => ObjectFormat::Sha1,
+        64 => ObjectFormat::Sha256,
+        _ => return Err(format!("malformed reference-transaction {label} {tok:?}: expected 40-hex sha1 or 64-hex sha256 oid")),
+    };
+    if let Some(exp) = *detected
+        && fmt != exp
+    {
+        return Err(format!("malformed reference-transaction {label} {tok:?}: expected {} ({} hex chars), got {}", exp.as_str(), exp.hex_len(), fmt.as_str()));
+    }
+    let oid = GitOid::from_hex(tok, fmt).map_err(|e| format!("malformed reference-transaction {label} {tok:?}: {e}"))?;
+    if detected.is_none() {
+        *detected = Some(fmt);
+    }
+    Ok(if oid.is_zero() { RefTargetOid::Delete } else { RefTargetOid::Object(oid) })
 }
 
-fn parse_ref_transaction_lines_with_format(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdateOid>, Option<ObjectFormat>), String> {
+fn parse_ref_tx_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdateOid>, Option<ObjectFormat>), String> {
     let text = std::str::from_utf8(stdin_bytes).map_err(|_| "reference-transaction stdin is not valid UTF-8".to_string())?;
     if text.is_empty() {
         return Ok((Vec::new(), None));
@@ -452,14 +448,8 @@ fn parse_ref_transaction_lines_with_format(stdin_bytes: &[u8], expected: Option<
         if refname.is_empty() || refname.contains(' ') {
             return Err("malformed reference-transaction record: invalid refname".into());
         }
-        let (_, old_fmt) = parse_ref_tx_token_with_format(old_s, "old ID", detected_fmt)?;
-        if detected_fmt.is_none() {
-            detected_fmt = old_fmt;
-        }
-        let (target, new_fmt) = parse_ref_tx_token_with_format(new_s, "new ID", detected_fmt)?;
-        if detected_fmt.is_none() {
-            detected_fmt = new_fmt;
-        }
+        let _ = parse_ref_tx_token(old_s, "old ID", &mut detected_fmt)?;
+        let target = parse_ref_tx_token(new_s, "new ID", &mut detected_fmt)?;
         updates.push(RefUpdateOid { refname: refname.to_owned(), target });
     }
     Ok((updates, detected_fmt))
@@ -467,7 +457,7 @@ fn parse_ref_transaction_lines_with_format(stdin_bytes: &[u8], expected: Option<
 
 /// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`) (SHA-1 1.x compatibility API).
 pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>, String> {
-    let (updates, _) = parse_ref_transaction_lines_with_format(stdin_bytes, Some(ObjectFormat::Sha1))?;
+    let (updates, _) = parse_ref_tx_lines(stdin_bytes, Some(ObjectFormat::Sha1))?;
     updates
         .into_iter()
         .map(|u| {
@@ -488,8 +478,17 @@ fn open_repo_for_ref_tx() -> Result<GitRepo, String> {
     }
 }
 
+fn check_tx_format(detected_fmt: Option<ObjectFormat>, repo: &GitRepo) -> Result<(), String> {
+    if let Some(fmt) = detected_fmt
+        && fmt != repo.object_format
+    {
+        return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
+    }
+    Ok(())
+}
+
 pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
-    if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
+    if hook_disabled() {
         return Ok(());
     }
     // Audit I3: Fail closed on missing or unrecognized phase arguments so miswired hooks do not
@@ -502,25 +501,20 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
         }
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
-    let (updates, detected_fmt) = parse_ref_transaction_lines_with_format(&stdin_bytes, None)?;
+    let (updates, detected_fmt) = parse_ref_tx_lines(&stdin_bytes, None)?;
     let needs_repo = updates.iter().any(|u| {
         matches!(u.target, RefTargetOid::Object(_)) || (matches!(u.target, RefTargetOid::Symbolic(_)) && u.refname.contains(crate::hex::BLAKE3_PREFIX))
     });
     if !needs_repo {
-        if let Some(fmt) = detected_fmt
+        if detected_fmt.is_some()
             && let Ok(repo) = open_repo_for_ref_tx()
-            && fmt != repo.object_format
         {
-            return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
+            check_tx_format(detected_fmt, &repo)?;
         }
         return Ok(());
     }
     let mut repo = open_repo_for_ref_tx()?;
-    if let Some(fmt) = detected_fmt
-        && fmt != repo.object_format
-    {
-        return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
-    }
+    check_tx_format(detected_fmt, &repo)?;
     verify_ref_batch_oid(&mut repo, &updates)
 }
 
@@ -535,16 +529,16 @@ pub fn inspect_revision_oid(
     let ctx = ContextKeys::new();
     let full_ref = repo.resolve_full_refname(rev)?.unwrap_or_else(|| rev.to_owned());
     let oid = repo.rev_parse_oid(rev)?;
-    let commit_oid = peel_to_commit_oid(repo, &oid).map_err(|e| e.message)?;
+    let commit_oid = peel_to_commit_oid(repo, &oid)?;
 
     let pin_dig = extract_blake3_pin_from_refname(&full_ref)?;
     let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {
         format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))
     })?;
 
-    let mut report = inspect_commit_chain_oid(repo, &ctx, &commit_oid, want_dig.as_ref(), !no_shallow, true).map_err(|e| e.message)?;
+    let mut report = inspect_commit_chain_oid(repo, &ctx, &commit_oid, want_dig.as_ref(), !no_shallow, true)?;
     if verify_submodules && report.status == CommitmentStatus::Verified {
-        verify_checked_out_submodules_oid_with_options(repo, &ctx, &mut report, !no_shallow).map_err(|e| e.message)?;
+        verify_checked_out_submodules_oid_with_options(repo, &ctx, &mut report, !no_shallow)?;
     }
     Ok(report)
 }
@@ -601,12 +595,9 @@ pub fn format_verify_report_oid_json(report: &VerifyReportOid) -> String {
             ("shallow_boundary", items.join(", "))
         }
     };
-    let (commit_key, legacy_gl_key) = match report.commit_oid.format() {
-        ObjectFormat::Sha1 => ("commit_sha1", "legacy_sha1_gitlinks"),
-        ObjectFormat::Sha256 => ("commit_sha256", "legacy_sha256_gitlinks"),
-    };
+    let fmt_str = report.commit_oid.format().as_str();
     format!(
-        "{{\n  \"profile\": {},\n  \"{commit_key}\": {},\n  \"blake3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"{legacy_gl_key}\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}\n}}",
+        "{{\n  \"profile\": {},\n  \"commit_{fmt_str}\": {},\n  \"blake3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"legacy_{fmt_str}_gitlinks\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}\n}}",
         json_escape(CANONICAL_PROFILE_ID),
         json_escape(&report.commit_oid.to_hex()),
         json_escape(report.status.kind_name()),
@@ -640,14 +631,11 @@ pub fn format_verify_report_oid_human(rev: &str, report: &VerifyReportOid) -> Re
         AncestryCoverageOid::CompleteToRoots => "complete_to_roots".to_owned(),
         AncestryCoverageOid::ShallowBoundary { grafts } => format!("shallow_boundary ({} graft(s))", grafts.len()),
     };
-    let legacy_gl_label = match report.commit_oid.format() {
-        ObjectFormat::Sha1 => "legacy-sha1",
-        ObjectFormat::Sha256 => "legacy-sha256",
-    };
+    let fmt_str = report.commit_oid.format().as_str();
     let sub_line = if report.submodules.legacy_sha1_gitlinks > 0 || report.submodules.asserted_blake3_gitlinks > 0 || report.submodules.verified_submodules > 0
     {
         format!(
-            "\n  submodules: {} {legacy_gl_label}, {} asserted-blake3, {} verified",
+            "\n  submodules: {} legacy-{fmt_str}, {} asserted-blake3, {} verified",
             report.submodules.legacy_sha1_gitlinks, report.submodules.asserted_blake3_gitlinks, report.submodules.verified_submodules
         )
     } else {
@@ -680,9 +668,8 @@ pub fn format_verify_report_human(rev: &str, report: &VerifyReport) -> Result<St
 /// Check a single revision's BLAKE3 chain plus optional `--expect` / `+blake3-` digest pins.
 pub fn check_revision(repo: &mut GitRepo, rev: &str, expected_digest: Option<&B3Digest>, no_shallow: bool) -> Result<String, String> {
     let report = inspect_revision_oid(repo, rev, expected_digest, no_shallow, false)?;
-    match &report.status {
-        CommitmentStatus::Malformed { message } | CommitmentStatus::DigestMismatch { message } => return Err(message.clone()),
-        _ => {}
+    if let Some(msg) = report.status.failure_message() {
+        return Err(msg.to_owned());
     }
     format_verify_report_oid_human(rev, &report)
 }
@@ -703,9 +690,7 @@ pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result
             let head_oid = repo.rev_parse_oid("HEAD")?;
             refs.push(("HEAD".to_owned(), head_oid));
         }
-        _ => {
-            return Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&sym.stderr).trim()));
-        }
+        _ => return Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&sym.stderr).trim())),
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
@@ -754,7 +739,7 @@ pub fn coverage_report_verbose(repo: &mut GitRepo, verbose: bool) -> Result<Stri
             Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
         };
         total_refs += 1;
-        let rep = verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, false, &mut session).map_err(|e| e.message)?;
+        let rep = verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, false, &mut session)?;
         if rep.tip_carries_lines {
             carrying_refs += 1;
         } else {

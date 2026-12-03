@@ -1,5 +1,5 @@
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{CommitmentStatus, peel_to_commit_oid, verify_commit_chain_oid};
+use git_bolt::chain::{peel_to_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
@@ -18,7 +18,7 @@ Commands:
   git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
-  git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
+  git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck [--no-shallow]                   verify all refs in the repository
   git bolt version
 ";
@@ -58,45 +58,68 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
-    let (mut global, mut local) = (false, false);
-    for a in args {
-        match a.as_str() {
-            "--global" => global = true,
-            "--local" => local = true,
-            other => return Err(format!("unknown option: {other}")),
+#[derive(Default)]
+struct ScopeFlags {
+    global: bool,
+    local: bool,
+}
+
+impl ScopeFlags {
+    fn take(&mut self, arg: &str) -> bool {
+        match arg {
+            "--global" => {
+                self.global = true;
+                true
+            }
+            "--local" => {
+                self.local = true;
+                true
+            }
+            _ => false,
         }
     }
-    if global && local {
-        return Err("cannot pass both --global and --local".into());
+
+    fn resolve(self, default_global: bool) -> Result<bool, String> {
+        if self.global && self.local {
+            return Err("cannot pass both --global and --local".into());
+        }
+        Ok(if default_global { !self.local } else { self.global })
     }
-    let global = !local;
+}
+
+fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
+    let mut scope = ScopeFlags::default();
+    for a in args {
+        if !scope.take(a) {
+            return Err(format!("unknown option: {a}"));
+        }
+    }
+    let global = scope.resolve(true)?;
+    let label = if global { "global" } else { "local" };
     if enable {
         enable_bolt(global)?;
-        let scope = if global { "global" } else { "repository" };
-        println!("Enabled git-bolt ({scope} native Git hooks `hook.bolt-*`; `core.hooksPath` untouched).");
+        println!("Enabled git-bolt ({label} native Git hooks `hook.bolt-*`; `core.hooksPath` untouched).");
     } else {
         disable_bolt(global)?;
-        println!("Disabled git-bolt ({}).", if global { "global" } else { "local" });
+        println!("Disabled git-bolt ({label}).");
     }
     Ok(())
 }
 
 fn cmd_policy(args: &[String]) -> Result<(), String> {
     let mut missing: Option<&str> = None;
-    let (mut global, mut local) = (false, false);
+    let mut scope = ScopeFlags::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        if scope.take(arg) {
+            continue;
+        }
         match arg.as_str() {
             "--missing" => missing = Some(it.next().ok_or("--missing requires ignore, warn, or error")?.as_str()),
-            "--global" => global = true,
-            "--local" => local = true,
             other => return Err(format!("unknown option for policy: {other}")),
         }
     }
-    if global && local {
-        return Err("cannot pass both --global and --local".into());
-    }
+    let global = scope.resolve(false)?;
     let pol = missing.ok_or("usage: git bolt policy --missing ignore|warn|error [--global | --local]")?;
     set_missing_policy(global, pol)?;
     println!("Set bolt.missing = {pol} ({}).", if global { "global" } else { "local" });
@@ -123,9 +146,9 @@ fn cmd_id(args: &[String]) -> Result<(), String> {
     let rev = args.first().map_or("HEAD", String::as_str);
     let mut repo = GitRepo::open(None)?;
     let oid = repo.rev_parse_oid(rev)?;
-    let commit_oid = peel_to_commit_oid(&mut repo, &oid).map_err(|e| e.message)?;
+    let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
     let ctx = ContextKeys::new();
-    let report = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
+    let report = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, true, true)?;
     let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
     println!("{}", to_hex(&dig));
     Ok(())
@@ -170,8 +193,8 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
                 report.submodules.asserted_blake3_gitlinks
             ));
         }
-    } else if let CommitmentStatus::Malformed { message } | CommitmentStatus::DigestMismatch { message } = &report.status {
-        return Err(message.clone());
+    } else if let Some(msg) = report.status.failure_message() {
+        return Err(msg.to_owned());
     }
     if !json {
         println!("{}", format_verify_report_oid_human(target, &report)?);

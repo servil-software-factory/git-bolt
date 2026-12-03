@@ -85,8 +85,8 @@ CONTROLS = [
     (
         "skip_dup_tree_entry_reject",
         "src/canonical.rs",
-        "if !seen_names.insert(e.name.as_slice()) {",
-        "if false && !seen_names.insert(e.name.as_slice()) {",
+        "if !self.seen_names.insert(name) {",
+        "if false && !self.seen_names.insert(name) {",
     ),
     (
         "skip_tag_type_check",
