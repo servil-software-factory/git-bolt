@@ -481,6 +481,13 @@ pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>,
         .collect()
 }
 
+fn open_repo_for_ref_tx() -> Result<GitRepo, String> {
+    match env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
+        Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),
+        None => GitRepo::open(None),
+    }
+}
+
 pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
     if env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
         return Ok(());
@@ -501,14 +508,14 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
     });
     if !needs_repo {
         if let Some(fmt) = detected_fmt
-            && let Ok(repo) = GitRepo::open(None)
+            && let Ok(repo) = open_repo_for_ref_tx()
             && fmt != repo.object_format
         {
             return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
         }
         return Ok(());
     }
-    let mut repo = GitRepo::open(None)?;
+    let mut repo = open_repo_for_ref_tx()?;
     if let Some(fmt) = detected_fmt
         && fmt != repo.object_format
     {

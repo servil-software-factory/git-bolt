@@ -940,3 +940,59 @@ fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Issue #75: Global `git-bolt` must not break `git clone` when invoked from either a non-Git
+/// directory or from inside a different Git repository (Git passes the newly cloned repo via
+/// `GIT_DIR` to `reference-transaction` hooks while keeping `cwd` at the caller's directory).
+#[test]
+fn issue_75_global_git_clone_honors_git_dir_from_non_repo_and_other_repo() {
+    let root = temp_dir("issue-75-clone");
+    let home = root.join("home");
+    let upstream = root.join("upstream");
+    let other_repo = root.join("other-repo");
+    let non_repo = root.join("non-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&upstream).unwrap();
+    fs::create_dir_all(&other_repo).unwrap();
+    fs::create_dir_all(&non_repo).unwrap();
+
+    run_git(&upstream, &home, &["init", "-b", "main"]);
+    fs::write(upstream.join("a.txt"), "hello\n").unwrap();
+    run_git(&upstream, &home, &["add", "a.txt"]);
+    run_git(&upstream, &home, &["commit", "-m", "initial"]);
+
+    run_git(&other_repo, &home, &["init", "-b", "main"]);
+    fs::write(other_repo.join("b.txt"), "unrelated\n").unwrap();
+    run_git(&other_repo, &home, &["add", "b.txt"]);
+    run_git(&other_repo, &home, &["commit", "-m", "unrelated"]);
+
+    // Enable global hooks (only if Git 2.56+ native hooks are supported).
+    let en = run_bolt_raw(&non_repo, &home, &["enable"]);
+    if !en.status.success() {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    // 1. `git clone` from a non-Git directory must succeed.
+    let dest1 = root.join("dest-from-non-repo");
+    run_git(&non_repo, &home, &["clone", upstream.to_str().unwrap(), dest1.to_str().unwrap()]);
+    assert!(dest1.join("a.txt").exists());
+
+    // 2. `git clone` from inside another Git repository must succeed (not look up cloned OIDs in `other_repo`).
+    let dest2 = root.join("dest-from-other-repo");
+    run_git(&other_repo, &home, &["clone", upstream.to_str().unwrap(), dest2.to_str().unwrap()]);
+    assert!(dest2.join("a.txt").exists());
+
+    // 3. `git clone` of a SHA-256 repository from inside a SHA-1 repository must also succeed.
+    let upstream256 = root.join("upstream-256");
+    fs::create_dir_all(&upstream256).unwrap();
+    run_git(&upstream256, &home, &["init", "--object-format=sha256", "-b", "main"]);
+    fs::write(upstream256.join("s.txt"), "sha256\n").unwrap();
+    run_git(&upstream256, &home, &["add", "s.txt"]);
+    run_git(&upstream256, &home, &["commit", "-m", "sha256 commit"]);
+    let dest3 = root.join("dest-sha256-from-sha1");
+    run_git(&other_repo, &home, &["clone", upstream256.to_str().unwrap(), dest3.to_str().unwrap()]);
+    assert!(dest3.join("s.txt").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

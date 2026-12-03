@@ -291,8 +291,20 @@ pub(crate) fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Comma
 
 impl GitRepo {
     pub fn open(dir: Option<&Path>) -> Result<Self, String> {
+        Self::open_internal(dir, None)
+    }
+
+    /// Open a repository at an explicit `GIT_DIR` (used by `reference-transaction` hooks during
+    /// `git clone` / `git --git-dir=...`, where Git runs from the caller's cwd and passes the target
+    /// repository via `GIT_DIR`), while still scrubbing `GIT_OBJECT_DIRECTORY`,
+    /// `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE`.
+    pub(crate) fn open_with_git_dir(git_dir: &Path) -> Result<Self, String> {
+        Self::open_internal(None, Some(git_dir))
+    }
+
+    fn open_internal(dir: Option<&Path>, explicit_git_dir: Option<&Path>) -> Result<Self, String> {
         let real_git = resolve_real_git()?;
-        let mut cmd = scrubbed_git_cmd(&real_git, None);
+        let mut cmd = scrubbed_git_cmd(&real_git, explicit_git_dir);
         if let Some(d) = dir {
             cmd.arg("-C").arg(d);
         }
@@ -336,7 +348,7 @@ impl GitRepo {
         let work_tree_path = if is_bare {
             None
         } else {
-            let mut wt_cmd = scrubbed_git_cmd(&real_git, None);
+            let mut wt_cmd = scrubbed_git_cmd(&real_git, explicit_git_dir);
             if let Some(d) = dir {
                 wt_cmd.arg("-C").arg(d);
             }
