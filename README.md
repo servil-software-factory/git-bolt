@@ -1,5 +1,52 @@
 # git-bolt
 
+**git-bolt** is a transparent overlay that stamps every commit you create with a 256-bit BLAKE3 hash of its full tree and prior history. It does this via native Git hooks, so stock Git and your collaborators keep working exactly as before.
+
+- **SHA-1 is broken.** Many Git repositories still name every commit with SHA-1.
+- **Migrating to SHA-256** makes repos safer, but it is burdensome and has significant DevOps trade-offs.
+- **git-bolt was built to help** make your repository safer with a fast and easy implementation.
+
+## Quickstart with git-bolt
+
+**Step 1.** Check environment (Git and Rust)
+
+```sh
+git --version
+# must be ≥ 2.56
+
+rustc --version
+# must be stable (edition 2024)
+```
+
+**Step 2.** Install **git-bolt**
+
+```sh
+# install from crates.io
+cargo install git-bolt --locked
+
+# check installation
+git bolt --version
+```
+
+**Step 3.** Enable git-bolt on your machine
+
+```sh
+git bolt enable
+# registers native hook.bolt-* entries (default: --global); prints nothing on success
+```
+
+**Step 4.** Verify on your next commit
+
+```sh
+git commit --allow-empty -m "try git-bolt"
+# stderr shows: git-bolt: blake3 <64-hex> (sha1 <7-hex>)
+
+git bolt fsck
+# verifies BLAKE3 chains across all refs in the repo
+```
+
+## Introduction
+
 SHA-1 is broken. In 2017, researchers published two different PDFs with the same SHA-1 hash, and later work made chosen-prefix collisions practical. Many Git repositories still name every commit with SHA-1.
 
 Git's native SHA-256 format is now supported on GitHub, while existing SHA-1 repositories continue relying on SHA1DC's collision-technique detector until they are converted.
