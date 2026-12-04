@@ -1,6 +1,6 @@
 # Contributing
 
-> Status: experimental, unsupported, pre-1.0. See [README.md](README.md).
+> Status: **Official 1.x** (Servil Software Factory). See [README.md](README.md).
 
 ## Prerequisites
 
