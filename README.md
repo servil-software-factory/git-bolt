@@ -89,10 +89,10 @@ permissions:
 jobs:
   merge:
     if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/bolt-merge')
-    uses: servil-software-factory/.github/.github/workflows/bolt-merge.yml@b03d6ee1e8dc4c8312e8010d24071775b5b1787f
+    uses: servil-software-factory/.github/.github/workflows/bolt-merge.yml@e91e461f710bb10b9b00d725ce51cfe39d182999
 ```
 
-Collaborators with `write`, `maintain`, or `admin` permission comment `/bolt-merge` (or `/bolt-merge squash`) on an open, green PR; the workflow performs a zero-checkout bare-repo `git merge-tree` + `git commit-tree`, stamps and strictly verifies the merge commit with the SHA-256-verified `git-bolt 1.1.0` binary, and pushes atomically fast-forward. A standalone self-hosted GitHub App is also available at [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
+Collaborators with `write`, `maintain`, or `admin` permission comment `/bolt-merge` (or `/bolt-merge squash`) on an open, green PR; the workflow performs a zero-checkout bare-repo `git merge-tree` + `git commit-tree`, stamps and strictly verifies the merge commit with the SHA-256-verified `git-bolt 1.2.1` binary, and pushes atomically fast-forward. A standalone self-hosted GitHub App is also available at [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
 
 ## Everyday commands
 
