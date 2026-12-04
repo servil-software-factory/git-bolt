@@ -108,18 +108,12 @@ pub(crate) struct HeaderBlock<'a> {
 /// matching `header_bytes.split(|&b| b == b'\n')` line boundaries verbatim (including
 /// empty `header_bytes`, trailing `\n`, and leading orphan continuations).
 pub(crate) struct HeaderBlocks<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    done: bool,
+    remaining: Option<&'a [u8]>,
 }
 
 impl<'a> HeaderBlocks<'a> {
     pub(crate) fn new(header_bytes: &'a [u8]) -> Self {
-        Self { bytes: header_bytes, pos: 0, done: false }
-    }
-
-    fn peek_line_end(&self, start: usize) -> usize {
-        self.bytes[start..].iter().position(|&b| b == b'\n').map_or(self.bytes.len(), |rel| start + rel)
+        Self { remaining: Some(header_bytes) }
     }
 }
 
@@ -127,30 +121,15 @@ impl<'a> Iterator for HeaderBlocks<'a> {
     type Item = HeaderBlock<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let start = self.pos;
-        let first_end = self.peek_line_end(start);
-        let first_line = &self.bytes[start..first_end];
-        let first = if first_line.starts_with(b" ") { None } else { Some(first_line) };
+        let rem = self.remaining?;
+        let first_end = rem.iter().position(|&b| b == b'\n').unwrap_or(rem.len());
+        let first = (!rem[..first_end].starts_with(b" ")).then_some(&rem[..first_end]);
         let mut end = first_end;
-        loop {
-            if end == self.bytes.len() {
-                self.done = true;
-                self.pos = end;
-                break;
-            }
-            let next_start = end + 1;
-            let next_end = self.peek_line_end(next_start);
-            if self.bytes[next_start..next_end].starts_with(b" ") {
-                end = next_end;
-            } else {
-                self.pos = next_start;
-                break;
-            }
+        while end < rem.len() && rem.get(end + 1) == Some(&b' ') {
+            end = rem[end + 1..].iter().position(|&b| b == b'\n').map_or(rem.len(), |rel| end + 1 + rel);
         }
-        Some(HeaderBlock { first, raw: &self.bytes[start..end] })
+        self.remaining = (end < rem.len()).then(|| &rem[end + 1..]);
+        Some(HeaderBlock { first, raw: &rem[..end] })
     }
 }
 

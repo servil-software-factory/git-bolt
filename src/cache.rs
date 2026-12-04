@@ -156,36 +156,27 @@ impl PackInfo {
         self.oids.len() / self.format.oid_len()
     }
 
-    fn oid_at(&self, idx: usize) -> Option<&[u8]> {
-        let width = self.format.oid_len();
-        let start = idx.checked_mul(width)?;
-        let end = start.checked_add(width)?;
-        self.oids.get(start..end)
+    fn contains_raw<const N: usize>(&self, target: &[u8; N]) -> bool {
+        let (chunks, rem) = self.oids.as_chunks::<N>();
+        if !rem.is_empty() {
+            return false;
+        }
+        let b = usize::from(target[0]);
+        let lo = if b == 0 { 0 } else { usize::try_from(self.fanout[b - 1]).unwrap_or(0) };
+        let hi = usize::try_from(self.fanout[b]).unwrap_or(0);
+        chunks.get(lo..hi).is_some_and(|bucket| bucket.binary_search(target).is_ok())
+    }
+
+    fn contains_bytes(&self, target: &[u8]) -> bool {
+        match (self.format, target.len()) {
+            (ObjectFormat::Sha1, 20) => <&[u8; 20]>::try_from(target).is_ok_and(|t| self.contains_raw(t)),
+            (ObjectFormat::Sha256, 32) => <&[u8; 32]>::try_from(target).is_ok_and(|t| self.contains_raw(t)),
+            _ => false,
+        }
     }
 
     fn contains(&self, oid: &GitOid) -> bool {
-        if oid.format() != self.format {
-            return false;
-        }
-        let target = oid.as_bytes();
-        let b = usize::from(target[0]);
-        let mut lo = if b == 0 { 0 } else { usize::try_from(self.fanout[b - 1]).unwrap_or(0) };
-        let mut hi = usize::try_from(self.fanout[b]).unwrap_or(0);
-        if hi > self.object_count() || lo > hi {
-            return false;
-        }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let Some(cur) = self.oid_at(mid) else {
-                return false;
-            };
-            match cur.cmp(target) {
-                std::cmp::Ordering::Equal => return true,
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        false
+        oid.format() == self.format && self.contains_bytes(oid.as_bytes())
     }
 
     /// Strictly parse a Git pack `.idx` v2 file (SHA-1 or SHA-256) and verify its header,
@@ -404,28 +395,27 @@ impl ObjectIndex {
 
     fn check_disjoint(format: ObjectFormat, packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>) -> bool {
         let mut probes = 0usize;
-        let mut probe_disjoint = |p: &PackInfo, oid: &GitOid| -> bool {
+        let mut probe_disjoint = |p: &PackInfo, raw: &[u8]| -> bool {
             probes += 1;
-            probes <= MAX_OVERLAP_PROBES && !p.contains(oid)
+            probes <= MAX_OVERLAP_PROBES && !p.contains_bytes(raw)
         };
         for oid in loose.keys() {
-            if packs.iter().any(|p| !probe_disjoint(p, oid)) {
+            if packs.iter().any(|p| !probe_disjoint(p, oid.as_bytes())) {
                 return false;
             }
         }
+        let width = format.oid_len();
         for (i, pi) in packs.iter().enumerate() {
             let later = &packs[i + 1..];
             if later.is_empty() {
                 break;
             }
-            for idx in 0..pi.object_count() {
-                let Some(raw) = pi.oid_at(idx) else {
-                    return false;
-                };
-                let Ok(oid) = GitOid::from_bytes(raw, format) else {
-                    return false;
-                };
-                if later.iter().any(|pj| !probe_disjoint(pj, &oid)) {
+            let chunks = pi.oids.chunks_exact(width);
+            if !chunks.remainder().is_empty() {
+                return false;
+            }
+            for raw in chunks {
+                if later.iter().any(|pj| !probe_disjoint(pj, raw)) {
                     return false;
                 }
             }
@@ -544,10 +534,9 @@ impl DiskCache {
             && matches!(self.index.locate(oid), ObjectLocation::UniquePack(own_pack) if deps.0.binary_search(&own_pack).is_ok())
     }
 
+    /// Return a validated pack-only plain tree entry (maps stay empty whenever `!store_is_disjoint`
+    /// because every load and insertion checks `is_valid_pack_composite`).
     pub fn get_tree_plain(&self, oid: &GitOid) -> Option<(B3Digest, usize, usize, PackDeps)> {
-        if !self.index.store_is_disjoint {
-            return None;
-        }
         let e = self.trees_pack.get(oid)?;
         Some((e.dig, e.height, e.legacy_gl, e.deps.clone()))
     }
@@ -563,12 +552,9 @@ impl DiskCache {
         }
     }
 
-    /// Iterate all load-time-validated pack-only verified carrying commits (empty if the store is
-    /// not disjoint; callers are responsible for excluding shallow repositories).
+    /// Iterate all load-time-validated pack-only verified carrying commits (empty whenever
+    /// `!store_is_disjoint`; callers are responsible for excluding shallow repositories).
     pub fn verified_commits(&self) -> Vec<(GitOid, B3Digest, usize, PackDeps)> {
-        if !self.index.store_is_disjoint {
-            return Vec::new();
-        }
         self.verified_commits.iter().map(|(&oid, e)| (oid, e.dig, e.legacy_gl, e.deps.clone())).collect()
     }
 

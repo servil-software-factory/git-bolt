@@ -370,7 +370,7 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
-    let mut session = VerifySession::new_with_disk_cache(true, &repo.common_dir, repo.object_format, repo.has_shallow_grafts());
+    let mut session = VerifySession::new_with_disk_cache(true);
 
     for u in updates {
         let new_oid = match &u.target {

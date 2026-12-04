@@ -72,8 +72,8 @@ impl GpgLike {
 
     fn validate_wire(self, armor: &str) -> Result<(), String> {
         match self {
-            Self::OpenPgp => extract_openpgp_signer_id(armor).map(|_| ()),
-            Self::X509 => extract_x509_signer_id(armor).map(|_| ()),
+            Self::OpenPgp => validate_openpgp_wire(armor),
+            Self::X509 => validate_x509_wire(armor),
         }
     }
 }
@@ -556,16 +556,9 @@ fn take_len_prefixed<'a>(input: &mut &'a [u8], width: usize, err: &str) -> Resul
     take_bytes(input, len, err)
 }
 
-fn tagged_id(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut id = Vec::with_capacity(1 + bytes.len());
-    id.push(tag);
-    id.extend_from_slice(bytes);
-    id
-}
-
-/// Extract canonical signer identity (Issuer Fingerprint if present, else Issuer Key ID)
-/// from an ASCII-armored OpenPGP signature packet (RFC 4880 / RFC 9580).
-pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> {
+/// Validate an ASCII-armored OpenPGP signature packet (RFC 4880 / RFC 9580) carries
+/// exactly one signature packet with an eligible issuer fingerprint or issuer key ID.
+fn validate_openpgp_wire(armor: &str) -> Result<(), String> {
     let pkt = dearmor(armor, &["PGP SIGNATURE"], true, "OpenPGP")?;
     let (tag, body) = parse_openpgp_packet(&pkt)?;
     if tag != 2 || body.is_empty() {
@@ -576,29 +569,21 @@ pub(crate) fn extract_openpgp_signer_id(armor: &str) -> Result<Vec<u8>, String> 
             if body.len() < 15 || body[1] != 5 {
                 return Err("truncated OpenPGP v3 signature packet".into());
             }
-            Ok(tagged_id(16, &body[7..15]))
+            Ok(())
         }
         4 | 6 => {
             let width = if body[0] == 4 { 2 } else { 4 };
             let mut cur = body.get(4..).ok_or("truncated OpenPGP signature packet")?;
             let hashed = take_len_prefixed(&mut cur, width, "truncated OpenPGP hashed subpackets")?;
             let unhashed = take_len_prefixed(&mut cur, width, "truncated OpenPGP unhashed subpackets")?;
-            let mut fp: Option<Vec<u8>> = None;
-            let mut key_id: Option<Vec<u8>> = None;
             // Only accept Issuer Fingerprint (subpacket 33) from the authenticated `hashed`
             // area; fall back to `unhashed` Issuer Key ID (16) for legacy v4 signatures only
             // when `hashed` carries neither 33 nor 16 (never scan `unhashed` for v6).
-            scan_openpgp_subpackets(hashed, &mut fp, &mut key_id, true)?;
-            if body[0] == 4 && fp.is_none() && key_id.is_none() {
-                scan_openpgp_subpackets(unhashed, &mut fp, &mut key_id, false)?;
+            let mut found_issuer = scan_openpgp_subpackets(hashed, true)?;
+            if body[0] == 4 && !found_issuer {
+                found_issuer = scan_openpgp_subpackets(unhashed, false)?;
             }
-            if let Some(f) = fp {
-                Ok(tagged_id(33, &f))
-            } else if let Some(k) = key_id {
-                Ok(tagged_id(16, &k))
-            } else {
-                Err("OpenPGP signature packet lacks issuer fingerprint or key ID".into())
-            }
+            if found_issuer { Ok(()) } else { Err("OpenPGP signature packet lacks issuer fingerprint or key ID".into()) }
         }
         v => Err(format!("unsupported OpenPGP signature version {v}")),
     }
@@ -666,7 +651,8 @@ fn parse_openpgp_packet(pkt: &[u8]) -> Result<(u8, &[u8]), String> {
     Ok((tag, &pkt[hdr_len..end]))
 }
 
-fn scan_openpgp_subpackets(mut area: &[u8], fp: &mut Option<Vec<u8>>, key_id: &mut Option<Vec<u8>>, allow_fp: bool) -> Result<(), String> {
+fn scan_openpgp_subpackets(mut area: &[u8], allow_fp: bool) -> Result<bool, String> {
+    let mut found_issuer = false;
     while !area.is_empty() {
         let (len, hdr): (usize, usize) = match area[0] {
             0..=191 => (usize::from(area[0]), 1),
@@ -693,14 +679,12 @@ fn scan_openpgp_subpackets(mut area: &[u8], fp: &mut Option<Vec<u8>>, key_id: &m
         let body = &area[hdr..end];
         let sub_type = body[0] & 0x7f;
         let data = &body[1..];
-        if allow_fp && sub_type == 33 && matches!((data.first(), data.len()), (Some(4), 21) | (Some(5 | 6), 33)) && fp.is_none() {
-            *fp = Some(data.to_vec());
-        } else if sub_type == 16 && data.len() == 8 && key_id.is_none() {
-            *key_id = Some(data.to_vec());
+        if (allow_fp && sub_type == 33 && matches!((data.first(), data.len()), (Some(4), 21) | (Some(5 | 6), 33))) || (sub_type == 16 && data.len() == 8) {
+            found_issuer = true;
         }
         area = &area[end..];
     }
-    Ok(())
+    Ok(found_issuer)
 }
 
 const MAX_ASN1_DEPTH: usize = 16;
@@ -714,8 +698,9 @@ fn take_asn1_tag<'a>(input: &mut &'a [u8], expected: u8, depth: usize, err: &str
     Ok(val)
 }
 
-/// Extract the exact raw DER `SignerIdentifier` (`sid`) from an X.509 CMS `SignedData` signature.
-pub(crate) fn extract_x509_signer_id(armor: &str) -> Result<Vec<u8>, String> {
+/// Validate an X.509 CMS `SignedData` signature carries exactly one `SignerInfo`
+/// with a valid DER `SignerIdentifier` (`SEQUENCE` or `[0]`).
+fn validate_x509_wire(armor: &str) -> Result<(), String> {
     let der = dearmor(armor, &["SIGNED MESSAGE", "SIGNATURE"], false, "X.509")?;
     let mut root = der.as_slice();
     let mut ci = take_asn1_tag(&mut root, 0x30, 0, "X.509 CMS ContentInfo is not a SEQUENCE")?;
@@ -742,12 +727,11 @@ pub(crate) fn extract_x509_signer_id(armor: &str) -> Result<Vec<u8>, String> {
         return Err("X.509 CMS must contain exactly one SignerInfo".into());
     }
     let _ = take_asn1_tag(&mut si, 0x02, 5, "X.509 CMS SignerInfo missing version")?;
-    let (sid_t, _, after_sid) = read_asn1_tlv(si, 5)?;
+    let (sid_t, _, _) = read_asn1_tlv(si, 5)?;
     if sid_t != 0x30 && sid_t != 0x80 {
         return Err("unexpected X.509 CMS SignerIdentifier tag".into());
     }
-    let sid_len = si.len().checked_sub(after_sid.len()).ok_or("X.509 sid length underflow")?;
-    Ok(si[..sid_len].to_vec())
+    Ok(())
 }
 
 fn read_asn1_tlv(input: &[u8], depth: usize) -> Result<(u8, &[u8], &[u8]), String> {
