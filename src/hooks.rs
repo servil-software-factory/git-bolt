@@ -122,8 +122,10 @@ pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
 
 /// Read up to `limit` bytes from stdin, failing closed if more bytes are present.
 pub fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
+    let take_n = limit.checked_add(1).ok_or_else(|| "stdin limit too large".to_string())?;
+    let take_u64 = u64::try_from(take_n).map_err(|_| "stdin limit too large".to_string())?;
     let mut buf = Vec::new();
-    let mut limited = io::stdin().take(u64::try_from(limit + 1).unwrap());
+    let mut limited = io::stdin().take(take_u64);
     limited.read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
     if buf.len() > limit {
         return Err(format!("stdin exceeds {limit}-byte limit"));

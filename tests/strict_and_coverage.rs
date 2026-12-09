@@ -436,6 +436,7 @@ fn shared_policy_and_seam_helpers_work() {
     assert_eq!(MissingPolicy::parse("warn").unwrap().as_str(), "warn");
     assert_eq!(MissingPolicy::parse("error").unwrap().as_str(), "error");
     assert!(MissingPolicy::parse("bogus").is_err());
+    assert!(git_bolt::hooks::read_bounded_stdin(usize::MAX).is_err(), "usize::MAX limit must fail closed without wrapping");
 
     assert_eq!(enforce_missing_policy(MissingPolicy::Ignore, "refs/remotes/origin/main").unwrap(), None);
     assert!(enforce_missing_policy(MissingPolicy::Warn, "refs/remotes/origin/main").unwrap().is_some());
