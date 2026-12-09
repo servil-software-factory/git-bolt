@@ -1848,8 +1848,10 @@ pub(crate) enum StampOutcome {
     Stamped { new_oid: GitOid, b3_commit: B3Digest, resigned: bool },
 }
 
-/// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale (`Sha1` or `Sha256`).
-pub fn add_blake3_headers_to_commit_oid(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, String> {
+/// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale
+/// (`Sha1` or `Sha256`), preserving structured [`ChainError`] diagnostics (such as
+/// [`ChainErrorKind::ShallowBoundary`]).
+pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
     let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
     let outcome = stamp_commit_in_cache(repo, oid, &mut cache, false)?;
     match outcome {
@@ -1861,6 +1863,11 @@ pub fn add_blake3_headers_to_commit_oid(repo: &mut GitRepo, oid: &GitOid) -> Res
     }
 }
 
+/// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale (`Sha1` or `Sha256`).
+pub fn add_blake3_headers_to_commit_oid(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, String> {
+    add_blake3_headers_to_commit_oid_typed(repo, oid).map_err(|e| e.message)
+}
+
 /// Add `bolt-*` headers to a SHA-1 commit (1.x compatibility API).
 pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid, String> {
     repo.require_sha1("add_blake3_headers_to_commit")?;
@@ -1869,8 +1876,8 @@ pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid
 
 /// Stamp commit `oid` with `bolt-*` headers using `cache` (without persisting it yet so hook
 /// callers can commit the cache to disk strictly after `git update-ref` succeeds).
-pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache, resign_signed: bool) -> Result<StampOutcome, String> {
-    let (kind, raw) = repo.read_object_oid(oid)?;
+pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache, resign_signed: bool) -> Result<StampOutcome, ChainError> {
+    let (kind, raw) = repo.read_object_oid(oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
         return Ok(StampOutcome::Unchanged);
     }
@@ -1888,7 +1895,7 @@ pub(crate) fn stamp_parsed_commit_in_cache(
     parsed: &ParsedCommitOid,
     cache: &mut DigestCache,
     resign_signed: bool,
-) -> Result<StampOutcome, String> {
+) -> Result<StampOutcome, ChainError> {
     let fmt = repo.object_format;
     if matches!(parsed.class, CommitClassOid::Carrying { .. }) {
         return Ok(StampOutcome::Unchanged);
@@ -1940,6 +1947,6 @@ pub(crate) fn stamp_parsed_commit_in_cache(
         None => (carrying_unsigned, false),
     };
 
-    let new_oid = repo.hash_object_write_oid(ObjKind::Commit, &final_bytes)?;
+    let new_oid = repo.hash_object_write_oid(ObjKind::Commit, &final_bytes).map_err(|msg| ChainError { kind: ChainErrorKind::StoreFailure, message: msg })?;
     Ok(StampOutcome::Stamped { new_oid, b3_commit, resigned })
 }

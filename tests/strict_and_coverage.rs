@@ -424,3 +424,55 @@ fn rc121_sha256_submodule_hint_names_exact_replacement() {
     assert!(err.message.contains("verify_checked_out_submodules_oid_with_options"), "expected exact replacement hint, got: {}", err.message);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shared_policy_and_seam_helpers_work() {
+    use git_bolt::chain::{ChainError, VerifySession, add_blake3_headers_to_commit_oid_typed};
+    use git_bolt::git::{GitOid, resolve_real_git_with, scrubbed_git_cmd};
+    use git_bolt::hex::is_lower_hex;
+    use git_bolt::hooks::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
+
+    assert_eq!(MissingPolicy::parse("ignore").unwrap().as_str(), "ignore");
+    assert_eq!(MissingPolicy::parse("warn").unwrap().as_str(), "warn");
+    assert_eq!(MissingPolicy::parse("error").unwrap().as_str(), "error");
+    assert!(MissingPolicy::parse("bogus").is_err());
+
+    assert_eq!(enforce_missing_policy(MissingPolicy::Ignore, "refs/remotes/origin/main").unwrap(), None);
+    assert!(enforce_missing_policy(MissingPolicy::Warn, "refs/remotes/origin/main").unwrap().is_some());
+    assert!(enforce_missing_policy(MissingPolicy::Error, "refs/remotes/origin/main").is_err());
+
+    assert!(is_lower_hex("0123456789abcdef"));
+    assert!(!is_lower_hex("0123456789ABCDEF"));
+    assert!(!is_lower_hex("xyz"));
+
+    let git_path = resolve_real_git_with("GIT_BOLT_NONEXISTENT_TEST_OVERRIDE", None).expect("find real git");
+    let cmd = scrubbed_git_cmd(&git_path, None);
+    assert_eq!(cmd.get_program(), git_path.as_os_str());
+    let _: fn(&mut GitRepo, &GitOid) -> Result<GitOid, ChainError> = add_blake3_headers_to_commit_oid_typed;
+
+    let root = temp_dir("shared-seam-helpers");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git(&repo_dir, &home, &["config", "user.email", "t@example.com"]);
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo_dir, &home, &["add", "a.txt"]);
+    run_git(&repo_dir, &home, &["commit", "-m", "plain"]);
+
+    let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
+    assert_eq!(load_missing_policy(&repo).unwrap(), MissingPolicy::Ignore);
+    let head = repo.rev_parse_oid("HEAD").unwrap();
+    let ctx = ContextKeys::new();
+    let mut session = VerifySession::new(true);
+    // `refs/jj/` is treated as a local operational ref (exempt from `bolt.missing=error` on plain commits).
+    assert_eq!(verify_single_ref(&mut repo, &ctx, "refs/jj/keep/abc", &head, MissingPolicy::Error, false, &mut session).unwrap(), Some(false));
+    // Remote ref under `bolt.missing=error` fails closed on a plain commit.
+    assert!(verify_single_ref(&mut repo, &ctx, "refs/remotes/origin/main", &head, MissingPolicy::Error, false, &mut session).is_err());
+    // Typed stamping stamps the plain commit into a carrying commit.
+    let stamped = add_blake3_headers_to_commit_oid_typed(&mut repo, &head).unwrap();
+    assert_ne!(stamped, head);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -21,10 +21,9 @@
 //!    files are silently ignored (falling back to raw-byte hashing), and write failures never
 //!    abort a hook.
 
-use crate::canonical::B3Digest;
+use crate::canonical::{B3Digest, hash_with_context_key};
 use crate::git::{GitOid, ObjectFormat};
-use blake3_servil_core::throughput::context_key;
-use blake3_servil_core::{Mode, convenience, initialize};
+use crate::hex::is_lower_hex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
@@ -704,10 +703,6 @@ impl DiskCache {
     }
 }
 
-fn is_lower_hex(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn put_u32_count(out: &mut Vec<u8>, n: usize) -> Option<()> {
     out.extend_from_slice(&u32::try_from(n).ok()?.to_le_bytes());
     Some(())
@@ -744,9 +739,7 @@ fn write_section<V>(out: &mut Vec<u8>, map: &HashMap<GitOid, V>, budget: &mut us
 }
 
 fn compute_cache_checksum(body: &[u8]) -> B3Digest {
-    initialize();
-    let key = context_key(CTX_LOCAL_CACHE);
-    *convenience::hash_with(Mode::DeriveKeyWith(&key), body).as_bytes()
+    hash_with_context_key(CTX_LOCAL_CACHE, body)
 }
 
 fn encode_deps(out: &mut Vec<u8>, deps: &PackDeps) -> Option<()> {

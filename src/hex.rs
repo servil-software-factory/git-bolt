@@ -3,6 +3,11 @@
 pub const BLAKE3_PREFIX: &str = "blake3-";
 pub const BLAKE3_HEX_LEN: usize = 64;
 
+/// True iff every byte in `s` is lowercase ASCII hexadecimal (`0-9`, `a-f`).
+pub fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

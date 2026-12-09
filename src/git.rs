@@ -202,15 +202,24 @@ impl From<StoreError> for String {
 
 /// Locate the stock `git` executable (`GIT_BOLT_REAL_GIT`, `PATH`, or standard system paths).
 pub fn resolve_real_git() -> Result<PathBuf, String> {
-    let explicit = env::var("GIT_BOLT_REAL_GIT").ok().map(PathBuf::from).into_iter();
+    resolve_real_git_with("GIT_BOLT_REAL_GIT", None)
+}
+
+/// Locate the stock `git` executable, checking `env_override` first, then `PATH`, then standard
+/// system paths, while skipping any candidate whose canonical path matches `avoid_exe` (preventing
+/// recursion for `git` wrapper shims such as `jj-bolt-git`).
+pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Result<PathBuf, String> {
+    let avoid_canon = avoid_exe.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let explicit = env::var(env_override).ok().filter(|s| !s.is_empty()).map(PathBuf::from).into_iter();
     let on_path = env::var_os("PATH").into_iter().flat_map(|p| env::split_paths(&p).map(|d| d.join("git")).collect::<Vec<_>>());
     let fallbacks = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].into_iter().map(PathBuf::from);
     explicit
         .chain(on_path)
         .chain(fallbacks)
-        .find(|p| is_executable_file(p))
+        .filter(|p| is_executable_file(p))
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
-        .ok_or_else(|| "could not locate `git` executable on PATH".into())
+        .find(|p| avoid_canon.as_deref() != Some(p.as_path()))
+        .ok_or_else(|| format!("could not locate `git` executable on PATH (set {env_override} to override)"))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -287,7 +296,7 @@ pub struct GitRepo {
 /// Every Git subprocess in the crate flows through this helper so an exported `GIT_DIR`,
 /// `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, or `GIT_ALTERNATE_OBJECT_DIRECTORIES` can
 /// never steer discovery, object reads, or hook probes to another repository.
-pub(crate) fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
+pub fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(real_git);
     for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
         cmd.env_remove(var);

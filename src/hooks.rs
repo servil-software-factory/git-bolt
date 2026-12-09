@@ -16,15 +16,16 @@ use std::process::Command;
 
 const MAX_HOOK_STDIN_BYTES: usize = MAX_METADATA_OBJECT_BYTES;
 
+/// Missing-header enforcement mode from Git's `bolt.missing` config key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MissingPolicy {
+pub enum MissingPolicy {
     Ignore,
     Warn,
     Error,
 }
 
 impl MissingPolicy {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "ignore" => Ok(Self::Ignore),
             "warn" => Ok(Self::Warn),
@@ -33,12 +34,22 @@ impl MissingPolicy {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Ignore => "ignore",
             Self::Warn => "warn",
             Self::Error => "error",
         }
+    }
+}
+
+/// Enforce `bolt.missing` for an unpinned ref whose tip carries no BLAKE3 headers.
+/// Returns `Ok(Some(warning))` under `Warn`, `Ok(None)` under `Ignore`, or `Err` under `Error`.
+pub fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Option<String>, String> {
+    match policy {
+        MissingPolicy::Ignore => Ok(None),
+        MissingPolicy::Warn => Ok(Some(format!("ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)))),
+        MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
     }
 }
 
@@ -109,7 +120,8 @@ pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
     run_git_config(global, &["bolt.missing", parsed.as_str()], &[])
 }
 
-fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
+/// Read up to `limit` bytes from stdin, failing closed if more bytes are present.
+pub fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let mut limited = io::stdin().take(u64::try_from(limit + 1).unwrap());
     limited.read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
@@ -288,7 +300,8 @@ struct RefUpdateOid {
     target: RefTargetOid,
 }
 
-fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
+/// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
+pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
     match repo.config_get_checked("bolt.missing")? {
         None => Ok(MissingPolicy::Ignore),
         Some(raw) => MissingPolicy::parse(&raw),
@@ -296,8 +309,8 @@ fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
 }
 
 /// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
-/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/replace/*`, `*_HEAD`, `AUTO_MERGE`)
-/// that Git updates locally without incoming remote commits; these are still verified for
+/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/replace/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
+/// that Git or Jujutsu updates locally without incoming remote commits; these are still verified for
 /// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
 fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
     if is_bare {
@@ -310,11 +323,12 @@ fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
         || refname.starts_with("refs/bisect/")
         || refname.starts_with("refs/replace/")
         || refname.starts_with("refs/rewritten/")
+        || refname.starts_with("refs/jj/")
 }
 
 /// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` pins and `missing_policy`.
 /// Returns `Ok(Some(tip_carries_lines))` for commit/commit-tag targets, or `Ok(None)` for unpinned non-commits.
-fn verify_single_ref(
+pub fn verify_single_ref(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     refname: &str,
@@ -354,12 +368,11 @@ fn verify_single_ref(
     let report = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, b3_pin.as_ref(), false, session)
         .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
 
-    if !report.tip_carries_lines && !is_local_ref {
-        match missing_policy {
-            MissingPolicy::Error => return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
-            MissingPolicy::Warn => eprintln!("git-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
-            MissingPolicy::Ignore => {}
-        }
+    if !report.tip_carries_lines
+        && !is_local_ref
+        && let Some(warning) = enforce_missing_policy(missing_policy, refname)?
+    {
+        eprintln!("git-bolt: warning: {warning}");
     }
     Ok(Some(report.tip_carries_lines))
 }

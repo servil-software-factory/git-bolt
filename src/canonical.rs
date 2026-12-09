@@ -73,6 +73,13 @@ impl ContextKeys {
     }
 }
 
+/// One-shot domain-separated BLAKE3 digest (initializes SIMD dispatch once).
+pub(crate) fn hash_with_context_key(ctx: &str, data: &[u8]) -> B3Digest {
+    initialize();
+    let key = context_key(ctx);
+    *convenience::hash_with(Mode::DeriveKeyWith(&key), data).as_bytes()
+}
+
 /// Replace ASCII/Unicode control and bidirectional-formatting characters with `?` before printing.
 pub fn sanitize_for_tty(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
