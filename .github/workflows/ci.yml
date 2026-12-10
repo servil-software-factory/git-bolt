@@ -55,7 +55,12 @@ jobs:
         run: sh tools/ci-tools.sh nextest
 
       - name: Run full landing gate (tools/land.py)
+        if: matrix.os == 'ubuntu-24.04'
         run: python3 tools/land.py --skip-clean-check
+
+      - name: Run landing gate without serial planted-fault controls (macos-15)
+        if: matrix.os != 'ubuntu-24.04'
+        run: python3 tools/land.py --skip-clean-check --skip-controls
 
       - name: Package check (crates.io dry-run)
         if: matrix.os == 'ubuntu-24.04'
@@ -75,7 +80,8 @@ jobs:
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-24.04'
         env:
           CARGO_CAUSAL_REPO: https://github.com/servil-software-factory/cargo-causal.git
-          CARGO_CAUSAL_SHA: 1d361f1110913383a4b99d883ef0853981f5f8e3
+          CARGO_CAUSAL_SHA: 64e0bccce3ed4e5269c8dbfeeb66a769e15eb3b9
+          CARGO_CAUSAL_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
           rm -rf /tmp/cargo-causal-src

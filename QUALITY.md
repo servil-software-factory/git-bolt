@@ -82,7 +82,7 @@ Limit: these 15 controls confirm that the core verification and signing checks a
 ## Tested platforms and CI
 
 - Local development: macOS on Apple Silicon (`Darwin arm64`), Git 2.56.1.
-- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` and `macos-15`, running `python3 tools/land.py --skip-clean-check`, plus hash-pinned `cargo-causal` on pull requests (alongside the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits).
+- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` (full `tools/land.py`, including planted-fault `tools/controls.py`, Lean proofs, package check, and hash-pinned `cargo-causal` on PRs) and `macos-15` (`tools/land.py --skip-controls`: native build, nextest, and clean-`$HOME` real-user smoke suite), alongside the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits.
 - Windows: untested.
 
 ## Reproducing checks locally
