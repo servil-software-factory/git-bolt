@@ -21,28 +21,23 @@ rustc --version
 **Step 2.** Install **git-bolt**
 
 ```sh
-# install from crates.io
-cargo install git-bolt --locked
+cargo install git-bolt --locked  # install from crates.io
 
-# check installation
-git bolt --version
+git bolt --version  # check installation
 ```
 
 **Step 3.** Enable git-bolt on your machine
 
 ```sh
-git bolt enable
-# machine-wide by default (--local scopes to one repo); prints nothing on success
+git bolt enable  # --global by default (--local scopes to one repo)
 ```
 
 **Step 4.** Verify on your next commit
 
 ```sh
-git commit --allow-empty -m "try git-bolt"
-# stderr shows: git-bolt: blake3 <64-hex> (sha1 <7-hex>)
+git commit --allow-empty -m "try git-bolt"  # stderr shows: git-bolt: blake3 <64-hex> (sha1 <7-hex>)
 
-git bolt fsck
-# verify the whole repo
+git bolt fsck  # verify the whole repo
 ```
 
 Platform-specific Git 2.56+ setup (macOS Homebrew, Linux tarball) and prebuilt release binaries: [Install](#install).
