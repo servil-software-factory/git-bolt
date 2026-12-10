@@ -34,7 +34,7 @@ cargo causal --base main --locked          # verify RED->GREEN causal witness (s
 5. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
 6. `cargo nextest run --locked`
 7. `cargo test --doc --locked`
-8. `python3 tools/controls.py` (verifies all 6 planted-fault controls fail the test suite)
+8. `python3 tools/controls.py` (verifies all 16 planted-fault controls fail the test suite)
 
 ## Causal testing and commit trailers
 

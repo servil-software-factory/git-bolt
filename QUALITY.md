@@ -8,7 +8,7 @@ Following the Servil Software Factory manual, every protection layer below is st
 
 `Cargo.lock` contains three entries total:
 
-- `git-bolt` (this crate, ~4,090 lines of shipped Rust across eight focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain.rs`, `hooks.rs`, and `main.rs`)
+- `git-bolt` (this crate, ~6,030 lines of shipped Rust across eight focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain.rs`, `hooks.rs`, and `main.rs`)
 - `blake3-servil-core = "=0.12.0"` (the only direct runtime dependency, providing single-threaded BLAKE3 hashing)
 - `blake3-servil-version` (a small version-constant crate depended on by `blake3-servil-core`)
 
@@ -59,7 +59,7 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 
 ## Planted-fault controls (`tools/controls.py`)
 
-`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 15 planted faults:
+`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 16 planted faults:
 
 1. `skip_bolt_tree_compare` (`src/chain.rs`) — disables `bolt-tree` mismatch check.
 2. `skip_bolt_parent_compare` (`src/chain.rs`) — disables `bolt-parent` mismatch check.
@@ -76,8 +76,9 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 13. `skip_dup_tree_entry_reject` (`src/canonical.rs`) — disables duplicate tree entry name rejection.
 14. `skip_tag_type_check` (`src/chain.rs`) — disables annotated tag declared-vs-actual target type validation.
 15. `skip_dup_bolt_tree_reject` (`src/chain.rs`) — disables duplicate `bolt-tree blake3` header rejection.
+16. `ignore_git_dir_in_ref_tx` (`src/hooks.rs`) — ignores Git's explicit `GIT_DIR` when invoked during `git clone` from a non-Git directory.
 
-Limit: these 15 controls confirm that the core verification and signing checks are exercised by integration tests; they do not cover every branch in the codebase.
+Limit: these 16 controls confirm that the core verification and signing checks are exercised by integration tests; they do not cover every branch in the codebase.
 
 ## Tested platforms and CI
 
