@@ -15,6 +15,11 @@ Records.preserves Records.never_overwrites Records.sticky_collision Records.refi
 Expectations.exact_result Expectations.conflict Expectations.refines Expectations.retains
 Links.directory_bit Links.write_tagged Links.refines Links.prefix_free
 Armor.exact_bytes Armor.exact_marker Armor.ignores_suffix Armor.refines
+Radix.octal_bytes Radix.hex_bytes Radix.uppercase TreeOrder.raw TreeOrder.ordered TreeOrder.equal
+Routes.labels Routes.setup Routes.file Routes.stream Routes.prepared Routes.directory Routes.commit Routes.one_shot
+Derivation.literal Derivation.bytes_injective Derivation.phases Derivation.possible Derivation.one_shot
+Derivation.slots Derivation.ready Objects.distinct Objects.derive Objects.changed Objects.observe
+Objects.substitution Objects.overlay
 '''.split())
 
 # Require paths from the named statements themselves. Finding two unrelated
@@ -39,6 +44,55 @@ PATHS = {
                                     'GitBolt.encodeEntry_prefix_free'),
     'BoltProof.Armor.refines': ('rust_bolt.anchor.signed_tag_body', 'GitBolt.Anchor.signedTagBody'),
     'BoltProof.Armor.ignores_suffix': ('rust_bolt.anchor.signed_tag_body_loop.body', 'BoltProof.Armor.exact_bytes'),
+    'BoltProof.Radix.octal_bytes': (
+        'rust_bolt.canonical.is_all_octal', 'rust_bolt.checkAll',
+        'rust_bolt.canonical.is_all_octal.closure.Insts.CoreOpsFunctionFnMutTupleShared1U8Bool.call_mut',
+    ),
+    'BoltProof.Radix.hex_bytes': (
+        'rust_bolt.hex.is_lower_hex', 'rust_bolt.checkAll',
+        'rust_bolt.hex.is_lower_hex.closure.Insts.CoreOpsFunctionFnMutTupleU8Bool.call_mut',
+    ),
+    'BoltProof.TreeOrder.ordered': (
+        'rust_bolt.canonical.git_tree_name_cmp', 'BoltProof.TreeOrder.raw', 'BoltProof.TreeOrder.key',
+        'rust_bolt.Slice.Insts.CoreCmpOrd.cmp', 'rust_bolt.core.option.Option.Insts.CoreCmpOrd.cmp',
+        'List.compare_append_append_of_length_eq',
+    ),
+    'BoltProof.Routes.labels': ('rust_bolt.canonical.CTX_FILE', 'rust_bolt.canonical.CTX_DIR',
+                                'rust_bolt.canonical.CTX_COMMIT'),
+    'BoltProof.Routes.setup': ('rust_bolt.canonical.ContextKeys.new', 'BoltProof.Routes.labels',
+                               'rust_bolt.blake3_servil_core.initialize',
+                               'rust_bolt.blake3_servil_core.throughput.context_key'),
+    'BoltProof.Routes.file': (
+        'rust_bolt.canonical.ContextKeys.hash_file', 'rust_bolt.canonical.SMALL_BLOB_THRESHOLD',
+        'rust_bolt.blake3_servil_core.Mode.DeriveKeyWith', 'rust_bolt.blake3_servil_core.throughput.TreeHasher.new',
+        'rust_bolt.blake3_servil_core.throughput.TreeHasher.on_this_core',
+        'rust_bolt.blake3_servil_core.throughput.TreeHasher.hash', 'rust_bolt.blake3_servil_core.Hash.as_bytes',
+    ),
+    'BoltProof.Routes.stream': ('rust_bolt.canonical.ContextKeys.file_hasher',
+                                'rust_bolt.blake3_servil_core.incremental.Hasher.new'),
+    'BoltProof.Routes.prepared': ('rust_bolt.canonical.hash_prepared',
+                                  'rust_bolt.blake3_servil_core.convenience.hash_with'),
+    'BoltProof.Routes.directory': ('rust_bolt.canonical.ContextKeys.hash_dir', 'BoltProof.Routes.prepared'),
+    'BoltProof.Routes.commit': ('rust_bolt.canonical.ContextKeys.hash_commit', 'BoltProof.Routes.prepared'),
+    'BoltProof.Routes.one_shot': ('rust_bolt.canonical.hash_with_context_key', 'BoltProof.Routes.prepared'),
+    'BoltProof.Derivation.phases': ('Blake3.derive_key', 'Blake3.DERIVE_KEY_CONTEXT',
+                                    'Blake3.DERIVE_KEY_MATERIAL', 'Blake3.wordsLE', 'Blake3.BLAKE3_COMPRESS'),
+    'BoltProof.Derivation.possible': ('BoltProof.Derivation.Library', 'Blake3.blake3'),
+    'BoltProof.Derivation.one_shot': ('BoltProof.Routes.one_shot', 'BoltProof.Derivation.phases'),
+    'BoltProof.Derivation.ready': ('BoltProof.Routes.setup', 'BoltProof.Derivation.literal'),
+    'BoltProof.Objects.derive': (
+        'BoltProof.Derivation.ready', 'BoltProof.Derivation.slots', 'BoltProof.Derivation.phases',
+        'rust_bolt.canonical.ContextKeys.new', 'rust_bolt.canonical.ContextKeys.hash_file',
+        'rust_bolt.canonical.ContextKeys.hash_dir', 'rust_bolt.canonical.ContextKeys.hash_commit',
+        'Blake3.derive_key',
+    ),
+    'BoltProof.Objects.changed': ('BoltProof.Objects.derive', 'BoltProof.Objects.Collision',
+                                  'BoltProof.Records.sticky_collision', 'rust_bolt.notebook.Notebook.check_and_record'),
+    'BoltProof.Objects.observe': ('BoltProof.Objects.changed', 'BoltProof.Records.added', 'Blake3.derive_key'),
+    'BoltProof.Objects.substitution': ('GitBolt.canonicalTree_injective', 'BoltProof.Objects.changed',
+                                      'rust_bolt.canonical.ContextKeys.hash_dir', 'Blake3.derive_key'),
+    'BoltProof.Objects.overlay': ('GitBolt.canonical_invariant_under_stripped', 'BoltProof.Objects.derive',
+                                 'rust_bolt.canonical.ContextKeys.hash_commit', 'Blake3.derive_key'),
 }
 
 

@@ -50,6 +50,41 @@ CASES = (
      "rest.iter().position(|&b| b == b'\\n')", "rest.iter().position(|&b| b == b'\\r')", 'Armor', 'release'),
     ('keep_unsigned_tail', 'anchor.rs',
      'return &body[..offset];', 'return &body[..body.len()];', 'Armor', 'release'),
+    ('alias_context', 'canonical.rs',
+     '"git-bolt 2026-11-28 directory"', '"git-bolt 2026-11-28 file"', 'Routes', 'dev'),
+    ('swap_slots', 'canonical.rs',
+     'dir: context_key(CTX_DIR), commit: context_key(CTX_COMMIT)',
+     'dir: context_key(CTX_COMMIT), commit: context_key(CTX_DIR)', 'Routes', 'release'),
+    ('skip_init', 'canonical.rs',
+     'initialize();\n        Self { file: context_key', 'Self { file: context_key', 'Routes', 'dev'),
+    ('off_by_one_local', 'canonical.rs',
+     'if bytes.len() <= SMALL_BLOB_THRESHOLD', 'if bytes.len() < SMALL_BLOB_THRESHOLD', 'Routes', 'release'),
+    ('small_file_wrong_slot', 'canonical.rs',
+     'With(&self.file)).on_this_core()', 'With(&self.commit)).on_this_core()', 'Routes', 'dev'),
+    ('large_file_empty', 'canonical.rs',
+     'With(&self.file)).hash(bytes)', 'With(&self.file)).hash(&bytes[..0])', 'Routes', 'release'),
+    ('incremental_wrong_slot', 'canonical.rs',
+     'With(&self.file), None)', 'With(&self.dir), None)', 'Routes', 'dev'),
+    ('plain_instead_of_derived', 'canonical.rs',
+     'convenience::hash_with(Mode::DeriveKeyWith(key), data)',
+     'convenience::hash_with(Mode::Plain, data)', 'Routes', 'release'),
+    ('directory_uses_file', 'canonical.rs',
+     'hash_prepared(&self.dir, encoded)', 'hash_prepared(&self.file, encoded)', 'Routes', 'dev'),
+    ('commit_uses_directory', 'canonical.rs',
+     'hash_prepared(&self.commit, canonical_commit)',
+     'hash_prepared(&self.dir, canonical_commit)', 'Routes', 'release'),
+    ('ignore_supplied_label', 'canonical.rs',
+     'hash_prepared(&context_key(ctx), data)', 'hash_prepared(&context_key(CTX_FILE), data)', 'Routes', 'dev'),
+    ('octal_accepts_eight', 'canonical.rs',
+     "matches!(b, b'0'..=b'7')", "matches!(b, b'0'..=b'8')", 'Radix', 'release'),
+    ('hex_accepts_uppercase', 'hex.rs',
+     "(b'a'..=b'f').contains(&b)", "(b'A'..=b'f').contains(&b)", 'Radix', 'dev'),
+    ('wrong_directory_suffix', 'canonical.rs',
+     "if a_is_dir { Some(b'/') }", "if a_is_dir { Some(b'.') }", 'TreeOrder', 'release'),
+    ('reverse_prefix', 'canonical.rs',
+     'a_name[..min_len].cmp(&b_name[..min_len])',
+     'b_name[..min_len].cmp(&a_name[..min_len])', 'TreeOrder', 'dev'),
+    ('reverse_tie_break', 'canonical.rs', 'ca.cmp(&cb)', 'cb.cmp(&ca)', 'TreeOrder', 'dev'),
 )
 
 # A proof diagnostic cannot cover up a *second* unrelated Lean failure.
@@ -63,7 +98,8 @@ _PROOF = ('unsolved goals', 'Tactic `', 'Type mismatch', 'Application type misma
 _INVALID = ('timeout', 'timed out', 'maximum number of steps', 'maximum number of heartbeats',
             'maximum recursion depth', 'deep recursion', 'excessive memory consumption',
             'out of memory', 'stack overflow', 'unknown identifier', 'unknown constant',
-            'internal error', 'segmentation fault', 'interrupted')
+            'unknown module', 'object file', 'failed to import', 'failed to synthesize',
+            'internal error', 'segmentation fault', 'panicked', 'interrupted')
 
 
 def evidence(error: check.LeanError, expected: str) -> str:
@@ -91,6 +127,42 @@ def evidence(error: check.LeanError, expected: str) -> str:
     return first
 
 
+# For the new source interfaces require the actual disagreement in the
+# first failed goal. Pin the normalized Lean 4.36 pretty-printer output,
+# not an error line number or a name found elsewhere in the log.
+GOALS = {
+    'alias_context': ('toStr "git-bolt 2026-11-28 file"', 'toStr "git-bolt 2026-11-28 directory"'),
+    'swap_slots': ('ck1 ← throughput.context_key (toStr "git-bolt 2026-11-28 commit"',
+                   'd ← HashCalls.prepare (toStr "git-bolt 2026-11-28 directory"'),
+    'skip_init': ('(do let ck ← throughput.context_key', 'do HashCalls.init let f ← HashCalls.prepare'),
+    'off_by_one_local': ('Slice.len x < 16384#usize', '(↑x).length ≤ 16384'),
+    'small_file_wrong_slot': ('TreeHasher.new (Mode.DeriveKeyWith ks.commit)',
+                              'HashCalls.newTree (Mode.DeriveKeyWith ks.file)'),
+    'large_file_empty': ('x { «end» := 0#usize }', 'th.hash s', 'HashCalls.hash tree x'),
+    'incremental_wrong_slot': ('incremental.Hasher.new (Mode.DeriveKeyWith ks.dir)',
+                               'HashCalls.stream (Mode.DeriveKeyWith ks.file)'),
+    'plain_instead_of_derived': ('convenience.hash_with Mode.Plain x', 'HashCalls.hashWith (Mode.DeriveKeyWith k) x'),
+    'directory_uses_file': ('Mode.DeriveKeyWith ks.file', 'Mode.DeriveKeyWith ks.dir'),
+    'commit_uses_directory': ('Mode.DeriveKeyWith ks.dir', 'Mode.DeriveKeyWith ks.commit'),
+    'ignore_supplied_label': ('throughput.context_key CTX_FILE', 'HashCalls.prepare ctx'),
+    'octal_accepts_eight': ('48 ≤ ↑x ∧ ↑x ≤ 56', '48 ≤ ↑x ∧ ↑x ≤ 55'),
+    'hex_accepts_uppercase': ('65 ≤ ↑x ∧ ↑x ≤ 102', '97 ≤ ↑x ∧ ↑x ≤ 102'),
+    'wrong_directory_suffix': ('else some 46#u8', 'else some 47#u8'),
+    'reverse_prefix': ('compare (bytes (List.take (min (↑a).length (↑b).length) ↑b))',
+                       '(bytes (List.take (min (↑a).length (↑b).length) ↑a)) with', 'Ordering.lt.then'),
+    'reverse_tie_break': ('ok (compare (Option.map UScalar.val (if (↑b)',
+                          'Ordering.eq.then (compare (Option.map UScalar.val (if (↑a)'),
+}
+
+
+def require_goal(name: str, line: str, output: str) -> None:
+    detail = output.split(line, 1)[1]
+    first = re.split(r'(?m)^.+\.lean:\d+:\d+: error', detail, maxsplit=1)[0]
+    goal = first.partition('⊢')[2].partition('\n\n')[0]
+    text = ' '.join(goal.split())
+    assert all(part in text for part in GOALS[name]), (name, text)
+
+
 def one(case, folder: Path, baseline: Path, target: str, env: dict) -> dict:
     name, file, old, new, mod, profile = case
     start = time.monotonic()
@@ -109,6 +181,10 @@ def one(case, folder: Path, baseline: Path, target: str, env: dict) -> dict:
         check.verify(src, folder, profile, target, env, stop_after=mod)
     except check.LeanError as error:
         line = evidence(error, mod)
+        if name in GOALS:
+            require_goal(name, line, error.output)
+        with (folder.parent / (name + '.log')).open('x') as log:
+            log.write(error.output)
     else:
         raise AssertionError(f'{name}: missing proof failure')
 

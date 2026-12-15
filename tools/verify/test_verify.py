@@ -25,6 +25,9 @@ class ProofGate(unittest.TestCase):
             for h in (lean, aeneas):
                 self.assertRegex(h, r'^[0-9a-f]{64}$')
         self.assertEqual(len(toolchain.HOSTS), 3)
+        self.assertEqual(toolchain.digest(VER / 'spec/Blake3.lean'), check.C2SP)
+        self.assertIn(check.C2SP, (VER / 'README.md').read_text())
+        self.assertTrue((VER / 'spec/LICENSE-MIT').is_file())
         for h in check.TEMPLATES.values():
             self.assertRegex(h, r'^[0-9a-f]{64}$')
         dirty = {'HOME': 'home', 'RUSTC': 'bad', 'RUSTC_WORKSPACE_WRAPPER': 'bad', 'LEAN_PATH': 'bad',
@@ -53,18 +56,48 @@ class ProofGate(unittest.TestCase):
                         self.assertLess(order.index(dep.replace('.', '/')), order.index(mod))
                         needed.add(dep.replace('.', '/'))
 
+    def test_fault_dag_rebuilds_every_import(self):
+        self.assertEqual(check.proof_order(), check.SPEC + check.ADAPTERS + check.PROOFS)
+        for mod in {c[4] for c in controls.CASES}:
+            order = check.proof_order(mod)
+            self.assertEqual(order[-1], mod)
+            self.assertTrue(set(check.ADAPTERS) <= set(order))
+            for i, m in enumerate(order):
+                if m not in check.PROOFS:
+                    continue
+                imports = re.findall(r'^import ([\w.]+)', (VER / (m + '.lean')).read_text(), re.M)
+                self.assertTrue({d.replace('.', '/') for d in imports} <= set(order[:i]))
+        self.assertNotIn('spec/Blake3', check.proof_order('Routes'))
+        self.assertIn('spec/Blake3', check.proof_order('Objects'))
+        self.assertIn('GitBolt/Canonical', check.proof_order('Objects'))
+        with self.assertRaises(AssertionError):
+            check.proof_order('NoSuchProof')
+
+    def test_bind_only_the_library_parameter(self):
+        raw = b'module\nnamespace rust_bolt\n\ndef f := x\n\nend rust_bolt\n'
+        self.assertEqual(check.bind_calls(raw),
+                         b'module\nnamespace rust_bolt\nvariable [services : HashCalls]\n\ndef f := x\n\nend rust_bolt\n')
+        for invalid in (b'', raw + raw, check.bind_calls(raw), raw.replace(b'rust_bolt', b'other')):
+            with self.assertRaises(AssertionError):
+                check.bind_calls(invalid)
+
     def test_exports_cover_rust_and_models(self):
         claims = re.findall(r'^#print axioms (\S+)$', (VER / 'Claims.lean').read_text(), re.M)
         self.assertEqual(tuple(claims), certificate.CLAIMS)
-        self.assertEqual(len(set(claims)), 28)
+        self.assertEqual(len(set(claims)), 55)
         self.assertLessEqual(set(certificate.PATHS), set(claims))
-        self.assertEqual(len(check.ROOTS), 8)
+        self.assertEqual(len(check.ROOTS), 17)
         names = set().union(*certificate.PATHS.values())
         for item in check.ROOTS:
             self.assertIn('rust_bolt.' + item.replace('::', '.'), names)
-        for item in ('Notebook.checkAndRecord', 'Pin.agree', 'encodeEntry', 'Anchor.signedTagBody'):
+        for item in ('Notebook.checkAndRecord', 'Pin.agree', 'encodeEntry', 'Anchor.signedTagBody',
+                     'canonicalTree_injective', 'canonical_invariant_under_stripped'):
             self.assertIn('GitBolt.' + item, names)
-        self.assertEqual(sum(map(len, certificate.PATHS.values())), 24)
+        for name in ('derive', 'observe', 'substitution', 'overlay'):
+            self.assertIn('Blake3.derive_key', certificate.PATHS['BoltProof.Objects.' + name])
+        self.assertTrue({'Blake3.DERIVE_KEY_CONTEXT', 'Blake3.DERIVE_KEY_MATERIAL', 'Blake3.BLAKE3_COMPRESS'}
+                        <= set(certificate.PATHS['BoltProof.Derivation.phases']))
+        self.assertEqual(sum(map(len, certificate.PATHS.values())), 94)
 
     def test_certificate_needs_a_path_not_just_two_names(self):
         rows = [
@@ -128,8 +161,10 @@ class ProofGate(unittest.TestCase):
             self.assertNotEqual(old, new)
             self.assertIn(profile, ('dev', 'release'))
             self.assertIn(mod, check.PROOFS)
-        self.assertEqual({c[4] for c in controls.CASES}, {'Oids', 'Records', 'Armor', 'Gitlinks', 'Expectations'})
-        self.assertEqual(len(names), 15)
+        new = {'Routes', 'TreeOrder', 'Radix'}
+        self.assertEqual({c[4] for c in controls.CASES}, new | {'Oids', 'Records', 'Armor', 'Gitlinks', 'Expectations'})
+        self.assertEqual(set(controls.GOALS), {c[0] for c in controls.CASES if c[4] in new})
+        self.assertEqual(len(names), 31)
 
     def test_fault_requires_only_proof_diagnostics(self):
         err = 'Records.lean:28:4: error: unsolved goals'
@@ -146,10 +181,31 @@ class ProofGate(unittest.TestCase):
             judge(lint)
         for bad in ('Other' + err, 'error: missing object file', 'Records.lean:1:1: error: unexpected token',
                     'maximum recursion depth', 'timeout at whnf', 'deep recursion', 'stack overflow',
-                    'excessive memory consumption', 'out of memory', 'unknown identifier', 'maximum number of steps'):
+                    'excessive memory consumption', 'out of memory', 'unknown identifier', 'maximum number of steps',
+                    'object file not found', 'unknown module', 'failed to synthesize', 'panicked', 'interrupted'):
             for lines in ((err, bad), (bad, err)):
                 with self.assertRaises(AssertionError):
                     judge('\n'.join(lines))
+
+    def test_disputed_terms_must_occur_in_the_first_failed_goal(self):
+        err = 'Routes.lean:28:4: error: unsolved goals'
+        for name, parts in controls.GOALS.items():
+            disputed = '\n  '.join(parts)
+            controls.require_goal(name, err, err + '\n⊢ ' + disputed)
+            for bad in (err + '\n' + disputed, err + '\n' + disputed + '\n⊢ False',
+                        err + '\n⊢ True\n' + err + '\n⊢ ' + disputed, err + '\n⊢ ' + parts[0]):
+                with self.assertRaises(AssertionError, msg=name):
+                    controls.require_goal(name, err, bad)
+
+    def test_compact_needs_fresh_output_and_controls(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(toolchain, 'prepare') as build, \
+                patch('sys.stderr'):
+            out = Path(temp) / 'out'
+            for args in (['--compact'], ['--compact', '--controls'], ['--compact', '--out-dir', str(out)]):
+                with self.assertRaises(SystemExit):
+                    run.main(args)
+            build.assert_not_called()
+            self.assertFalse(out.exists())
 
     def test_disallow_unchecked_runs_and_stale_outputs(self):
         p = subprocess.run([sys.executable, '-I', '-B', '-O', VER / 'run.py', '--help'],

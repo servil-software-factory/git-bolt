@@ -40,11 +40,15 @@ def main(argv=None):
     parser.add_argument('--bootstrap-only', action='store_true')
     parser.add_argument('--controls', action='store_true', help='require targeted rejections of planted Rust faults')
     parser.add_argument('--jobs', type=int, default=min(3, os.cpu_count() or 1), help='concurrent controls')
+    parser.add_argument('--compact', action='store_true',
+                        help='with --out-dir --controls retain rejection logs but not successful control builds')
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     if args.out_dir is not None and toolchain.outside(args.out_dir).exists():
         parser.error('--out-dir must not exist')
+    if args.compact and (not args.controls or args.out_dir is None):
+        parser.error('--compact requires --out-dir and --controls')
     if args.bootstrap_only and args.controls:
         parser.error('--bootstrap-only does not verify code or run controls')
     env, target = toolchain.prepare(args.toolchain_dir, args.use_env_tools)
@@ -56,7 +60,8 @@ def main(argv=None):
         print(f'[verify] {target}, output: {work}', flush=True)
         summary = check.positive(work, target, env)
         if args.controls:
-            summary['controls'] = controls.run(work, target, env, args.jobs, keep=args.out_dir is not None)
+            summary['controls'] = controls.run(work, target, env, args.jobs,
+                                               keep=args.out_dir is not None and not args.compact)
         assert summary['sources'] == check.sources(), 'source changed during proof run'
         summary['seconds'] = round(time.monotonic() - start, 2)
         (work / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')

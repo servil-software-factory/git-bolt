@@ -14,21 +14,28 @@ ROOTS = (
     'notebook::Notebook::check_and_record', 'notebook::Notebook::get',
     'canonical::GitlinkTargetOid::write_tagged', 'canonical::is_dir_mode',
     'git::GitOid::format', 'git::GitOid::as_bytes', 'hex::agree', 'anchor::signed_tag_body',
+    'canonical::ContextKeys::new', 'canonical::ContextKeys::hash_file',
+    'canonical::ContextKeys::hash_dir', 'canonical::ContextKeys::hash_commit',
+    'canonical::hash_with_context_key', 'canonical::ContextKeys::file_hasher',
+    'canonical::git_tree_name_cmp', 'hex::is_lower_hex', 'canonical::is_all_octal',
 )
-SPEC = ('GitBolt/Notebook', 'GitBolt/Pin', 'GitBolt/Tree', 'GitBolt/Anchor')
+SPEC = ('GitBolt/Notebook', 'GitBolt/Pin', 'GitBolt/Tree', 'GitBolt/Anchor', 'GitBolt/Canonical')
+C2SP = 'ef233d0586e1ba85ea3634be9fefb6721937504579ec50d73b47f300d092fd65'
 ADAPTERS = ('Bolt/TypesExternal', 'Bolt/Types', 'Bolt/FunsExternal', 'Bolt/Funs')
-PROOFS = ('Oids', 'Render', 'Records', 'Expectations', 'Gitlinks', 'Armor', 'BodyLines', 'Claims')
+PROOFS = ('Oids', 'Render', 'Records', 'Expectations', 'Gitlinks', 'Armor', 'BodyLines',
+          'Routes', 'Radix', 'TreeOrder', 'spec/Blake3', 'Derivation', 'Objects', 'Claims')
 # Check the complete external interface requested by the pinned translator.
 # Templates are never compiled; Bolt/*External.lean implements these calls.
 TEMPLATES = {
-    'TypesExternal_Template.lean': '72825418e5a77a1629097a85a39043c859c896dc5d23b87f721b30713130cd88',
-    'FunsExternal_Template.lean': 'c3acc99d66c006b0904fa2c19f66ee976a8a01d497e4da9f04f2b6f82c8c4d91',
+    'TypesExternal_Template.lean': 'f05a1e0cea6d1db55f70c533f8027521cf0f37966fe05e6293c77e6c1bfc523a',
+    'FunsExternal_Template.lean': 'bc968a1e78e4ae909b0e8d8724817e7b3089e0aaed1a7630e9320855811b0f65',
 }
 BAD = re.compile(r'\b(?:sorry|sorryAx|axiom|admit|native_decide|Lean\.ofReduceBool|Lean\.ofReduceNat|run_cmd|addDecl|elab)\b'
                  r'|^\s*(?:unsafe|opaque|#exit|initialize)\b|debug\.skipKernelTC', re.M)
 
 
 def sources() -> dict:
+    assert digest(VER / 'spec/Blake3.lean') == C2SP, 'check the pinned C2SP model'
     files = [ROOT / 'Cargo.lock', ROOT / 'Cargo.toml', *(ROOT / 'src').rglob('*.rs'),
              *(ROOT / 'lean' / (m + '.lean') for m in SPEC), *VER.rglob('*.lean'), *VER.glob('*.py')]
     return {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(files)}
@@ -72,7 +79,8 @@ def extract(source: Path, folder: Path, profile: str, target: str, env: dict) ->
     cmd = ['charon', 'cargo', '--sysroot', 'default', '--preset=aeneas', '--dest-file', llbc]
     for root in ROOTS:
         cmd += ['--start-from', 'crate::' + root]
-    cmd += ['--opaque', 'blake3_servil_core::_', '--opaque', 'core::fmt::_', '--opaque', 'alloc::fmt::_',
+    cmd += ['--opaque', 'core::fmt::_', '--opaque', 'alloc::fmt::_',
+            '--opaque', 'blake3_servil_core::_', '--include', 'blake3_servil_core::Mode',
             '--', '--lib', '--locked', '--target', target]
     if profile == 'release':
         cmd += ['--release']
@@ -95,8 +103,34 @@ def extract(source: Path, folder: Path, profile: str, target: str, env: dict) ->
     return {'inputs': inputs, 'llbc': digest(llbc), 'generated': files}
 
 
+def bind_calls(raw: bytes) -> bytes:
+    """Supply the external call dictionary, leaving every extracted body intact."""
+    header = b'\nnamespace rust_bolt\n'
+    binder = b'variable [services : HashCalls]\n'
+    assert raw.count(header) == 1 and b'HashCalls' not in raw
+    result = raw.replace(header, header + binder)
+    assert result.replace(binder, b'') == raw
+    return result
+
+
+def proof_order(stop_after=None) -> tuple[str, ...]:
+    """Fresh full proofs for certificates; just the target's dependencies for faults."""
+    order = SPEC + ADAPTERS + PROOFS
+    if stop_after is None:
+        return order
+    assert stop_after in PROOFS
+    needed = {stop_after}
+    for mod in reversed(PROOFS):
+        if mod in needed:
+            text = (VER / (mod + '.lean')).read_text()
+            for dep in re.findall(r'^(?:public )?import ([\w.]+)', text, re.M):
+                needed.add(dep.replace('.', '/'))
+    assert 'Bolt/Funs' in needed and needed <= set(order)
+    return tuple(m for m in order if m in needed or m in ADAPTERS)
+
+
 def profile_delta(dev: str, release: str) -> dict:
-    # For audit only. Neither text is rewritten before compiling it.
+    # Audit the two raw inputs; no arithmetic normalization for compilation.
     pairs = [
         ('let i2 ← nl + 1#usize', 'let i2 ← lift (Std.Usize.wrapping_add nl 1#usize)'),
         ('let offset1 ← offset + i2', 'let offset1 ← lift (Std.Usize.wrapping_add offset i2)'),
@@ -126,22 +160,27 @@ def verify(source: Path, work: Path, profile: str, target: str, env: dict, *, st
     logs = folder / 'logs'
     logs.mkdir()
     (gen / 'Bolt').mkdir(parents=True)
-    for m in ('Types', 'Funs'):
-        shutil.copyfile(folder / 'raw' / (m + '.lean'), gen / 'Bolt' / (m + '.lean'))
+    shutil.copyfile(folder / 'raw/Types.lean', gen / 'Bolt/Types.lean')
+    bound = gen / 'Bolt/Funs.lean'
+    bound.write_bytes(bind_calls((folder / 'raw/Funs.lean').read_bytes()))
+    info['bound_funs'] = digest(bound)
     backend = Path(env['AEB'])
     packages = [p / '.lake/build/lib/lean' for p in sorted((backend / '.lake/packages').iterdir())]
     libs = [obj, backend / '.lake/build/lib/lean', *(p for p in packages if p.is_dir())]
     lean = dict(env, LEAN_PATH=os.pathsep.join(map(str, libs)))
-    for mod in (*SPEC, *ADAPTERS, *PROOFS):
+    for mod in proof_order(stop_after):
         root = ROOT / 'lean' if mod in SPEC else (gen if mod in ('Bolt/Types', 'Bolt/Funs') else VER)
         src = root / (mod + '.lean')
         hygiene(src)
         dest = obj / (mod + '.olean')
         dest.parent.mkdir(parents=True, exist_ok=True)
         # The existing spec files build without the Aeneas or Mathlib prelude.
-        local = dict(env, LEAN_PATH=str(obj)) if mod in SPEC else lean
+        local = dict(env, LEAN_PATH=str(obj)) if mod in SPEC or mod == 'spec/Blake3' else lean
+        # The service dictionary must remain a parameter at every call,
+        # not a global instance. Exempt just those two modules from this lint.
+        options = ['-Dweak.linter.concreteInstances=false'] if mod in ('Bolt/FunsExternal', 'Bolt/Funs') else []
         run = sp.run([Path(env['LEANBIN']) / 'lean', '-s', '192000', '-DwarningAsError=true',
-                      '-o', dest, mod + '.lean'], cwd=root, env=local, text=True, timeout=150,
+                      *options, '-o', dest, mod + '.lean'], cwd=root, env=local, text=True, timeout=150,
                      stdout=sp.PIPE, stderr=sp.STDOUT)
         (logs / (mod.replace('/', '.') + '.log')).write_text(run.stdout)
         if run.returncode:

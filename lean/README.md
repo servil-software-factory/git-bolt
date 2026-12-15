@@ -182,11 +182,15 @@ instead.
 ## Proofs from Rust source
 
 The separate [Rust-to-model suite](../tools/verify/README.md) imports
-`Notebook`, `Pin`, `Tree` and `Anchor` from here. It proves selected Rust
-functions refine these definitions for arbitrary inputs in their stated
-domains, in addition to the finite conformance vectors. From the repository
-root run `python3 tools/verify/run.py --controls`. Read the scope there:
-not all of the model results below have source-level counterparts.
+`Notebook`, `Pin`, `Tree`, `Anchor` and `Canonical` from here. In addition
+to the finite conformance vectors, it checks selected Rust functions on
+arbitrary inputs in their stated domains. For example, it combines tree
+encoding injectivity with the extracted directory hash caller and in-memory
+Notebook decision. A changed canonical tree for the same Git OID either
+raises the collision alarm at this boundary or exhibits two different
+inputs with the same C2SP digest, assuming the library contract. This is
+not a proof of the Rust tree builder or the CLI batch merge. From the
+repository root run `python3 tools/verify/run.py --controls`.
 
 ## Honest boundary
 

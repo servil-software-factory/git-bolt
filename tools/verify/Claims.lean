@@ -2,11 +2,14 @@ import Records
 import Expectations
 import Gitlinks
 import BodyLines
+import Radix
+import TreeOrder
+import Objects
 
 open Aeneas Aeneas.Std Result rust_bolt BoltProof
 
-/- Check the types of the four source-to-model interfaces explicitly.
-   Do not hide preconditions in a predicate about a runtime. -/
+/- Check key source-to-model interfaces explicitly. Only the cryptographic
+   results below require Derivation.Library, not the caller equations. -/
 #check (Records.refines :
   ∀ (nb : notebook.Notebook) (k : Kind) (key : Oid) (d : Digest),
     ∃ a next, nb.check_and_record k key d = ok (a,next) ∧
@@ -34,6 +37,30 @@ open Aeneas Aeneas.Std Result rust_bolt BoltProof
     (∀ l ∈ pre, 10#u8 ∉ l ∧ Armor.marker.isPrefixOf l = false) →
     body.val = Armor.frame pre ++ Armor.marker ++ suffix →
       ∃ out, anchor.signed_tag_body body = ok out ∧ out.val = Armor.frame pre)
+
+#check (Radix.hex_bytes : ∀ (s : Str),
+    hex.is_lower_hex s = ok ((show Buf from s).val.all Radix.lower))
+#check (TreeOrder.ordered : ∀ (a : Buf) (ad : Bool) (b : Buf) (bd : Bool),
+    47 ∉ Links.bytes a.val → 47 ∉ Links.bytes b.val →
+      canonical.git_tree_name_cmp a ad b bd =
+        ok (compare (TreeOrder.key a.val ad) (TreeOrder.key b.val bd)))
+#check (Routes.setup : ∀ r : HashCalls, @canonical.ContextKeys.new r = (do
+    r.init
+    let f ← r.prepare (toStr "git-bolt 2026-11-28 file")
+    let d ← r.prepare (toStr "git-bolt 2026-11-28 directory")
+    let c ← r.prepare (toStr "git-bolt 2026-11-28 commit")
+    ok ⟨f,d,c⟩))
+#check (Derivation.possible : ∃ r, Derivation.Library r)
+#check (Objects.derive : ∀ {r : HashCalls}, Derivation.Library r → ∀ (domain : Objects.Domain) (x : Buf),
+    ∃ d, Objects.run r domain x = ok d ∧ Derivation.bytes d.val =
+      Blake3.derive_key (Objects.label domain) (Derivation.bytes x.val) 32)
+#check (Objects.observe : ∀ {r : HashCalls}, Derivation.Library r →
+    ∀ (domain : Objects.Domain) (x y : Buf), x.val ≠ y.val →
+    ∀ (nb : notebook.Notebook) (oid : Oid), Records.lookup oid nb.entries = none →
+    ∃ a b next, Objects.run r domain x = ok a ∧ Objects.run r domain y = ok b ∧
+      nb.check_and_record (Objects.kind domain) oid a = ok (.Ok .Added,next) ∧
+      (next.check_and_record (Objects.kind domain) oid b = ok (.Err ⟨Objects.kind domain,oid,a,b⟩,next) ∨
+       Objects.Collision domain x y))
 
 #print axioms BoltProof.kind_eq
 #print axioms BoltProof.oid_eq
@@ -63,3 +90,30 @@ open Aeneas Aeneas.Std Result rust_bolt BoltProof
 #print axioms BoltProof.Armor.exact_marker
 #print axioms BoltProof.Armor.ignores_suffix
 #print axioms BoltProof.Armor.refines
+#print axioms BoltProof.Radix.octal_bytes
+#print axioms BoltProof.Radix.hex_bytes
+#print axioms BoltProof.Radix.uppercase
+#print axioms BoltProof.TreeOrder.raw
+#print axioms BoltProof.TreeOrder.ordered
+#print axioms BoltProof.TreeOrder.equal
+#print axioms BoltProof.Routes.labels
+#print axioms BoltProof.Routes.setup
+#print axioms BoltProof.Routes.file
+#print axioms BoltProof.Routes.stream
+#print axioms BoltProof.Routes.prepared
+#print axioms BoltProof.Routes.directory
+#print axioms BoltProof.Routes.commit
+#print axioms BoltProof.Routes.one_shot
+#print axioms BoltProof.Derivation.literal
+#print axioms BoltProof.Derivation.bytes_injective
+#print axioms BoltProof.Derivation.phases
+#print axioms BoltProof.Derivation.possible
+#print axioms BoltProof.Derivation.one_shot
+#print axioms BoltProof.Derivation.slots
+#print axioms BoltProof.Derivation.ready
+#print axioms BoltProof.Objects.distinct
+#print axioms BoltProof.Objects.derive
+#print axioms BoltProof.Objects.changed
+#print axioms BoltProof.Objects.observe
+#print axioms BoltProof.Objects.substitution
+#print axioms BoltProof.Objects.overlay
