@@ -179,6 +179,15 @@ unterminated-header-block shape (only constructible via `hash-object --literally
 is outside the grouped model and is covered on the Rust side by `vectors/v1.json`
 instead.
 
+## Proofs from Rust source
+
+The separate [Rust-to-model suite](../tools/verify/README.md) imports
+`Notebook`, `Pin`, `Tree` and `Anchor` from here. It proves selected Rust
+functions refine these definitions for arbitrary inputs in their stated
+domains, in addition to the finite conformance vectors. From the repository
+root run `python3 tools/verify/run.py --controls`. Read the scope there:
+not all of the model results below have source-level counterparts.
+
 ## Honest boundary
 
 The Lean models cover grouped commit canonicalization (§2.3), pre-canonicalization

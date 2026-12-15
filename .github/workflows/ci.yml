@@ -9,6 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  rust_to_lean:
+    name: Rust to Lean (dev and release, kernel replay and fault controls)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - name: Check completeness, extract both profiles, replay and test the proof gate
+        run: |
+          python3 tools/verify/test_verify.py
+          python3 tools/verify/run.py --jobs 3 --controls
+
   dependency_policy:
     name: dependency policy (cargo-deny + cargo-vet)
     runs-on: ubuntu-24.04

@@ -217,6 +217,7 @@ For teams that want every new commit to carry its own `bolt-tree` and `bolt-pare
 - [The Anchor and the Notebook](ANCHOR-AND-NOTEBOOK.md): how the two records work together
 - [Security](SECURITY.md): threat model, limits, and rejected-fetch cleanup
 - [Quality and testing](QUALITY.md): tests, proofs, and the published audit
+- [Check Rust source against the Lean models](tools/verify/README.md): `python3 tools/verify/run.py --controls` checks selected Notebook, pin, gitlink and anchor decisions. It does not authenticate the first copy you saw, your filesystem or the compiled binary.
 - [Specification](SPEC.md): the normative formats
 - [Design](DESIGN.md): why it's built this way
 - [Advanced use](ADVANCED.md): per-commit headers and strict policies
