@@ -1,0 +1,218 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "verified-frontier-273a727",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v2.0.0+blake3-929b0f7553d6b4df867bf0203964b54a742fc7328d7d06317cd391e39277bab0",
+  "candidate_commit": "273a727b93fef1179511835b51971990471bd485",
+  "candidate_bolt_id": "555b1bacc06563a26301fabdd9463070e475b95037ca5a796c45136736ca144b",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "max_tokens": 128000,
+      "min_output_tokens": 32000,
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "max_tokens": 256000,
+      "min_output_tokens": 32000,
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "max_tokens": 128000,
+      "min_output_tokens": 32000,
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "d1-release-to-candidate-workflows",
+      "mode": "git-diff",
+      "template": "prompt-template.txt",
+      "paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "SPEC.md",
+        "src/anchor.rs",
+        "src/canonical.rs",
+        "src/chain/",
+        "src/git.rs",
+        "src/git/",
+        "src/hex.rs",
+        "src/hooks.rs",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/notebook.rs",
+        "src/notebook/",
+        "src/pins/",
+        "src/sign.rs"
+      ],
+      "bytes": 95504,
+      "lines": 1893,
+      "sha256": "ab48564f00769099486873aa3b52b21111654f3ba965720b7eae771318082ed8",
+      "blake3": "6726de269e17d557c72b66caedb0c1b4dcd1fb6ffe8aa74ba7976deb2a271d53"
+    },
+    {
+      "name": "d2-release-to-candidate-checkpoints",
+      "mode": "git-diff",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/cache.rs",
+        "src/cache/",
+        "src/chain/cache.rs",
+        "tests/frontier.rs"
+      ],
+      "bytes": 103669,
+      "lines": 2425,
+      "sha256": "e59b38296cd5329b45ed3a5c445727dd53e0fb9d7829811ee1b57d28fe1d8aa0",
+      "blake3": "7327f5c8f8b81a5436ca77b87d7afcf936b6beebb691b6c826960f75d096dcc3"
+    },
+    {
+      "name": "p1-spec-canonical-anchors",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "src/lib.rs",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/anchor.rs"
+      ],
+      "bytes": 110261,
+      "lines": 1951,
+      "sha256": "ef33fed3168bbba4bc81d9869ef1d4b867eb27e32c9c09232653ef0ae73dd678",
+      "blake3": "1fdfa4ba5d1022874b1335197b56e2280c450cfaa9252bb597287d44269ce576"
+    },
+    {
+      "name": "p2-commit-and-tree-walks",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/hash.rs",
+        "src/chain/verify.rs",
+        "src/chain/stamp.rs",
+        "src/chain/cache.rs"
+      ],
+      "bytes": 109927,
+      "lines": 2511,
+      "sha256": "e666b015e4cf2348e89cd4163b2f6f9589d905bad15ab3633ae27952ec021642",
+      "blake3": "d8b41bb1c700f775a66ae8c2203ac56f8ecca149bcaa33935bfb2b222f1bc876"
+    },
+    {
+      "name": "p3-storage-and-checkpoints",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/cache.rs",
+        "src/cache/catalog.rs",
+        "src/cache/copies.rs",
+        "src/cache/frontier.rs",
+        "src/git/temp.rs",
+        "src/chain/cache.rs",
+        "src/notebook/continuity.rs"
+      ],
+      "bytes": 106985,
+      "lines": 2625,
+      "sha256": "a3c5ca23d5cccd2cfeac9b7d327b6f2aa96d0a50651c688733ecce0b04a76979",
+      "blake3": "d473d8890eccd1dfff20e1f35bd01e803c6c4f72a928e7df95ac2fc25598dca2"
+    },
+    {
+      "name": "p4-notebook-and-hooks",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/lib.rs",
+        "src/notebook.rs",
+        "src/notebook/continuity.rs",
+        "src/hooks.rs"
+      ],
+      "bytes": 106811,
+      "lines": 2393,
+      "sha256": "59015f42977bd3c25e09c150088d46a8587f71d5b1409e735c585e79f4304598",
+      "blake3": "b9cca2979f448b9d7518a4a35a204d4b0f81d086ea6ee9509c88248d172632b6"
+    },
+    {
+      "name": "p5-cli-and-workflow-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/main.rs",
+        "src/pins/mod.rs",
+        "src/pins/policy.rs"
+      ],
+      "bytes": 110521,
+      "lines": 2566,
+      "sha256": "c95699b508f4940efbc40bc4d8ee2128e385e31c5a2cc8b844958bc869ee97b3",
+      "blake3": "a23735f7512c6ae6c62da1c18d0b58078bedb6a863b300fae005de30d2311e0f"
+    },
+    {
+      "name": "p6-git-and-signing-contracts",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SECURITY.md",
+        "QUALITY.md",
+        "src/git.rs",
+        "src/git/temp.rs",
+        "src/sign.rs",
+        "src/chain/stamp.rs"
+      ],
+      "bytes": 108272,
+      "lines": 2073,
+      "sha256": "39b9588f16baebdf677e1ef5fa2d620bca3c27612b0881dd080d9092147f530e",
+      "blake3": "8a493f4adde99a344a0d65354a1813996eeec3d88c59bc64b2e44628b342c156"
+    },
+    {
+      "name": "p7-checkpoint-evidence",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "DESIGN.md",
+        "lean/GitBolt/Frontier.lean",
+        "src/cache/frontier.rs",
+        "src/chain/cache.rs",
+        "src/notebook/continuity.rs",
+        "tests/frontier.rs",
+        "tools/controls.py"
+      ],
+      "bytes": 116812,
+      "lines": 2597,
+      "sha256": "e2503f32ba50e1731b6970dd0c46440015a6372e8c103ea045bacb2fbca9a156",
+      "blake3": "ca41fa5cc42aebf606be9b64c2b2c250eb2839293e7840060f5cd767a278d934"
+    }
+  ]
+}

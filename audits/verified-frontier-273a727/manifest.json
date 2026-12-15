@@ -1,0 +1,78 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "verified-frontier-273a727",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v2.0.0+blake3-929b0f7553d6b4df867bf0203964b54a742fc7328d7d06317cd391e39277bab0",
+  "candidate_commit": "273a727b93fef1179511835b51971990471bd485",
+  "candidate_bolt_id": "555b1bacc06563a26301fabdd9463070e475b95037ca5a796c45136736ca144b",
+  "scope": "Development snapshot. Ordinary functional correctness and positive evidence for documented security controls. Not vulnerability discovery, a release audit of external systems or a security certification.",
+  "runner": {
+    "repository": "https://github.com/servil-software-factory/.github",
+    "commit": "ecc2d6e6a37ddfc3ad099475980be160a8811327",
+    "path": "tools/audit_run.py",
+    "sha256": "1d0e022fc1535700c7ba8fae2e91c0d5d381d824dc5ee09f6908d36df152303e",
+    "timeout_seconds": 900,
+    "temperature_policy": "Send only if supported by the provider. One fresh request per model and partition; retain all automatic ceiling-recovery attempts."
+  },
+  "models": [
+    {"id":"anthropic/claude-fable-5.2", "reasoning_effort":"high", "max_tokens":128000, "min_output_tokens":32000, "temperature":0.2},
+    {"id":"google/gemini-4-neon", "reasoning_effort":"high", "max_tokens":256000, "min_output_tokens":32000, "temperature":0.2},
+    {"id":"openai/gpt-6.3-astra", "reasoning_effort":"high", "max_tokens":128000, "min_output_tokens":32000, "temperature":0.2}
+  ],
+  "partitions": [
+    {
+      "name": "d1-release-to-candidate-workflows",
+      "mode": "git-diff",
+      "template": "prompt-template.txt",
+      "paths": ["Cargo.toml", "Cargo.lock", "SPEC.md", "src/anchor.rs", "src/canonical.rs", "src/chain/", "src/git.rs", "src/git/", "src/hex.rs", "src/hooks.rs", "src/lib.rs", "src/main.rs", "src/notebook.rs", "src/notebook/", "src/pins/", "src/sign.rs"]
+    },
+    {
+      "name": "d2-release-to-candidate-checkpoints",
+      "mode": "git-diff",
+      "template": "prompt-template.txt",
+      "paths": ["src/cache.rs", "src/cache/", "src/chain/cache.rs", "tests/frontier.rs"]
+    },
+    {
+      "name": "p1-spec-canonical-anchors",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["SPEC.md", "src/lib.rs", "src/hex.rs", "src/canonical.rs", "src/chain/mod.rs", "src/chain/parse.rs", "src/anchor.rs"]
+    },
+    {
+      "name": "p2-commit-and-tree-walks",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["src/chain/mod.rs", "src/chain/parse.rs", "src/chain/hash.rs", "src/chain/verify.rs", "src/chain/stamp.rs", "src/chain/cache.rs"]
+    },
+    {
+      "name": "p3-storage-and-checkpoints",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["src/cache.rs", "src/cache/catalog.rs", "src/cache/copies.rs", "src/cache/frontier.rs", "src/git/temp.rs", "src/chain/cache.rs", "src/notebook/continuity.rs"]
+    },
+    {
+      "name": "p4-notebook-and-hooks",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["src/lib.rs", "src/notebook.rs", "src/notebook/continuity.rs", "src/hooks.rs"]
+    },
+    {
+      "name": "p5-cli-and-workflow-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["Cargo.toml", "Cargo.lock", "src/main.rs", "src/pins/mod.rs", "src/pins/policy.rs"]
+    },
+    {
+      "name": "p6-git-and-signing-contracts",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["SECURITY.md", "QUALITY.md", "src/git.rs", "src/git/temp.rs", "src/sign.rs", "src/chain/stamp.rs"]
+    },
+    {
+      "name": "p7-checkpoint-evidence",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": ["DESIGN.md", "lean/GitBolt/Frontier.lean", "src/cache/frontier.rs", "src/chain/cache.rs", "src/notebook/continuity.rs", "tests/frontier.rs", "tools/controls.py"]
+    }
+  ]
+}
