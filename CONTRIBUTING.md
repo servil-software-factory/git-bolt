@@ -4,7 +4,7 @@
 
 - Rust stable toolchain (edition 2024, MSRV 1.89) with `rustfmt` and `clippy`
 - `cargo-nextest`
-- Git 2.56 or newer (required for native config hooks exercised by the integration and smoke suites)
+- Git 2.54 or newer (required for native config hooks exercised by the integration and smoke suites)
 - Python 3
 - Optional for local red→green verification: [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) (also run automatically on pull requests in Linux CI)
 

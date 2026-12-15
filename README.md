@@ -6,7 +6,7 @@ A file can keep its name and change its contents. A SHA-1 collision lets it keep
 
 ## Protect yourself in 30 seconds
 
-On **Git 2.56 or later**, run these two commands once:
+On **Git 2.54 or later**, run these two commands once:
 
 ```sh
 cargo install git-bolt --locked
@@ -197,7 +197,7 @@ Every `git-bolt` command uses the same three exit codes:
 
 | Command | Purpose |
 | --- | --- |
-| `git bolt enable` | Install the global read-only hook and Notebook on Git 2.56+. |
+| `git bolt enable` | Install the global read-only hook and Notebook on Git 2.54+. |
 | `git bolt disable` | Turn off automatic checks. Run this before uninstalling `git-bolt`. |
 | `git bolt verify` | Check the Notebook, anchored tags, and workflow pins. Narrow with `verify pins`, `verify tag <name>`, or `verify history`. |
 | `git bolt tag <name>` | Create a signed release tag with `Bolt-Tree` and `Bolt-Commit` anchors. |

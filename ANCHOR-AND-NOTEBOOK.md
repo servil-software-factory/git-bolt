@@ -65,7 +65,7 @@ Rows are sharded by the first byte of `<git-oid>`, so lookups touch only the sha
 
 | Entry point | What it records and checks |
 | --- | --- |
-| Read-only hook (`git bolt enable`, Git 2.56+) on `git fetch`, `pull`, and `clone` | Every verified commit, tree, and blob in the arriving history, plus direct tree/blob refs, anchored tags, and carrying chains. |
+| Read-only hook (`git bolt enable`, Git 2.54+) on `git fetch`, `pull`, and `clone` | Every verified commit, tree, and blob in the arriving history, plus direct tree/blob refs, anchored tags, and carrying chains. |
 | `git bolt scan`, `git bolt fetch`, `git bolt verify` (any Git) | Every reachable commit, tree, and blob, plus `FETCH_HEAD` and direct tree/blob refs. |
 
 Rows are only ever added. If an object ID arrives with a different BLAKE3 digest—or reuses a recorded object ID under a different kind (`blob`, `tree`, or `commit`)—`git-bolt` writes nothing and exits `2`. The hook aborts the reference update; `git bolt fetch` restores the refs it moved.
@@ -88,6 +88,6 @@ The last row is a real boundary. [SECURITY.md](SECURITY.md#what-git-bolt-does-no
 
 ## Per-commit headers
 
-`git bolt enable --stamp-commits` writes `bolt-tree` and `bolt-parent` headers into each new local commit, as 1.x did, using the same `git-bolt-blake3-v1` digests. It is off by default because it changes commit IDs and requires Git 2.56+. See [ADVANCED.md](ADVANCED.md).
+`git bolt enable --stamp-commits` writes `bolt-tree` and `bolt-parent` headers into each new local commit, as 1.x did, using the same `git-bolt-blake3-v1` digests. It is off by default because it changes commit IDs and requires Git 2.54+. See [ADVANCED.md](ADVANCED.md).
 
 [DESIGN.md](DESIGN.md) explains why 2.0 moved the digests out of commits. Found an edge case? [Open an issue](https://github.com/servil-software-factory/git-bolt/issues).

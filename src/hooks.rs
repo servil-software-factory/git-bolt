@@ -1,4 +1,4 @@
-//! Git 2.56+ native `[hook]` setup, hook handlers, `check`, `fsck`, and `coverage`.
+//! Git 2.54+ native `[hook]` setup, hook handlers, `check`, `fsck`, and `coverage`.
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
@@ -133,7 +133,7 @@ fn configure_hooks(global: bool, mode: HookMode) -> Result<(), String> {
     let active = mode.events();
     let exe = if !active.is_empty() {
         if !supports_native_config_hooks(&real_git) {
-            return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
+            return Err("git-bolt enable requires Git 2.54+ native config hooks (`git hook list`); \
                  on older Git versions use zero-hook `git bolt scan`, `git bolt verify`, or `git bolt fetch`"
                 .into());
         }
@@ -162,7 +162,7 @@ fn configure_hooks(global: bool, mode: HookMode) -> Result<(), String> {
     Ok(())
 }
 
-/// Install Git 2.56+ native `[hook]` entries for **read-only verification** (v2 default):
+/// Install Git 2.54+ native `[hook]` entries for **read-only verification** (v2 default):
 /// installs `hook.bolt-reference-transaction`, enables automatic sharded local Notebook
 /// recording (`bolt.notebook = true`), and removes any commit-rewriting hooks
 /// (`post-commit`, `post-merge`, `post-rewrite`) in that scope so commits are never mutated.
@@ -170,7 +170,7 @@ pub fn enable_bolt_read_only(global: bool) -> Result<(), String> {
     configure_hooks(global, HookMode::ReadOnly)
 }
 
-/// Install all four Git 2.56+ native `[hook]` entries (`hook.bolt-*`; leaves `core.hooksPath`
+/// Install all four Git 2.54+ native `[hook]` entries (`hook.bolt-*`; leaves `core.hooksPath`
 /// untouched) for advanced per-commit header stamping (`--stamp-commits`).
 pub fn enable_bolt(global: bool) -> Result<(), String> {
     configure_hooks(global, HookMode::StampCommits)
@@ -699,7 +699,7 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
         return Ok(());
     }
     // Audit I3: Fail closed on missing or unrecognized phase arguments so miswired hooks do not
-    // silently bypass verification. Git 2.56+ also passes `preparing` before `prepared`.
+    // silently bypass verification. Git 2.54+ also passes `preparing` before `prepared`.
     match phase {
         "prepared" => {}
         "preparing" | "committed" | "aborted" => return Ok(()),
@@ -1161,7 +1161,7 @@ pub fn doctor_report() -> DoctorReport {
     if supports_native_config_hooks(&real_git) {
         rep.push("PASS", format!("git: {} ({ver}; native config hooks supported)", real_git.display()));
     } else {
-        rep.push("FAIL", format!("git: {} ({ver}; requires Git 2.56+ native config hooks)", real_git.display()));
+        rep.push("FAIL", format!("git: {} ({ver}; requires Git 2.54+ native config hooks)", real_git.display()));
     }
 
     #[cfg(unix)]
@@ -1174,7 +1174,7 @@ pub fn doctor_report() -> DoctorReport {
                 rep.push(
                     "WARN",
                     format!(
-                        "ide-git: /usr/bin/git ({sys_ver}) lacks Git 2.56+ hooks; IDEs hardcoding /usr/bin/git will bypass git-bolt (set git.path to {})",
+                        "ide-git: /usr/bin/git ({sys_ver}) lacks Git 2.54+ hooks; IDEs hardcoding /usr/bin/git will bypass git-bolt (set git.path to {})",
                         real_git.display()
                     ),
                 );

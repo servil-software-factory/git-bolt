@@ -2,7 +2,7 @@
 
 You need nothing on this page to use `git-bolt`. The default commands (`enable`, `verify`, `tag`, `lock`, `scan`, `fetch`) work without editing a single commit.
 
-This page is for teams that own their repositories, run **Git 2.56 or newer**, and want every new commit to carry its own `bolt-tree` and `bolt-parent` headers—using the same frozen `git-bolt-blake3-v1` digests.
+This page is for teams that own their repositories, run **Git 2.54 or newer**, and want every new commit to carry its own `bolt-tree` and `bolt-parent` headers—using the same frozen `git-bolt-blake3-v1` digests.
 
 ## 1. Stamp headers into every commit (`--stamp-commits`, off by default)
 
@@ -12,11 +12,11 @@ Bare `git bolt enable` installs only the read-only `reference-transaction` hook 
 git bolt enable --stamp-commits              # global (--local scopes to one repo)
 ```
 
-This adds four native Git 2.56+ `[hook]` entries (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) while leaving `core.hooksPath`, Husky, and `pre-commit` untouched. Run `git bolt disable` before uninstalling `git-bolt`.
+This adds four native Git 2.54+ `[hook]` entries (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) while leaving `core.hooksPath`, Husky, and `pre-commit` untouched. Run `git bolt disable` before uninstalling `git-bolt`.
 
 Trade-offs before opting into `--stamp-commits`:
 
-- **Requires Git 2.56+** for native `[hook]` entries.
+- **Requires Git 2.54+** for native `[hook]` entries.
 - **Post-commit SHA update:** `post-commit` writes the carrying commit and moves `HEAD` before Git prints its `[branch <pre-hook-oid>]` summary line; scripts should read `git rev-parse HEAD` instead of scraping `git commit` stdout.
 - **Concurrent writers:** `post-commit` stamps synchronously inside `git commit`. External processes rewriting refs concurrently with a commit are outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
 - **Hardware-key double touch when re-signing:** with default `bolt.resign = true`, locally signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are verified and re-signed over the stamped headers so local signature verification stays valid; physical-touch keys prompt twice per commit (`git config bolt.resign false` skips re-signing and leaves signed commits unstamped with a stderr notice).

@@ -159,7 +159,7 @@ fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_
     git_ok(&up, &home, &["commit", "-m", "upstream c1"]);
     git_ok(&root, &home, &["clone", "--quiet", &file_url(&up), repo.to_str().unwrap()]);
 
-    // On Git < 2.56 `enable` declines cleanly (covered elsewhere); on Git 2.56+ default
+    // On Git < 2.54 `enable` declines cleanly (covered elsewhere); on Git 2.54+ default
     // `git bolt enable --local` installs read-only `reference-transaction` + `bolt.notebook=true`!
     let en = bolt(&repo, &home, &["enable", "--local"]);
     if !en.status.success() {

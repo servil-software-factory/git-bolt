@@ -84,7 +84,7 @@ def ensure_git_native_hooks(cwd: Path, env: dict[str, str]) -> None:
     r = run(["git", "hook", "list", "-h"], cwd, env, check=False)
     txt = (r.stdout + r.stderr).decode("utf-8", errors="replace")
     if "git hook list" not in txt:
-        raise RuntimeError(f"clean-$HOME smoke suite requires Git 2.56+ native config hooks (`git hook list`), got: {ver}")
+        raise RuntimeError(f"clean-$HOME smoke suite requires Git 2.54+ native config hooks (`git hook list`), got: {ver}")
     print(f"Using {ver} (native config hooks supported)")
 
 

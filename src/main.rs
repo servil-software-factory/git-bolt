@@ -94,7 +94,7 @@ type CliResult = Result<(), CliErr>;
 fn subcommand_help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "enable" => {
-            "usage: git bolt enable [--global | --local] [--missing ignore|warn|error] [--stamp-commits]\n\nInstall Git 2.56+ read-only `reference-transaction` verification + sharded local notebook (commits are never rewritten). Pass `--stamp-commits` for optional per-commit `bolt-*` headers.\n"
+            "usage: git bolt enable [--global | --local] [--missing ignore|warn|error] [--stamp-commits]\n\nInstall Git 2.54+ read-only `reference-transaction` verification + sharded local notebook (commits are never rewritten). Pass `--stamp-commits` for optional per-commit `bolt-*` headers.\n"
         }
         "disable" => "usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` and `bolt.notebook` config entries (default: --global).\n",
         "verify" => {
@@ -116,7 +116,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt id [<rev>] [--commit | --tree]\n\nPrint a commit's canonical 64-hex BLAKE3 commit digest (default: --commit) or shallow-friendly tree digest (--tree).\n"
         }
         "status" => "usage: git bolt status\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
-        "doctor" => "usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook setup, policy, and repository compatibility.\n",
+        "doctor" => "usage: git bolt doctor\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n",
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n",
         "verify history" => {
             "usage: git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--all-refs] [--json]\n"

@@ -61,7 +61,7 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo_dir).unwrap();
 
-    // 100% PLAIN Git repo (zero hooks, zero bolt-* commit headers, works on Git < 2.56!).
+    // 100% PLAIN Git repo (zero hooks, zero bolt-* commit headers, works on Git < 2.54!).
     git_ok(&repo_dir, &home, &["init", "-b", "main"]);
     git_ok(&repo_dir, &home, &["config", "user.name", "Anchor User"]);
     git_ok(&repo_dir, &home, &["config", "user.email", "anchor@example.org"]);

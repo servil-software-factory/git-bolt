@@ -773,7 +773,7 @@ fn post_commit_prints_blake3_and_final_sha1() {
     assert!(pc2.status.success());
     assert!(!String::from_utf8_lossy(&pc2.stderr).contains("git-bolt: blake3"), "no-op post-commit must not reprint blake3 line");
 
-    // 3. End-to-end `git commit` with `git bolt enable --local` on Git 2.56+.
+    // 3. End-to-end `git commit` with `git bolt enable --local` on Git 2.54+.
     let enable = Command::new(bolt_bin())
         .args(["enable", "--local", "--stamp-commits"])
         .current_dir(&repo_dir)
