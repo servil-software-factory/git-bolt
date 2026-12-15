@@ -6,6 +6,9 @@
 //! an explicit collision report if any already-recorded Git object ID ever
 //! appears with a different canonical 256-bit BLAKE3 digest.
 
+mod continuity;
+pub(crate) use continuity::HookMerge;
+
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
 use crate::chain::{DigestCache, VerifySession};
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind, parse_tag_target_oid};
@@ -158,7 +161,7 @@ fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Re
 }
 
 /// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.
-fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(file) = open_bounded_regular_file_opt(path, max_bytes, label)? else {
         return Ok(None);
     };
@@ -286,6 +289,22 @@ pub struct ScanReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notebook {
     entries: BTreeMap<GitOid, (ObjKind, B3Digest)>,
+}
+
+/// Compared under the writer lock, but not written yet. A hook can still
+/// discard this merge and repeat a cold walk when the storage check misses.
+struct PreparedMerge {
+    counts: (usize, usize, usize),
+    dirty: Vec<(PathBuf, Notebook)>,
+}
+
+impl PreparedMerge {
+    fn save(self) -> Result<(usize, usize, usize), String> {
+        for (target, nb) in self.dirty {
+            nb.write_validated(&target)?;
+        }
+        Ok(self.counts)
+    }
 }
 
 impl Notebook {
@@ -532,13 +551,21 @@ impl Notebook {
     /// is true, creates no lockfiles so verification works on read-only mounts.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
         let single_file = Self::is_single_file_path(path);
+        let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file)?) };
+        let prepared = Self::prepare_merge(path, single_file, observed, read_only)?;
+        if read_only { Ok(prepared.counts) } else { continuity::append(path, single_file, prepared) }
+    }
+
+    fn write_lock(path: &Path, single_file: bool) -> Result<FileLock, String> {
+        refuse_symlink(path)?;
+        if single_file { FileLock::acquire(path).map_err(with_notebook_hint) } else { FileLock::acquire(&path.join("notebook")).map_err(with_notebook_hint) }
+    }
+
+    fn prepare_merge(path: &Path, single_file: bool, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<PreparedMerge, String> {
         let targets: Vec<(PathBuf, Vec<(ObjKind, GitOid, B3Digest)>)> = if single_file {
             vec![(path.to_path_buf(), observed.to_vec())]
         } else {
             refuse_symlink(path)?;
-            if !read_only {
-                ensure_private_dir(path).map_err(with_notebook_hint)?;
-            }
             let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
             for &(kind, oid, dig) in observed {
                 if kind != ObjKind::Tag {
@@ -546,14 +573,6 @@ impl Notebook {
                 }
             }
             by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.tsv")), items)).collect()
-        };
-
-        let _lock = if read_only {
-            None
-        } else if single_file {
-            Some(FileLock::acquire(path).map_err(with_notebook_hint)?)
-        } else {
-            Some(FileLock::acquire(&path.join("notebook")).map_err(with_notebook_hint)?)
         };
 
         let mut dirty: Vec<(PathBuf, Notebook)> = Vec::new();
@@ -579,11 +598,7 @@ impl Notebook {
         if !all_errors.is_empty() {
             return Err(all_errors.join("\n"));
         }
-        for (target_path, nb) in &dirty {
-            nb.write_validated(target_path)?;
-        }
-        drop(_lock);
-        Ok((total_added, total_matched, total_persisted))
+        Ok(PreparedMerge { counts: (total_added, total_matched, total_persisted), dirty })
     }
 }
 

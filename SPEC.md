@@ -177,6 +177,8 @@ Starting from a target object (peeling up to 64 annotated tag layers, validating
 
 ### 3.3 `reference-transaction` hook and `bolt.missing` policy
 
+**Equivalence of hook optimizations.** The fresh walk in §3.2 defines the reference result. A hook MAY reuse a previously verified subgraph only if the same objects still resolve to the same bytes throughout that subgraph. When recording the Notebook, it MUST also establish that the covered observations are still present in the selected Notebook, or compare and record them afresh. Reuse MUST preserve the verification verdict, canonical digests, actual header status, coverage and Notebook checks, and MUST NOT replace current ref, pin or tag checks. No cache is part of the wire format.
+
 In the `prepared` phase, Git passes lines of the form `<old_id> <new_id> <refname>` separated by exact ASCII spaces (`0x20`) on stdin (capped at 64 MiB), where `<old_id>` and `<new_id>` are each either a lowercase hex `<git_oid>` matching the repository's object format (40 hex for SHA-1, 64 hex for SHA-256) or `ref:<non-empty-target>`. Malformed lines or format mismatches MUST fail the transaction. (*Note:* when `bolt.notebook = true`, the hook also records and checks every verified commit, tree, and blob in the session — plus direct tree/blob refs — against the local Notebook per §6.2.)
 
 Read `bolt.missing` verbatim from repository config (stripping only Git's trailing line terminator; surrounding whitespace is rejected). Default is `ignore`; valid values are `ignore`, `warn`, and `error`; any other value fails. For each update whose target changes to a non-zero object ID:

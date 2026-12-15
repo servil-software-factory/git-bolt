@@ -69,7 +69,7 @@ To seed the Notebook for repositories you already have on disk, run `git bolt sc
 git bolt verify
 ```
 
-The Notebook records what you saw, not where the next check can stop. The hook's local cache can reuse tree and blob digests and skip previously verified ancestry for eligible packed commits carrying `bolt-*` headers. It does not use plain commits as stopping points: a plain commit can have a parent that carries headers. Explicit `git bolt verify` and `git bolt scan` read objects afresh rather than using the hook's disk cache.
+The first check can walk your whole history. After that, creating a branch at a checked tip can take **zero commit-body reads**, and an empty commit just **one**. No stamping required. The hook can stop at a [local checkpoint](DESIGN.md#when-the-hook-can-stop-walking) only if the underlying objects are still the same and this Notebook still covers them. A repack or a replaced Notebook can mean another full walk. `git bolt verify` and `git bolt scan` always read objects afresh.
 
 The first time you see an object, the Notebook has nothing to compare it with. If that first copy already carries malware, recording it won't tell you so. A signed release tag gives you an independent point of comparison.
 
@@ -221,6 +221,7 @@ For teams that want every new commit to carry its own `bolt-tree` and `bolt-pare
 - [The Anchor and the Notebook](ANCHOR-AND-NOTEBOOK.md): how the two records work together
 - [Security](SECURITY.md): threat model, limits, and rejected-fetch cleanup
 - [Quality and testing](QUALITY.md): tests, proofs, and the published audit
+- [Proofs](lean/README.md): run `cd lean && lake build` with Lean 4.36.0 to check the models, including when a checkpoint preserves the result. The proofs assume stable object resolution and Notebook coverage; they don't prove the filesystem checks.
 - [Specification](SPEC.md): the normative formats
 - [Design](DESIGN.md): why it's built this way
 - [Advanced use](ADVANCED.md): per-commit headers and strict policies

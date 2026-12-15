@@ -9,6 +9,9 @@
 //!   early or encounters an error.
 //! - Enforces `MAX_METADATA_OBJECT_BYTES` (64 MiB) before allocating object buffers.
 
+mod temp;
+pub(crate) use temp::TempDirGuard;
+
 pub use crate::canonical::{MAX_TREE_DEPTH, sanitize_for_tty, split_header_body};
 use crate::canonical::{canonicalize_mode, validate_tree_entry_name};
 use crate::hex::{decode_lower_hex, to_hex};
@@ -464,6 +467,12 @@ impl GitRepo {
         };
 
         Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_sha256, batch: None })
+    }
+
+    /// Start the transaction's object reader against the current pack set,
+    /// even if the caller kept a GitRepo open across a repack.
+    pub(crate) fn reset_batch(&mut self) {
+        self.batch = None;
     }
 
     /// Whether `oid` is an active shallow graft in this repository.

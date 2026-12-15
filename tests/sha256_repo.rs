@@ -145,6 +145,14 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
     fs::write(repo.join("d.txt"), "after gc\n").unwrap();
     git_ok(&repo, &home, &["add", "d.txt"]);
     git_ok(&repo, &home, &["commit", "-m", "post-gc commit"]);
+    let frontier = repo.join(".git/bolt-frontier/manifest");
+    if cfg!(any(unix, windows)) {
+        assert!(frontier.is_file(), "Notebook hook should persist its SHA-256 frontier");
+    }
+    // Exercise the format-isolated legacy cache as well, without Notebook coverage.
+    git_ok(&repo, &home, &["config", "bolt.notebook", "false"]);
+    git_ok(&repo, &home, &["branch", "cache-probe"]);
+    git_ok(&repo, &home, &["config", "bolt.notebook", "true"]);
     let cache_path = repo.join(".git/bolt-cache");
     if cfg!(any(unix, windows)) {
         let cache_bytes = fs::read(cache_path).expect("bolt-cache must be written for SHA-256 repo");

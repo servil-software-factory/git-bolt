@@ -1,15 +1,15 @@
 //! Git 2.56+ native `[hook]` setup, hook handlers, `check`, `fsck`, and `coverage`.
 
+use crate::cache::{Frontier, HookCache};
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid,
-    VerifySession, compute_commit_tree_digest_oid, compute_tree_digest_oid, hash_blob_streaming_oid, inspect_commit_chain_oid, parse_commit_oid,
-    peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache, verify_checked_out_submodules_oid_with_options,
-    verify_commit_chain_in_session_oid,
+    VerifySession, compute_tree_digest_oid, hash_blob_streaming_oid, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache,
+    stamp_parsed_commit_in_cache, verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, is_executable_file, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
-use crate::notebook::Notebook;
+use crate::notebook::{HookMerge, Notebook};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -244,7 +244,12 @@ fn hook_disabled() -> bool {
 
 fn stamp_head(repo: &mut GitRepo, head_oid: GitOid, parsed: Option<&ParsedCommitOid>) -> Result<(), String> {
     let resign_enabled = load_resign_enabled(repo)?;
-    let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
+    // Stamping needs verified object digests, but does not itself contribute
+    // Notebook observations. A validated frontier is read-only on this path.
+    let mut cache = match Frontier::for_stamp(repo) {
+        Some(frontier) => DigestCache::for_hook(HookCache::Frontier(Box::new(frontier))),
+        None => DigestCache::open_disk(&repo.common_dir, repo.object_format),
+    };
     let outcome = match parsed {
         Some(p) => stamp_parsed_commit_in_cache(repo, p, &mut cache, resign_enabled)?,
         None => stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)?,
@@ -266,6 +271,9 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid, parsed: Option<&ParsedCommit
         }
         StampOutcome::Stamped { new_oid, b3_commit, resigned } => (new_oid, b3_commit, resigned),
     };
+    if cache.frontier().is_some_and(|f| !f.still_covered()) {
+        return Err("object store changed during stamping; retry".into());
+    }
     let target_ref = repo.head_symref()?.unwrap_or_else(|| "HEAD".to_owned());
     if let Some(pin) = extract_blake3_pin_from_refname(&target_ref)?
         && pin != b3_commit
@@ -468,6 +476,7 @@ fn verify_single_ref_inner(
     missing_policy: MissingPolicy,
     compute_plain_digest: bool,
     session: &mut VerifySession,
+    warn: impl FnOnce(String),
 ) -> Result<Option<bool>, String> {
     let safe_ref = sanitize_for_tty(refname);
     let mut b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
@@ -505,7 +514,7 @@ fn verify_single_ref_inner(
     };
 
     if let Some(exp_tree) = tree_pin {
-        let actual_tree = compute_commit_tree_digest_oid(repo, ctx, &commit_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
+        let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
         if actual_tree != exp_tree {
             return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})", to_hex(&exp_tree), to_hex(&actual_tree)));
         }
@@ -519,7 +528,7 @@ fn verify_single_ref_inner(
         && !is_local_ref
         && let Some(warning) = enforce_missing_policy(missing_policy, refname)?
     {
-        eprintln!("git-bolt: warning: {warning}");
+        warn(warning);
     }
     Ok(Some(report.tip_carries_lines))
 }
@@ -536,18 +545,64 @@ pub fn verify_single_ref(
     _skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
-    verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session)
+    verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session, print_warning)
+}
+
+fn print_warning(warning: String) {
+    eprintln!("git-bolt: warning: {warning}");
 }
 
 fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
     }
-    let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
     let record_notebook = bolt_notebook_enabled(repo)?;
-    let mut session = VerifySession::new_with_disk_cache(true);
-    let mut standalone_cache = DigestCache::memory_only();
+    // A cache of Git digests alone cannot tell us which *objects* a fresh
+    // Notebook must see. Only the frontier can omit covered observations.
+    if !record_notebook || !updates.iter().any(|u| u.target != u.old_target && matches!(u.target, RefTargetOid::Object(_))) {
+        let mut session = VerifySession::new_with_disk_cache(true);
+        check_updates(repo, updates, missing_policy, false, &mut session, print_warning)?;
+        session.persist_cache();
+        return Ok(());
+    }
+    for reuse in [true, false] {
+        repo.reset_batch();
+        let mut session = VerifySession::notebook(repo, reuse);
+        // A tentative walk must not emit duplicate policy warnings if we
+        // discover under the Notebook lock that it needs to be replayed.
+        let mut warnings = Vec::new();
+        let obs = check_updates(repo, updates, missing_policy, true, &mut session, |w| warnings.push(w))?;
+        if let Some(cache) = session.take_hook_cache()
+            && (cache.prior().is_some() || !obs.is_empty())
+        {
+            let path = Notebook::default_path()?;
+            let receipt = Notebook::merge_frontier(&path, &obs, cache.prior(), || cache.current())?;
+            drop(obs);
+            match receipt {
+                // Nothing was written. Discard all cuts and try once, without
+                // ever retrying a true policy, verification or Notebook error.
+                HookMerge::Recheck => continue,
+                HookMerge::Accepted(mark) => cache.publish(mark, session.fresh_facts()),
+            }
+        } else if !obs.is_empty() {
+            Notebook::merge_and_save_locked(&Notebook::default_path()?, &obs, false)?;
+        }
+        warnings.into_iter().for_each(print_warning);
+        return Ok(());
+    }
+    Err("object store changed during verification; retry the ref update".into())
+}
+
+fn check_updates(
+    repo: &mut GitRepo,
+    updates: &[RefUpdateOid],
+    missing_policy: MissingPolicy,
+    record_notebook: bool,
+    session: &mut VerifySession,
+    mut warn: impl FnMut(String),
+) -> Result<Vec<(ObjKind, GitOid, B3Digest)>, String> {
+    let ctx = ContextKeys::new();
 
     for u in updates {
         if u.old_target == u.target {
@@ -563,28 +618,19 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
             }
             RefTargetOid::Object(oid) => *oid,
         };
-        let res = verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, &mut session)?;
+        let res = verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn)?;
         if res.is_none() && record_notebook {
             let (target_kind, target_oid) =
                 crate::notebook::peel_tag_chain(repo, &new_oid).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
-            hash_standalone_object(repo, &ctx, target_kind, &target_oid, &mut standalone_cache)
-                .map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
+            let memo = session.memo_for(repo);
+            hash_standalone_object(repo, &ctx, target_kind, &target_oid, memo).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
         }
     }
 
-    if record_notebook {
-        // Record & collision-check EVERY commit, tree, and blob computed during this transaction
-        // (not just the tip commit!) BEFORE persisting DiskCache or allowing refs to move.
-        let obs: Vec<(ObjKind, GitOid, B3Digest)> =
-            session.iter_session_digests().chain(standalone_cache.iter_computed_digests()).filter(|(k, _, _)| *k != ObjKind::Tag).collect();
-        if !obs.is_empty() {
-            let nb_path = Notebook::default_path()?;
-            let _ = Notebook::merge_and_save_locked(&nb_path, &obs, false)?;
-        }
+    if !record_notebook {
+        return Ok(Vec::new());
     }
-
-    session.persist_cache();
-    Ok(())
+    Ok(session.iter_session_digests().collect())
 }
 
 /// Verify a batch of incoming ref updates under BLAKE3 chain integrity, `bolt.missing` policy,

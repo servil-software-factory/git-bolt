@@ -13,19 +13,15 @@ pub mod policy;
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit_typed};
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
 use crate::chain::{ChainError, ChainErrorKind, CommitmentStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
-use crate::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git, scrubbed_git_cmd};
+use crate::git::{GitOid, GitRepo, ObjectFormat, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::to_hex;
 use crate::notebook::{FileLock, atomic_write_new_file, refuse_symlink};
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use policy::{
     DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, LOCKFILE_HEADER, LockEntry, POLICY_HEADER, PinScope, PolicyLayer, UnlistedPolicy, WorkflowPin,
@@ -35,62 +31,6 @@ pub use policy::{
 
 /// Default GitHub base URL used to turn `owner/repo` slugs into clone URLs.
 pub const DEFAULT_GITHUB_BASE: &str = "https://github.com";
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII exclusive private temporary directory removed automatically on drop.
-/// Uses an unpredictable 128-bit BLAKE3-derived suffix and exclusive atomic `mkdir`
-/// (`0o700` on Unix) so shared `/tmp` pre-creation attacks or symlink races cannot hijack it.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create(label: &str) -> Result<Self, String> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for attempt in 0u64..32 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u128, |d| d.as_nanos());
-            let mut h1 = RandomState::new().build_hasher();
-            h1.write_u64(seq);
-            let mut h2 = RandomState::new().build_hasher();
-            h2.write_u64(attempt);
-            let mut seed = [0u8; 44];
-            seed[0..4].copy_from_slice(&pid.to_le_bytes());
-            seed[4..12].copy_from_slice(&seq.to_le_bytes());
-            seed[12..28].copy_from_slice(&nanos.to_le_bytes());
-            seed[28..36].copy_from_slice(&h1.finish().to_le_bytes());
-            seed[36..44].copy_from_slice(&h2.finish().to_le_bytes());
-            let digest = crate::canonical::hash_with_context_key("git-bolt temp dir 2026-12-14", &seed);
-            let dir = base.join(format!("git-bolt-pins-{label}-{}", to_hex(&digest[..16])));
-
-            #[cfg(unix)]
-            let builder = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut b = fs::DirBuilder::new();
-                b.mode(0o700);
-                b
-            };
-            #[cfg(not(unix))]
-            let builder = fs::DirBuilder::new();
-            match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create exclusive temp dir {}: {e}", dir.display())),
-            }
-        }
-        Err("failed to create exclusive temporary directory after 32 attempts".into())
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Distinct error classification so CI/users immediately separate routine Dependabot
 /// bumps (`PolicyOrMissing`, exit code 1) from cryptographic attacks (`Collision`, exit code 2).
@@ -287,7 +227,7 @@ fn map_chain_err(safe_url: &str, oid_hex: &str, e: ChainError) -> PinError {
 
 fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool) -> Result<FetchedPin, PinError> {
     let real_git = resolve_real_git().map_err(PinError::policy)?;
-    let tmp = TempDirGuard::create("fetch").map_err(PinError::policy)?;
+    let tmp = TempDirGuard::create("pins-fetch").map_err(PinError::policy)?;
     init_bare_temp(&real_git, tmp.path(), oid.format()).map_err(PinError::policy)?;
     let oid_hex = oid.to_hex();
     let safe_url = sanitize_for_tty(remote_url);

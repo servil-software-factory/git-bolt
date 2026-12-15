@@ -5,4 +5,5 @@ import GitBolt.Anchor
 import GitBolt.CommitHeader
 import GitBolt.Pin
 import GitBolt.Notebook
+import GitBolt.Frontier
 import GitBolt.Policy

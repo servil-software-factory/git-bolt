@@ -133,6 +133,113 @@ CONTROLS = [
 ]
 
 
+# Each new control has a specific runtime witness. Require that test to
+# fail, not an unrelated failure, compilation error, or empty selection.
+FRONTIER_CONTROLS = [
+    (
+        "frontier_plain_as_stamped", "src/chain/cache.rs",
+        "Some(Fact::Plain(d, n)) => (d, n, false)", "Some(Fact::Plain(d, n)) => (d, n, true)",
+        "plain_is_not_stamped_policies_and_rejected_transactions_still_apply",
+    ),
+    (
+        "frontier_lose_gitlink_coverage", "src/chain/cache.rs",
+        "Fact::Tree(m.digest()?, m.height, m.legacy_gitlinks)", "Fact::Tree(m.digest()?, m.height, 0)",
+        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
+    ),
+    (
+        "frontier_skip_parent_check", "src/chain/verify.rs",
+        "check_parent(idx, &oid, digest(p)?, exp)?;", "let _ = check_parent(idx, &oid, digest(p)?, exp);",
+        "stamped_parent_checks_hold_across_a_plain_tip_and_a_warm_cut",
+    ),
+    (
+        "frontier_ignore_manifest_checksum", "src/cache/frontier.rs",
+        "if hash_with_context_key(CONTEXT, body).as_slice() != sum {", "if false && hash_with_context_key(CONTEXT, body).as_slice() != sum {",
+        "shallow_and_repacked_history_do_not_reuse_an_old_generation",
+    ),
+    (
+        "frontier_ignore_page_checksum", "src/cache/catalog.rs",
+        "if hash_with_context_key(CONTEXT, &bytes) != page.checksum {", "if false && hash_with_context_key(CONTEXT, &bytes) != page.checksum {",
+        "same_tip_empty_commit_and_changed_path_do_only_new_work",
+    ),
+    (
+        "frontier_ignore_overlap", "src/cache/frontier.rs",
+        "if pack_contains(&mut index, oid)? {", "if false && pack_contains(&mut index, oid)? {",
+        "added_loose_copy_of_packed_object_forces_full_verification",
+    ),
+    (
+        "frontier_ignore_pack_bytes", "src/cache/frontier.rs",
+        "fresh.is_none() || fresh != *d", "fresh.is_none() && fresh != *d",
+        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
+    ),
+    (
+        "frontier_ignore_index_identity", "src/cache/frontier.rs",
+        "live.hash == p.hash && live.idx_fp == p.idx_fp", "live.hash == p.hash",
+        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
+    ),
+    (
+        "frontier_ignore_pack_mapping", "src/cache/frontier.rs",
+        "mapping != prior.mapping", "false",
+        "catalog_rotation_keeps_the_base_and_recent_work",
+    ),
+    (
+        "frontier_accept_unbacked_input", "src/cache/frontier.rs",
+        "if matches!(self.sources, Sources::Uncovered) {", "if false && matches!(self.sources, Sources::Uncovered) {",
+        "virtual_tree_not_in_the_sealed_store_is_not_published",
+    ),
+    (
+        "frontier_ignore_removed_dependency", "src/cache/frontier.rs",
+        "prior.loose.keys().any(|k| !files.loose.contains_key(k))", "false",
+        "warm_loose_tree_missing_blob_cannot_hide_behind_commit",
+    ),
+    (
+        "frontier_ignore_concurrent_storage_change", "src/notebook/continuity.rs",
+        "if !store_covered() {", "if false && !store_covered() {",
+        "changed_store_during_verification_replays_before_recording",
+    ),
+    (
+        "frontier_ignore_notebook_change", "src/notebook/continuity.rs",
+        "if !covered {", "if false && !covered {",
+        "changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict",
+    ),
+    (
+        "frontier_ignore_history_checksum", "src/notebook/continuity.rs",
+        "if hash_with_context_key(CTX, body).as_slice() != tag {", "if false && hash_with_context_key(CTX, body).as_slice() != tag {",
+        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
+    ),
+    (
+        "frontier_skip_same_tick_comparison", "src/cache.rs",
+        "(self.ctime_sec, self.ctime_nsec) < cutoff", "(self.ctime_sec, self.ctime_nsec) <= cutoff",
+        "cache::frontier::only_prior_ticks_on_the_same_device_can_skip_file_bytes",
+    ),
+    (
+        "frontier_accept_any_valid_trail", "src/notebook/continuity.rs",
+        "Some(t) => t.latest.digest == mark.digest || t.earlier.contains(&mark.digest),", "Some(_) => true,",
+        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
+    ),
+    (
+        "frontier_skip_new_pack_against_loose", "src/cache/frontier.rs",
+        "if !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
+        "if false && !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
+        "disjoint_new_pack_reuses_history_but_overlapping_pack_does_not",
+    ),
+    (
+        "frontier_skip_comparing_pack_copies", "src/cache/frontier.rs",
+        "                copies.verify(common)?;", "                drop(copies);",
+        "normal_thin_fetch_with_a_local_delta_base_does_not_disable_future_hits",
+    ),
+    (
+        "frontier_ignore_duplicate_bytes", "src/cache/copies.rs",
+        "*e.get() == raw,", "e.get().0 == raw.0,",
+        "cache::copies::duplicate_names_require_equal_kind_and_raw_bytes",
+    ),
+    (
+        "frontier_forget_blob_observation", "src/chain/cache.rs",
+        "*used = true;\n            (d, None)", "*used = true;\n            return Some((d, None));",
+        "shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree",
+    ),
+]
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="git-bolt-controls-")
     try:
@@ -150,15 +257,20 @@ def main():
             return 1
 
         caught = 0
-        for name, rel_path, old, new in CONTROLS:
+        cases = [(*case, None) for case in CONTROLS] + FRONTIER_CONTROLS
+        for name, rel_path, old, new, witness in cases:
             full = os.path.join(work, rel_path)
             orig = open(full).read()
             if orig.count(old) != 1:
                 print(f"FAIL: control {name}: pattern appeared {orig.count(old)} times in {rel_path}", file=sys.stderr)
                 return 1
+            command = ["cargo", "nextest", "run", "--locked"]
+            if witness:
+                command += ["--lib"] if "::" in witness else ["--test", "frontier"]
+                command += ["-E", f"test(={witness})"]
             open(full, "w").write(orig.replace(old, new, 1))
             try:
-                res = subprocess.run(["cargo", "nextest", "run", "--locked"], cwd=work, env=env, capture_output=True, text=True)
+                res = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
             finally:
                 open(full, "w").write(orig)
 
@@ -167,6 +279,9 @@ def main():
                 return 1
             if res.returncode != 100 or "failed" not in (res.stdout + res.stderr):
                 print(f"FAIL: planted fault {name} exited {res.returncode} (expected 100):\n{res.stdout}\n{res.stderr}", file=sys.stderr)
+                return 1
+            if witness and f"test {witness} ... FAILED" not in res.stdout + res.stderr:
+                print(f"FAIL: control {name}: expected failure of {witness}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
                 return 1
             if name == "ignore_git_dir_in_ref_tx":
                 exe_name = "git-bolt.exe" if os.name == "nt" else "git-bolt"
@@ -183,9 +298,9 @@ def main():
                     print(f"FAIL: smoke suite failed for an unrelated reason on ignore_git_dir_in_ref_tx:\n{smoke_out}", file=sys.stderr)
                     return 1
             caught += 1
-            print(f"  CAUGHT ({caught}/{len(CONTROLS)}): {name}")
+            print(f"  CAUGHT ({caught}/{len(cases)}): {name}", flush=True)
 
-        print(f"PASS: all {caught}/{len(CONTROLS)} planted faults caught.")
+        print(f"PASS: all {caught}/{len(cases)} planted faults caught.")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

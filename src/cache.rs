@@ -1,10 +1,10 @@
-//! Pack- and loose-file-bound local digest cache (`<common_dir>/bolt-cache`).
+//! Local hook accelerators. `frontier` binds the whole object store and a
+//! successful Notebook merge to a lazy catalog. It shares file identities,
+//! strict v2 index parsing and disjointness checks with the original GBC
+//! cache below. GBC alone cannot establish Notebook coverage.
 //!
-//! Used ONLY by hook paths (`add_blake3_headers_to_commit` and `verify_ref_batch`), never by
-//! explicit audit/inspection commands (`git bolt fsck`, `git bolt check`, `git bolt id`,
-//! `git bolt coverage`), and disabled whenever `GIT_BOLT_NO_CACHE=1`.
-//!
-//! Security invariants:
+//! Explicit audits never read either cache. `GIT_BOLT_NO_CACHE=1` disables
+//! both. The remaining invariants here describe `<common_dir>/bolt-cache`:
 //! 1. **Immutable-storage binding:** every cached blob digest is bound to either a specific
 //!    `.pack`+`.idx` pair (`pack_hash` + both files' fingerprints) or a specific loose object's
 //!    fingerprint — `(dev, ino, size, mtime, ctime)` on Unix, and `(file_attributes, size,
@@ -22,8 +22,14 @@
 //!    files are silently ignored (falling back to raw-byte hashing), and write failures never
 //!    abort a hook.
 
+mod catalog;
+mod copies;
+mod frontier;
+pub(crate) use catalog::Fact;
+pub(crate) use frontier::{Cutoff, Frontier, Mark, witness};
+
 use crate::canonical::{B3Digest, hash_with_context_key};
-use crate::git::{GitOid, ObjectFormat};
+use crate::git::{GitOid, GitRepo, ObjectFormat};
 use crate::hex::is_lower_hex;
 use std::collections::HashMap;
 use std::env;
@@ -54,6 +60,53 @@ const MAX_PACK_DEPS_PER_ENTRY: usize = 256;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn enabled() -> bool {
+    env::var("GIT_BOLT_NO_CACHE").as_deref() != Ok("1")
+}
+
+/// A full walk and a reusable checkpoint are separate decisions. Without
+/// a checkpoint we may still reuse uniquely located *blobs*: each such hit
+/// is itself a full observation, never permission to omit a descendant.
+pub(crate) enum HookCache {
+    Fresh,
+    Blobs { disk: Box<DiskCache>, used: bool },
+    Frontier(Box<Frontier>),
+}
+
+impl HookCache {
+    pub(crate) fn open(repo: &GitRepo, reuse: bool) -> Self {
+        if let Some(f) = Frontier::for_notebook(repo, reuse) {
+            Self::Frontier(Box::new(f))
+        } else if reuse && let Some(disk) = DiskCache::open(&repo.common_dir, repo.object_format) {
+            Self::Blobs { disk: Box::new(disk), used: false }
+        } else {
+            Self::Fresh
+        }
+    }
+
+    pub(crate) fn prior(&self) -> Option<Mark> {
+        if let Self::Frontier(f) = self { f.prior } else { None }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        match self {
+            Self::Frontier(f) => f.prior.is_none() || f.current(),
+            Self::Blobs { disk, used: true } => disk.current(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn publish(self, receipt: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>) {
+        match (self, receipt) {
+            (Self::Frontier(f), Some(mark)) => {
+                let _ = f.publish(mark, facts);
+            }
+            (Self::Blobs { mut disk, .. }, _) => disk.persist(),
+            _ => {}
+        }
+    }
+}
+
 /// Regular-file identity fingerprint bound to device, inode, size, and nanosecond timestamps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileFingerprint {
@@ -80,10 +133,17 @@ fn windows_filetime_to_unix(ticks_100ns: u64) -> Option<(i64, i64)> {
 }
 
 impl FileFingerprint {
-    #[cfg(unix)]
     fn from_regular_file(path: &Path) -> Option<Self> {
+        Self::from_metadata(&fs::symlink_metadata(path).ok()?)
+    }
+
+    fn stable_before(self, cutoff: (i64, i64)) -> bool {
+        cfg!(unix) && (self.ctime_sec, self.ctime_nsec) < cutoff && (self.mtime_sec, self.mtime_nsec) < cutoff
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let meta = fs::symlink_metadata(path).ok()?;
         if !meta.file_type().is_file() {
             return None;
         }
@@ -99,9 +159,8 @@ impl FileFingerprint {
     }
 
     #[cfg(windows)]
-    fn from_regular_file(path: &Path) -> Option<Self> {
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
         use std::os::windows::fs::MetadataExt;
-        let meta = fs::symlink_metadata(path).ok()?;
         if !meta.file_type().is_file() {
             return None;
         }
@@ -121,11 +180,11 @@ impl FileFingerprint {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn from_regular_file(_path: &Path) -> Option<Self> {
+    pub(crate) fn from_metadata(_meta: &fs::Metadata) -> Option<Self> {
         None
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.dev.to_le_bytes());
         out.extend_from_slice(&self.ino.to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
@@ -212,11 +271,12 @@ impl PackOids {
         }
     }
 
-    fn all_oids(&self, mut f: impl FnMut(GitOid) -> bool) -> bool {
-        match self {
-            Self::Sha1(v) => v.iter().all(|&b| f(GitOid::Sha1(b))),
-            Self::Sha256(v) => v.iter().all(|&b| f(GitOid::Sha256(b))),
-        }
+    fn iter(&self) -> impl Iterator<Item = GitOid> + '_ {
+        let (sha1, sha256): (&[[u8; 20]], &[[u8; 32]]) = match self {
+            Self::Sha1(v) => (v, &[]),
+            Self::Sha256(v) => (&[], v),
+        };
+        sha1.iter().copied().map(GitOid::Sha1).chain(sha256.iter().copied().map(GitOid::Sha256))
     }
 }
 
@@ -367,13 +427,24 @@ fn canonical_hex_name(s: &str, expected_len: usize) -> Option<bool> {
     }
 }
 
-impl ObjectIndex {
-    fn scan(common_dir: &Path, format: ObjectFormat) -> Option<Self> {
+// Listing the physical files does not read pack indexes. The legacy cache
+// always decodes them; an unchanged, already validated frontier need not.
+#[derive(PartialEq, Eq)]
+struct StoreFiles {
+    packs: Vec<PackIdentity>,
+    loose: HashMap<GitOid, FileFingerprint>,
+}
+
+fn index_path(common_dir: &Path, id: &PackIdentity) -> PathBuf {
+    common_dir.join("objects/pack").join(format!("pack-{}.idx", id.hash.to_hex()))
+}
+
+impl StoreFiles {
+    fn scan(common_dir: &Path, format: ObjectFormat, max_loose: usize) -> Option<Self> {
         const STORE_REDIRECT_VARS: [&str; 4] = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"];
-        if env::var("GIT_BOLT_NO_CACHE").as_deref() == Ok("1") || STORE_REDIRECT_VARS.iter().any(|k| env::var_os(k).is_some_and(|v| !v.is_empty())) {
+        if !enabled() || STORE_REDIRECT_VARS.iter().any(|k| env::var_os(k).is_some_and(|v| !v.is_empty())) {
             return None;
         }
-        let scan_started_sec = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok())?;
         let objects_dir = common_dir.join("objects");
         if !is_real_dir(&objects_dir)
             || has_active_lines(&objects_dir.join("info").join("alternates"))
@@ -386,7 +457,7 @@ impl ObjectIndex {
         let mut pack_paths: HashMap<GitOid, PathBuf> = HashMap::new();
         let mut idx_paths: HashMap<GitOid, PathBuf> = HashMap::new();
         let pack_dir = objects_dir.join("pack");
-        if pack_dir.exists() {
+        if pack_dir.try_exists().ok()? {
             if !is_real_dir(&pack_dir) {
                 return None;
             }
@@ -414,11 +485,9 @@ impl ObjectIndex {
             if total_idx_bytes > MAX_TOTAL_IDX_BYTES {
                 return None;
             }
-            packs.push(PackInfo::parse_v2(id, idx_path)?);
+            packs.push(id);
         }
-        // Sort ascending by object count so pairwise disjointness probes the smallest packs
-        // against the largest packs (microseconds when a small fetch pack joins a large base pack).
-        packs.sort_by(|a, b| a.object_count().cmp(&b.object_count()).then_with(|| a.id.hash.cmp(&b.id.hash)));
+        packs.sort_unstable_by_key(|p| p.hash);
 
         // 2. Scan loose fanout directories `objects/[0-9a-f]{2}/[0-9a-f]{38|62}`.
         let hex_len = format.hex_len();
@@ -446,7 +515,7 @@ impl ObjectIndex {
                 if fstr.starts_with("tmp_obj_") || !canonical_hex_name(fstr, loose_rest_len)? {
                     continue;
                 }
-                if loose.len() >= MAX_LOOSE_SCAN {
+                if loose.len() >= max_loose {
                     return None;
                 }
                 hex_buf[2..hex_len].copy_from_slice(fstr.as_bytes());
@@ -457,21 +526,42 @@ impl ObjectIndex {
             }
         }
 
-        // 3. Prove whole-store disjointness (zero OIDs duplicated across packs or loose+pack).
-        let store_is_disjoint = Self::check_disjoint(&packs, &loose);
-        Some(Self { format, packs, loose, scan_started_sec, store_is_disjoint })
+        Some(Self { packs, loose })
+    }
+
+    fn validated_packs(&self, common_dir: &Path) -> Option<Vec<PackInfo>> {
+        let mut packs = self.packs.iter().map(|id| PackInfo::parse_v2(*id, &index_path(common_dir, id))).collect::<Option<Vec<_>>>()?;
+        // Check the smaller pack against the larger when looking for overlap.
+        packs.sort_unstable_by_key(|p| (p.object_count(), p.id.hash));
+        Some(packs)
+    }
+}
+
+impl ObjectIndex {
+    fn scan(common_dir: &Path, format: ObjectFormat) -> Option<Self> {
+        let scan_started_sec = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+        let files = StoreFiles::scan(common_dir, format, MAX_LOOSE_SCAN)?;
+        let packs = files.validated_packs(common_dir)?;
+        let store_is_disjoint = Self::check_disjoint(&packs, &files.loose);
+        Some(Self { format, packs, loose: files.loose, scan_started_sec, store_is_disjoint })
     }
 
     fn check_disjoint(packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>) -> bool {
+        Self::check_locations(packs, loose, |_, _, _| false)
+    }
+
+    /// Loose names must be unique. Every repeated packed name must either
+    /// stop the scan (GBC) or be accounted for by the caller (frontier).
+    fn check_locations(packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>, mut repeat: impl FnMut(GitOid, GitOid, GitOid) -> bool) -> bool {
         let mut probes = 0usize;
-        let mut disjoint_from = |oid: &GitOid, candidates: &[PackInfo]| -> bool {
+        let mut check = |oid: &GitOid, owner: Option<GitOid>, candidates: &[PackInfo]| -> bool {
             candidates.iter().all(|p| {
                 probes += 1;
-                probes <= MAX_OVERLAP_PROBES && !p.contains(oid)
+                probes <= MAX_OVERLAP_PROBES && (!p.contains(oid) || owner.is_some_and(|a| repeat(a, p.id.hash, *oid)))
             })
         };
-        loose.keys().all(|oid| disjoint_from(oid, packs))
-            && packs.iter().enumerate().all(|(i, pi)| pi.oids.all_oids(|oid| disjoint_from(&oid, &packs[i + 1..])))
+        loose.keys().all(|oid| check(oid, None, packs))
+            && packs.iter().enumerate().all(|(i, pi)| pi.oids.iter().all(|oid| check(&oid, Some(pi.id.hash), &packs[i + 1..])))
     }
 
     fn locate(&self, oid: &GitOid) -> ObjectLocation {
@@ -547,6 +637,15 @@ impl DiskCache {
         self.common_dir.join("bolt-cache")
     }
 
+    fn current(&self) -> bool {
+        let Some(live) = StoreFiles::scan(&self.common_dir, self.index.format, MAX_LOOSE_SCAN) else {
+            return false;
+        };
+        let mut packs: Vec<_> = self.index.packs.iter().map(|p| p.id).collect();
+        packs.sort_unstable_by_key(|p| p.hash);
+        live.packs == packs && live.loose == self.index.loose
+    }
+
     pub fn locate(&self, oid: &GitOid) -> ObjectLocation {
         self.index.locate(oid)
     }
@@ -566,7 +665,7 @@ impl DiskCache {
     /// in-place edits or sub-tick inode reuse cannot false-hit. Windows `MetadataExt` does not
     /// expose NTFS `ChangeTime`, so Windows restricts disk caching to content-addressed packfiles.
     fn loose_cacheable(&self, fp: &FileFingerprint) -> bool {
-        !cfg!(windows) && fp.mtime_sec < self.index.scan_started_sec && fp.ctime_sec < self.index.scan_started_sec
+        fp.stable_before((self.index.scan_started_sec, 0))
     }
 
     pub fn put_blob(&mut self, oid: GitOid, dig: B3Digest) -> Option<PackDeps> {

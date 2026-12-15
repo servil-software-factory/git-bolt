@@ -4,7 +4,7 @@
 //! - [`hex`]: strict lowercase hex codecs and optional `+blake3-<64>` refname pin parsing.
 //! - [`canonical`]: SHA-1-free, signature-free canonical byte encodings for blobs, trees, and commits.
 //! - [`git`]: hardened `git` subprocess and `cat-file --batch-command` framing.
-//! - `cache` (internal): pack- and loose-file-bound local digest cache (`<common_dir>/bolt-cache`) for hooks.
+//! - `cache` (internal): storage-bound, disposable hook checkpoints and the original per-object cache.
 //! - `sign` (internal): re-signing support (`bolt.resign`) for locally created signed commits.
 //! - [`chain`]: `bolt-tree` / `bolt-parent` / `bolt-gitlink` header codec and BLAKE3 chain verifier.
 //! - [`hooks`]: Git 2.56+ native `[hook]` configuration, hook handlers, `check`, `fsck`, and `coverage`.

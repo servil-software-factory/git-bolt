@@ -270,6 +270,10 @@ pub fn compute_tree_digest_oid(
 /// for a single commit object. Works on `--depth=1` shallow clones with zero parent walk
 /// and incorporates any `bolt-gitlink` assertions carried by the commit.
 pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<B3Digest, ChainError> {
+    compute_commit_tree_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
+}
+
+pub(super) fn compute_commit_tree_cached(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
     ensure_oid_matches_repo(repo, commit_oid)?;
     let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
@@ -280,8 +284,7 @@ pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, com
         CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
         _ => &EMPTY_GITLINKS,
     };
-    let mut cache = DigestCache::memory_only();
-    compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, &mut cache)
+    compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, cache)
 }
 
 /// Compute the canonical BLAKE3 directory digest for a SHA-1 tree (1.x compatibility API).
@@ -410,7 +413,7 @@ impl TreeFrame {
 
 fn load_tree_frame(
     repo: &mut GitRepo,
-    cache: &DigestCache,
+    cache: &mut DigestCache,
     oid: GitOid,
     incoming: Option<GitTreeEntry>,
     mode: TreeWalkMode<'_>,
@@ -426,6 +429,9 @@ fn load_tree_frame(
         // malformed tree with a missing child still surfaces `Mismatch` rather than `Incomplete`.
         validate_sorted_unique(entries.iter().map(|e| (e.name.as_slice(), e.is_dir)), entries.len()).map_err(ChainError::mismatch)?;
     }
+    // Include overlay-only trees too: even when a tree isn't memoizable,
+    // its bytes can contribute to the result of a later commit.
+    cache.record_input(&oid);
     let deps = if mode.needs_digest() && mode.uses_plain_cache() { cache.object_pack_deps(&oid) } else { None };
     Ok(TreeFrame { oid, incoming, entries: entries.into_iter(), canon: Vec::new(), max_child_height: 0, legacy_gl: 0, asserted_gl: 0, deps })
 }

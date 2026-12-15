@@ -50,6 +50,8 @@ fn init_carrying_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo_dir).unwrap();
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    // These tests exercise the non-Notebook cache regardless of the developer's global enablement.
+    run_git_ok(&repo_dir, &home, &["config", "--local", "bolt.notebook", "false"]);
     fs::create_dir_all(repo_dir.join("dir_a")).unwrap();
     fs::create_dir_all(repo_dir.join("dir_b")).unwrap();
     fs::write(repo_dir.join("dir_a/one.txt"), b"alpha content\n").unwrap();

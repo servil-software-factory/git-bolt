@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Rust stable toolchain (edition 2024, MSRV 1.89) with `rustfmt` and `clippy`
+- Rust stable toolchain (edition 2024) with `rustfmt` and `clippy`. On x86-64 use Rust 1.94 or newer: the pinned `blake3-servil-core` dependency needs it even though this crate's manifest lists 1.89.
 - `cargo-nextest`
 - Git 2.56 or newer (required for native config hooks exercised by the integration and smoke suites)
 - Python 3
@@ -33,13 +33,23 @@ cargo causal --base main --locked          # optional locally; runs in Linux CI 
 5. `cargo nextest run --locked`
 6. `cargo test --doc --locked`
 7. `python3 tools/smoke_user_env.py` (clean-`$HOME` real-user shell scenarios)
-8. `python3 tools/controls.py` (verifies all 20 planted-fault controls fail the test suite)
+8. `python3 tools/controls.py` (Linux: verifies all 40 planted-fault controls fail the test suite; use `--skip-controls` for the macOS and Windows CI gate)
 
 Linux CI additionally runs `cargo package --locked --no-verify`, the Lean 4 proof build and test-vector diff (`lean/`), `cargo-deny`/`cargo-vet`, and `cargo-causal`.
 
 ## Prove the test catches the bug
 
 For bug fixes and behavior changes, write your regression test against the existing public API so [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) can prove that the test fails at runtime on the base commit and passes on yours. For changes that legitimately cannot show a runtime failure on the base commit (a new public API, a performance change, or a pure refactoring/docs change), add the commit trailer documented in the `cargo-causal` README.
+
+## Comparing hook performance
+
+On a quiet POSIX machine with Git 2.56+, build the baseline and candidate with `cargo build --release --locked` in separate checkouts, then run:
+
+```sh
+python3 tools/bench_hooks.py /path/to/baseline/target/release/git-bolt target/release/git-bolt
+```
+
+The script uses disposable repositories, separate Notebooks, deterministic empty commits, five alternating warm trials and a separate full verification. It prints the binary hashes and raw results as JSON lines. The 20,000-commit case also makes 100 consecutive commits, alternating empty commits and edits, and compares the resulting Notebook with a fresh walk. For machine-independent Git object-body counts use `cargo nextest run --locked --test frontier` on Unix.
 
 ## Rules to keep in mind
 

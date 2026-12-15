@@ -1,9 +1,10 @@
-//! Per-operation digest and verification memoization (`MemoCache`) optionally
-//! backed by the local pack/loose-bound `DiskCache` (`DigestCache`).
+//! Per-operation digest and verification memoization. Hook sessions can
+//! consult either a Notebook-bound frontier or the original disk cache,
+//! never both in the same operation.
 
 use super::StagedDigests;
 use super::verify::VerifiedCommitInfo;
-use crate::cache::{DiskCache, PackDeps, pack_deps_for_object};
+use crate::cache::{DiskCache, Fact, Frontier, HookCache, PackDeps, pack_deps_for_object};
 use crate::canonical::B3Digest;
 use crate::git::{GitOid, GitRepo, ObjectFormat, Oid};
 use std::collections::HashMap;
@@ -30,11 +31,15 @@ struct CommitMemo {
     /// `Some((digest, deps))` once the commit's canonical BLAKE3 digest has been computed.
     digest: Option<DigestWithDeps>,
     verified: Option<VerifiedCommitInfo>,
+    // Restored cuts belong to an already checked Notebook prefix. Never
+    // enumerate them as fresh observations or duplicate them in the catalog.
+    restored: bool,
 }
 
-struct AttachedDisk {
-    inner: DiskCache,
-    verified_seeded: bool,
+enum Backing {
+    Memory,
+    Disk { inner: Box<DiskCache>, verified_seeded: bool },
+    Hook(HookCache),
 }
 
 /// Digest & verification memoization scoped to one operation, optionally backed by the internal
@@ -43,20 +48,73 @@ pub struct DigestCache {
     blobs: HashMap<GitOid, DigestWithDeps>,
     trees_plain: HashMap<GitOid, PlainTreeMemo>,
     commits: HashMap<GitOid, CommitMemo>,
-    disk: Option<AttachedDisk>,
+    backing: Backing,
 }
 
 impl DigestCache {
     pub fn memory_only() -> Self {
-        Self { blobs: HashMap::new(), trees_plain: HashMap::new(), commits: HashMap::new(), disk: None }
+        Self { blobs: HashMap::new(), trees_plain: HashMap::new(), commits: HashMap::new(), backing: Backing::Memory }
+    }
+
+    pub(crate) fn for_hook(storage: HookCache) -> Self {
+        Self { backing: Backing::Hook(storage), ..Self::memory_only() }
+    }
+
+    pub(super) fn fused(&self) -> bool {
+        matches!(self.backing, Backing::Hook(_))
+    }
+
+    pub(crate) fn frontier(&self) -> Option<&Frontier> {
+        if let Backing::Hook(HookCache::Frontier(f)) = &self.backing { Some(f) } else { None }
+    }
+
+    pub(super) fn take_hook_cache(&mut self) -> Option<HookCache> {
+        if let Backing::Hook(cache) = &mut self.backing { Some(std::mem::replace(cache, HookCache::Fresh)) } else { None }
+    }
+
+    fn lookup(&mut self, oid: &GitOid) -> Option<Fact> {
+        if let Backing::Hook(HookCache::Frontier(f)) = &mut self.backing { f.lookup(oid) } else { None }
+    }
+
+    pub(super) fn record_input(&mut self, oid: &GitOid) {
+        if let Backing::Hook(HookCache::Frontier(f)) = &mut self.backing {
+            f.record_input(oid);
+        }
+    }
+
+    pub(super) fn load_cut(&mut self, oid: &GitOid) {
+        if self.frontier().is_none() || self.commits.contains_key(oid) {
+            return;
+        }
+        let (d, legacy, carrying) = match self.lookup(oid) {
+            Some(Fact::Carrying(d, n)) => (d, n, true),
+            Some(Fact::Plain(d, n)) => (d, n, false),
+            _ => return,
+        };
+        self.commits.insert(*oid, CommitMemo { digest: Some((d, None)), verified: Some(VerifiedCommitInfo::complete(legacy, None, carrying)), restored: true });
+    }
+
+    /// Only facts from this successful full-coverage walk. The caller binds
+    /// them to the physical store and the result of the locked Notebook merge.
+    pub(super) fn facts(&self) -> impl Iterator<Item = (GitOid, Fact)> + '_ {
+        let blobs = self.blobs.iter().map(|(&oid, &(d, _))| (oid, Fact::Blob(d)));
+        let trees = self.trees_plain.iter().filter_map(|(&oid, m)| Some((oid, Fact::Tree(m.digest()?, m.height, m.legacy_gitlinks))));
+        let commits = self.commits.iter().filter_map(|(&oid, m)| {
+            if m.restored {
+                return None;
+            }
+            Some((oid, m.verified.as_ref()?.fact(m.digest.as_ref()?.0)?))
+        });
+        // Preserve cuts ahead of individual objects when a run fills up.
+        commits.chain(trees).chain(blobs)
     }
 
     fn disk(&self) -> Option<&DiskCache> {
-        self.disk.as_ref().map(|d| &d.inner)
+        if let Backing::Disk { inner, .. } = &self.backing { Some(inner) } else { None }
     }
 
     fn disk_mut(&mut self) -> Option<&mut DiskCache> {
-        self.disk.as_mut().map(|d| &mut d.inner)
+        if let Backing::Disk { inner, .. } = &mut self.backing { Some(inner) } else { None }
     }
 
     /// Open a pack/loose-bound disk cache under `common_dir`, falling back silently to
@@ -68,7 +126,9 @@ impl DigestCache {
     }
 
     pub(super) fn attach_disk(&mut self, common_dir: &Path, format: ObjectFormat) {
-        self.disk = DiskCache::open(common_dir, format).map(|inner| AttachedDisk { inner, verified_seeded: false });
+        if let Some(inner) = DiskCache::open(common_dir, format) {
+            self.backing = Backing::Disk { inner: Box::new(inner), verified_seeded: false };
+        }
     }
 
     pub(super) fn object_pack_deps(&self, oid: &GitOid) -> Option<PackDeps> {
@@ -79,16 +139,16 @@ impl DigestCache {
         if repo.has_shallow_grafts() {
             return;
         }
-        let Some(attached) = self.disk.as_mut() else {
+        let Backing::Disk { inner, verified_seeded } = &mut self.backing else {
             return;
         };
-        if attached.verified_seeded {
+        if *verified_seeded {
             return;
         }
-        let seeded = attached.inner.verified_commits();
-        attached.verified_seeded = true;
-        for (oid, dig, legacy_gl, deps) in seeded {
-            self.commits.insert(oid, CommitMemo { digest: Some((dig, Some(deps.clone()))), verified: Some(VerifiedCommitInfo::from_disk(legacy_gl, deps)) });
+        *verified_seeded = true;
+        for (oid, dig, legacy_gl, deps) in inner.verified_commits() {
+            let info = VerifiedCommitInfo::complete(legacy_gl, Some(deps.clone()), true);
+            self.commits.insert(oid, CommitMemo { digest: Some((dig, Some(deps))), verified: Some(info), restored: false });
         }
     }
 
@@ -97,6 +157,7 @@ impl DigestCache {
     pub(super) fn commit_walk(&mut self, staged: StagedDigests, verified: HashMap<GitOid, VerifiedCommitInfo>) {
         self.absorb_staged(staged);
         for (oid, info) in verified {
+            self.record_input(&oid);
             if info.can_cache_verified
                 && let Some(ref deps) = info.pack_deps
                 && let Some(dig) = self.get_commit_oid(&oid)
@@ -130,7 +191,17 @@ impl DigestCache {
         if let Some(entry) = self.blobs.get(oid) {
             return Some(entry.clone());
         }
-        let entry = self.disk()?.get_blob(oid)?;
+        if let Some(Fact::Blob(d)) = self.lookup(oid) {
+            return Some((d, None));
+        }
+        let entry = if let Backing::Hook(HookCache::Blobs { disk, used }) = &mut self.backing {
+            let (d, _) = disk.get_blob(oid)?;
+            *used = true;
+            (d, None)
+        } else {
+            self.disk()?.get_blob(oid)?
+        };
+        // Unlike a frontier hit, this row must go to the Notebook.
         self.blobs.insert(*oid, entry.clone());
         Some(entry)
     }
@@ -154,6 +225,9 @@ impl DigestCache {
             && m.digested.is_some()
         {
             return existing;
+        }
+        if let Some(Fact::Tree(d, height, legacy_gitlinks)) = self.lookup(oid) {
+            return Some(PlainTreeMemo { height, legacy_gitlinks, digested: Some((d, None)) });
         }
         if let Some((d, h, legacy, deps)) = self.disk().and_then(|disk| disk.get_tree_plain(oid)) {
             let memo = PlainTreeMemo { height: h, legacy_gitlinks: legacy, digested: Some((d, Some(deps))) };
@@ -190,6 +264,10 @@ impl DigestCache {
     }
 
     pub(super) fn put_blob(&mut self, oid: GitOid, dig: B3Digest) -> Option<PackDeps> {
+        self.record_input(&oid);
+        if let Backing::Hook(HookCache::Blobs { disk, .. }) = &mut self.backing {
+            let _ = disk.put_blob(oid, dig);
+        }
         let deps = self.disk_mut().and_then(|disk| disk.put_blob(oid, dig));
         self.blobs.insert(oid, (dig, deps.clone()));
         deps
@@ -216,7 +294,7 @@ impl DigestCache {
         use crate::git::ObjKind;
         let blobs = self.blobs.iter().map(|(&oid, &(d, _))| (ObjKind::Blob, oid, d));
         let trees = self.trees_plain.iter().filter_map(|(&oid, m)| m.digest().map(|d| (ObjKind::Tree, oid, d)));
-        let commits = self.commits.iter().filter_map(|(&oid, m)| m.digest.as_ref().map(|&(d, _)| (ObjKind::Commit, oid, d)));
+        let commits = self.commits.iter().filter(|(_, m)| !m.restored).filter_map(|(&oid, m)| m.digest.as_ref().map(|&(d, _)| (ObjKind::Commit, oid, d)));
         blobs.chain(trees).chain(commits)
     }
 }

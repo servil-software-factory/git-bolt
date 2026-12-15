@@ -53,8 +53,31 @@ Proved (`lake build`; axioms: `propext`/`Quot.sound` only):
   `b3_commit` digests hold *iff* tree digest, ordered parent digests, and
   kept remainder are all equal: nothing in a commit can be substituted
   without changing its digest (SPEC §5.1).
-- `verifyChain_sound` / `verifyChain_complete` — accepted chains are
+- `verifyDag_sound` / `verifyDag_complete` — accepted chains are
   genuinely digest-linked; honestly linked chains are accepted.
+
+## Checkpoint equivalence (`GitBolt/Frontier.lean`, §3.3 and §6.2)
+
+`lake build` checks two refinements of the existing models, for arbitrary
+commit IDs and hash functions. Neither theorem needs collision resistance:
+they are about equality with a fresh check, not hash binding.
+
+- `same_pins`: if previously stored objects are unchanged and each saved
+  digest passed `verifyTip` in that store, a walk stopping at those cuts
+  accepts exactly the same expected digests as `verifyTip` on the current
+  DAG. The proof expands every cut and preserves each ordered parent edge.
+  The two finite walks need not have the same depth.
+- `same_notebook`: over any finite succession of successful merges,
+  omitting any subset of already covered `(kind, oid, digest)` triples
+  preserves the failure or the resulting entries of `mergeObservations`.
+  The count of redundant matches need not be preserved.
+
+Concrete examples show why changing a stored object or replacing the
+Notebook invalidates reuse. `Chain` starts with the canonical tree and
+ordered parent digest values, computed for plain commits and claimed for
+carrying ones. The model does not prove the Rust implementation, its
+storage witnesses, the publication protocol or the I/O assumptions.
+`cargo nextest run --locked --test frontier` exercises those boundaries.
 
 ## Pre-canonicalization commit header validation (`GitBolt/CommitHeader.lean`, §2.3)
 
@@ -187,9 +210,10 @@ header structure (§2.3), canonical tree entry/gitlink encoding & injectivity
 signed anchor tag parsing (§6.1), `+blake3-<64-hex>` digest-pin extraction
 (§4), local Notebook parsing / collision detection / atomic merge (§6.2), and
 workflow-pin remote specifier validation + additive policy overlay monotonicity
-(§6.3). Abstract chain soundness (`Chain.lean`) and additive multi-layer policy
-evaluation are checked against Rust via `vectors/v1.json` and integration tests
-rather than `TestVectors.lean`. File locking / sharded disk I/O, low-level
+(§6.3), plus conditional checkpoint equivalence (§3.3). Abstract chain
+soundness (`Chain.lean`), checkpoint equivalence (`Frontier.lean`) and
+additive multi-layer policy evaluation use integration tests rather than
+new byte-format cases in `TestVectors.lean`. File locking / sharded disk I/O, low-level
 UTF-8/byte decoding, Git subprocess I/O, signature cryptography (delegated to
 stock `git verify-tag`), and BLAKE3 compression itself (proved separately in
 `BLAKE3`) remain outside these models.
