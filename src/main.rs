@@ -502,7 +502,6 @@ fn cmd_id(args: &[String]) -> CliResult {
         println!("{}", to_hex(&dig));
     } else {
         let report = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, true, true)?;
-        check_commitment_status(&report.status)?;
         let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
         println!("{}", to_hex(&dig));
     }

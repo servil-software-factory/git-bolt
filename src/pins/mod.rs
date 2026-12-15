@@ -12,7 +12,7 @@ pub mod policy;
 
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit_typed};
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
-use crate::chain::{ChainError, ChainErrorKind, CommitmentStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use crate::chain::{ChainError, ChainErrorKind, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
 use crate::git::{GitOid, GitRepo, ObjectFormat, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::to_hex;
 use crate::notebook::{FileLock, atomic_write_new_file, refuse_symlink};
@@ -268,15 +268,6 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         }
         PinScope::Commit => {
             let rep = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, false, true).map_err(|e| map_chain_err(&safe_url, &oid_hex, e))?;
-            match &rep.status {
-                CommitmentStatus::DigestMismatch { message } => {
-                    return Err(PinError::collision(format!("remote {safe_url}@{oid_hex}: {message}")));
-                }
-                other if other.failure_message().is_some() => {
-                    return Err(PinError::policy(format!("remote {safe_url}@{oid_hex}: {}", other.failure_message().unwrap())));
-                }
-                _ => {}
-            }
             let cd = rep.digest.ok_or_else(|| PinError::policy(format!("remote {safe_url}@{oid_hex}: missing computed BLAKE3 commit digest")))?;
             (cd, AnchorDigestMode::Commit(cd))
         }

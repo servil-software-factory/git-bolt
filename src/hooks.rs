@@ -4,8 +4,8 @@ use crate::cache::{Frontier, HookCache};
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid,
-    VerifySession, compute_tree_digest_oid, hash_blob_streaming_oid, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache,
-    stamp_parsed_commit_in_cache, verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
+    VerifySession, compute_tree_digest_oid, hash_blob_streaming_oid, inspect_commit_chain_oid, parse_commit_oid, peel_target_oid, peel_to_commit_oid,
+    stamp_commit_in_cache, stamp_parsed_commit_in_cache, verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, is_executable_file, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
@@ -441,12 +441,6 @@ pub(crate) fn verify_ref_commit_in_session(
             format!("ref {safe_ref}: {}", e.message)
         }
     })?;
-    if let CommitmentStatus::DigestMismatch { message } = &report.status {
-        return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: {message}"));
-    }
-    if let Some(msg) = report.status.failure_message() {
-        return Err(format!("ref {safe_ref}: {msg}"));
-    }
     if let Some(expected) = pin
         && report.digest != Some(*expected)
     {
@@ -474,7 +468,7 @@ fn verify_single_ref_inner(
     refname: &str,
     new_oid: &GitOid,
     missing_policy: MissingPolicy,
-    compute_plain_digest: bool,
+    record_notebook: bool,
     session: &mut VerifySession,
     warn: impl FnOnce(String),
 ) -> Result<Option<bool>, String> {
@@ -483,35 +477,27 @@ fn verify_single_ref_inner(
     let mut tree_pin: Option<B3Digest> = None;
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
 
-    // If this ref is an annotated/signed tag carrying `Bolt-Tree:` and/or `Bolt-Commit:`
-    // trailers, verify the signed `tag <name>` header matches the ref name and enforce
-    // both anchored BLAKE3 commitments alongside any `+blake3-` refname pin.
-    if let Some(bare_tag) = refname.strip_prefix("refs/tags/") {
-        let (kind, _) = repo.object_info_oid(new_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
-        if kind == ObjKind::Tag {
-            let (_, raw_tag) = repo.read_object_oid(new_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
-            let parsed = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
-            let has_anchor = parsed.tree_digest.is_some() || parsed.commit_digest.is_some();
-            if has_anchor && parsed.inner_name != bare_tag {
-                return Err(format!("ref {safe_ref}: tag rename mismatch (signed tag header names {:?})", sanitize_for_tty(&parsed.inner_name)));
-            }
-            tree_pin = parsed.tree_digest;
-            b3_pin = agree(b3_pin, parsed.commit_digest, |a, b| {
-                format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: conflicting +blake3- name ({}) vs Bolt-Commit body ({})", to_hex(a), to_hex(b))
-            })?;
+    let (kind, target) = peel_target_oid(repo, new_oid, |raw| {
+        if let Some(bare) = refname.strip_prefix("refs/tags/") {
+            let anchors = crate::anchor::TagAnchors::for_update(bare, b3_pin, raw)?;
+            tree_pin = anchors.tree;
+            b3_pin = anchors.commit;
         }
-    }
+        Ok(())
+    })
+    .map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
 
-    let commit_oid = match peel_to_commit_oid(repo, new_oid) {
-        Ok(c) => c,
-        Err(e) if e.kind == ChainErrorKind::NotACommit => {
-            if b3_pin.is_some() || tree_pin.is_some() {
-                return Err(format!("ref {safe_ref} pins a BLAKE3 commit digest but {}", e.message));
-            }
-            return Ok(None);
+    if kind != ObjKind::Commit {
+        if b3_pin.is_some() || tree_pin.is_some() {
+            return Err(format!("ref {safe_ref} pins a BLAKE3 commit digest but expected commit or tag, got {}", kind.as_str()));
         }
-        Err(e) => return Err(format!("ref {safe_ref}: {}", e.message)),
-    };
+        if record_notebook {
+            let memo = session.memo_for(repo);
+            hash_standalone_object(repo, ctx, kind, &target, memo).map_err(|e| format!("ref {safe_ref}: {e}"))?;
+        }
+        return Ok(None);
+    }
+    let commit_oid = target;
 
     if let Some(exp_tree) = tree_pin {
         let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
@@ -522,7 +508,7 @@ fn verify_single_ref_inner(
 
     // Always verify reachable carrying ancestors even when a local ref's tip is plain
     // under `bolt.missing=ignore`. A Notebook record is not a stopping point for the walk.
-    let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)?;
+    let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), record_notebook, session)?;
 
     if !report.tip_carries_lines
         && !is_local_ref
@@ -572,8 +558,10 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
         // A tentative walk must not emit duplicate policy warnings if we
         // discover under the Notebook lock that it needs to be replayed.
         let mut warnings = Vec::new();
-        let obs = check_updates(repo, updates, missing_policy, true, &mut session, |w| warnings.push(w))?;
-        if let Some(cache) = session.take_hook_cache()
+        check_updates(repo, updates, missing_policy, true, &mut session, |w| warnings.push(w))?;
+        let memo = session.into_cache();
+        let obs: Vec<_> = memo.iter_computed_digests().collect();
+        if let Some((cache, facts)) = memo.into_hook()
             && (cache.prior().is_some() || !obs.is_empty())
         {
             let path = Notebook::default_path()?;
@@ -583,7 +571,7 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
                 // Nothing was written. Discard all cuts and try once, without
                 // ever retrying a true policy, verification or Notebook error.
                 HookMerge::Recheck => continue,
-                HookMerge::Accepted(mark) => cache.publish(mark, session.fresh_facts()),
+                HookMerge::Accepted(mark) => cache.publish(mark, facts),
             }
         } else if !obs.is_empty() {
             Notebook::merge_and_save_locked(&Notebook::default_path()?, &obs, false)?;
@@ -601,7 +589,7 @@ fn check_updates(
     record_notebook: bool,
     session: &mut VerifySession,
     mut warn: impl FnMut(String),
-) -> Result<Vec<(ObjKind, GitOid, B3Digest)>, String> {
+) -> Result<(), String> {
     let ctx = ContextKeys::new();
 
     for u in updates {
@@ -618,19 +606,9 @@ fn check_updates(
             }
             RefTargetOid::Object(oid) => *oid,
         };
-        let res = verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn)?;
-        if res.is_none() && record_notebook {
-            let (target_kind, target_oid) =
-                crate::notebook::peel_tag_chain(repo, &new_oid).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
-            let memo = session.memo_for(repo);
-            hash_standalone_object(repo, &ctx, target_kind, &target_oid, memo).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
-        }
+        verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn)?;
     }
-
-    if !record_notebook {
-        return Ok(Vec::new());
-    }
-    Ok(session.iter_session_digests().collect())
+    Ok(())
 }
 
 /// Verify a batch of incoming ref updates under BLAKE3 chain integrity, `bolt.missing` policy,

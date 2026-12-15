@@ -1,4 +1,4 @@
-//! Private, short-lived repositories for pin fetches and isolated pack reads.
+//! Private, short-lived directories for repositories and signing scratch.
 use crate::hex::to_hex;
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -16,7 +16,10 @@ pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     pub(crate) fn create(label: &str) -> Result<Self, String> {
-        let base = std::env::temp_dir();
+        Self::create_in(&std::env::temp_dir(), label)
+    }
+
+    pub(crate) fn create_in(base: &Path, label: &str) -> Result<Self, String> {
         let pid = std::process::id();
         for attempt in 0u64..32 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);

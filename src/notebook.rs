@@ -10,8 +10,8 @@ mod continuity;
 pub(crate) use continuity::HookMerge;
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::{DigestCache, VerifySession};
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind, parse_tag_target_oid};
+use crate::chain::{VerifySession, peel_target_oid};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind};
 use crate::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use crate::hooks::{hash_standalone_object, verify_ref_commit_in_session};
 use std::collections::BTreeMap;
@@ -24,7 +24,6 @@ use std::time::Duration;
 
 const HEADER: &str = "# git-bolt-notebook-v1";
 const MAX_NOTEBOOK_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TAG_PEEL_DEPTH: usize = 64;
 const NOTEBOOK_RECOVERY_HINT: &str = " (hint: set GIT_BOLT_NOTEBOOK=<writable-dir>, set GIT_BOLT_NO_NOTEBOOK=1, or run `git bolt disable`)";
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -617,28 +616,6 @@ fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
         .collect())
 }
 
-pub(crate) fn peel_tag_chain(repo: &mut GitRepo, start: &GitOid) -> Result<(ObjKind, GitOid), String> {
-    let mut cur = *start;
-    let mut expected_kind: Option<ObjKind> = None;
-    for _ in 0..MAX_TAG_PEEL_DEPTH {
-        // Probe type first without reading full body so huge blob refs never hit metadata size caps.
-        let (kind, _) = repo.object_info_oid(&cur)?;
-        if let Some(exp) = expected_kind {
-            if kind != exp {
-                return Err(format!("tag target {} declared type {} but actual type is {}", cur.to_hex(), exp.as_str(), kind.as_str()));
-            }
-        }
-        if kind != ObjKind::Tag {
-            return Ok((kind, cur));
-        }
-        let (_, raw) = repo.read_object_oid(&cur)?;
-        let (next_oid, declared_kind) = parse_tag_target_oid(&raw, repo.object_format)?;
-        expected_kind = Some(declared_kind);
-        cur = next_oid;
-    }
-    Err(format!("tag chain exceeded depth {MAX_TAG_PEEL_DEPTH}"))
-}
-
 fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), String> {
     if !allow_shallow && repo.has_shallow_grafts() {
         return Err("repository is a shallow clone (pass without --no-shallow or unshallow first)".into());
@@ -655,13 +632,12 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
 
     let ctx = ContextKeys::new();
     let mut session = VerifySession::new(allow_shallow);
-    let mut standalone_cache = DigestCache::memory_only();
     let mut refs_checked = 0usize;
 
     for (refname, oid) in &refs {
         let safe_ref = sanitize_for_tty(refname);
         let pin = if refname == "FETCH_HEAD" { None } else { extract_blake3_pin_from_refname(refname)? };
-        let (target_kind, target_oid) = peel_tag_chain(repo, oid).map_err(|e| format!("scan ref {safe_ref}: {e}"))?;
+        let (target_kind, target_oid) = peel_target_oid(repo, oid, |_| Ok(())).map_err(|e| format!("scan ref {safe_ref}: {}", e.message))?;
         match target_kind {
             ObjKind::Commit => {
                 let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin.as_ref(), true, &mut session)?;
@@ -670,8 +646,8 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
                 if pin.is_some() {
                     return Err(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a {}", target_kind.as_str()));
                 }
-                hash_standalone_object(repo, &ctx, target_kind, &target_oid, &mut standalone_cache)
-                    .map_err(|e| format!("scan {} ref {safe_ref}: {e}", target_kind.as_str()))?;
+                let memo = session.memo_for(repo);
+                hash_standalone_object(repo, &ctx, target_kind, &target_oid, memo).map_err(|e| format!("scan {} ref {safe_ref}: {e}", target_kind.as_str()))?;
             }
             ObjKind::Tag => continue,
         }
@@ -679,7 +655,7 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
     }
 
     let mut dedup = Notebook::default();
-    dedup.merge_iter(session.into_cache().iter_computed_digests().chain(standalone_cache.iter_computed_digests()))?;
+    dedup.merge_iter(session.into_cache().iter_computed_digests())?;
     let count_kind = |k| dedup.entries.values().filter(|&&(ek, _)| ek == k).count();
     let report = ScanReport {
         refs_checked,

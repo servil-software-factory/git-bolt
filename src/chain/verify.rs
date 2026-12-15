@@ -211,12 +211,13 @@ pub(super) struct VerifiedCommitInfo {
     pub(super) status: CommitmentStatus,
     unknown_companion_algorithms: Vec<String>,
     reachable_grafts: BTreeSet<GitOid>,
-    pub(super) tip_submodules: SubmoduleCoverage,
+    tip_submodules: SubmoduleCoverage,
     pub(super) pack_deps: Option<PackDeps>,
-    pub(super) can_cache_verified: bool,
 }
 
 impl VerifiedCommitInfo {
+    // A successful nonempty overlay always has asserted gitlinks: the
+    // tree verifier rejects unmatched assertions before we can get here.
     pub(super) fn fact(&self, digest: B3Digest) -> Option<Fact> {
         if !self.reachable_grafts.is_empty()
             || !self.unknown_companion_algorithms.is_empty()
@@ -240,7 +241,6 @@ impl VerifiedCommitInfo {
             reachable_grafts: BTreeSet::new(),
             tip_submodules: SubmoduleCoverage { legacy_sha1_gitlinks: legacy_gl, asserted_blake3_gitlinks: 0, verified_submodules: 0 },
             pack_deps: deps,
-            can_cache_verified: false,
         }
     }
 
@@ -309,7 +309,7 @@ impl VerifySession {
     /// Always parse the anchored target and its gitlink map. The complete
     /// Notebook walk can share tree work with its chain verification.
     pub(crate) fn anchored_tree(&mut self, repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<B3Digest, ChainError> {
-        if self.cache.fused() && !repo.has_shallow_grafts() {
+        if self.cache.single_pass(repo) {
             let memo = self.memo_for(repo);
             super::hash::compute_commit_tree_cached(repo, ctx, oid, memo)
         } else {
@@ -322,20 +322,8 @@ impl VerifySession {
         &mut self.cache
     }
 
-    pub(crate) fn take_hook_cache(&mut self) -> Option<HookCache> {
-        self.cache.take_hook_cache()
-    }
-
-    pub(crate) fn fresh_facts(&self) -> impl Iterator<Item = (GitOid, Fact)> + '_ {
-        self.cache.facts()
-    }
-
     pub(crate) fn into_cache(self) -> DigestCache {
         self.cache
-    }
-
-    pub(crate) fn iter_session_digests(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
-        self.cache.iter_computed_digests()
     }
 
     /// Bind the session to `repo`'s `(common_dir, object_format, effective_shallow_oids)` snapshot;
@@ -500,6 +488,8 @@ fn inspect_tip(
     Ok(report)
 }
 
+/// Unlike inspection, verification reports every hard failure as `Err`.
+/// Callers of the verify APIs need only apply their own coverage policies.
 pub(super) fn verify_tip(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
@@ -624,41 +614,69 @@ impl Body {
     }
 }
 
-// A complete Notebook walk needs the digest of every parent. Defer these
-// operations to the existing post-order visit instead of starting a second
-// DFS. The reference walk (including all shallow handling) remains available.
+// Each frame has exactly one job on ascent. The reference walk propagates
+// shallow coverage and pack dependencies. The single pass has neither: it
+// finishes ordered parent checks or computes a plain digest instead.
 enum Finish {
+    Graft,
+    Inherit,
     Parents(Vec<B3Digest>),
     Plain { tree: B3Digest, body: Body },
 }
 
-impl Finish {
-    fn apply(
+struct Pending {
+    info: VerifiedCommitInfo,
+    parents: Vec<GitOid>,
+    finish: Finish,
+}
+
+impl Pending {
+    fn complete(
         self,
         oid: GitOid,
-        parents: &[GitOid],
+        repo: &mut GitRepo,
         ctx: &ContextKeys,
         cache: &DigestCache,
-        staged: &mut StagedDigests,
-        repo: &mut GitRepo,
+        scratch: &mut WalkScratch,
         room: &mut usize,
     ) -> Result<(), ChainError> {
-        let digest =
-            |p: &GitOid| staged.get(p).map(|v| v.0).or_else(|| cache.get_commit_oid(p)).ok_or_else(|| ChainError::mismatch("missing computed parent digest"));
-        match self {
-            Self::Plain { tree, body } => {
+        let Self { mut info, parents, finish } = self;
+        let digest = |p: &GitOid| {
+            scratch.digests.get(p).map(|v| v.0).or_else(|| cache.get_commit_oid(p)).ok_or_else(|| ChainError::mismatch("missing computed parent digest"))
+        };
+        match finish {
+            Finish::Graft => {
+                info.reachable_grafts.insert(oid);
+                info.pack_deps = None;
+            }
+            Finish::Inherit => {
+                let mut deps = info.pack_deps.take();
+                for p in &parents {
+                    if let Some(parent) = scratch.get_verified(cache, p) {
+                        info.reachable_grafts.extend(parent.reachable_grafts.iter().copied());
+                        deps = merge_pack_deps(deps, parent.pack_deps.as_ref());
+                    } else {
+                        deps = None;
+                    }
+                }
+                if !repo.has_shallow_grafts() && info.reachable_grafts.is_empty() {
+                    info.pack_deps = deps;
+                }
+            }
+            Finish::Plain { tree, body } => {
                 let raw = body.read(repo, &oid, room)?;
                 let parent_digests = parents.iter().map(digest).collect::<Result<Vec<_>, _>>()?;
                 let canon = build_canonical_commit(&tree, &parent_digests, &raw);
-                staged.insert(oid, (ctx.hash_commit(&canon), None));
+                scratch.digests.insert(oid, (ctx.hash_commit(&canon), None));
             }
-            Self::Parents(expected) => {
+            Finish::Parents(expected) => {
                 // The header parser has already checked the exact parent count.
                 for (idx, (p, exp)) in parents.iter().zip(&expected).enumerate() {
                     check_parent(idx, &oid, digest(p)?, exp)?;
                 }
             }
         }
+        scratch.verified.insert(oid, info);
         Ok(())
     }
 }
@@ -671,40 +689,15 @@ fn walk_unverified_chain(
     allow_shallow: bool,
     scratch: &mut WalkScratch,
 ) -> Result<(), ChainError> {
-    struct Pending {
-        info: VerifiedCommitInfo,
-        parents: Vec<GitOid>,
-        is_graft: bool,
-        finish: Option<Finish>,
-    }
-
-    let repo_has_shallow = repo.has_shallow_grafts();
-    let fused = cache.fused() && !repo_has_shallow;
+    let single_pass = cache.single_pass(repo);
     let mut room = MAX_METADATA_OBJECT_BYTES;
     let mut stack: Vec<(GitOid, Option<Pending>)> = vec![(*tip, None)];
     let mut active: HashSet<GitOid> = HashSet::new();
 
     while let Some((oid, pending_opt)) = stack.pop() {
-        if let Some(mut pending) = pending_opt {
+        if let Some(pending) = pending_opt {
             active.remove(&oid);
-            if let Some(finish) = pending.finish {
-                finish.apply(oid, &pending.parents, ctx, cache, &mut scratch.digests, repo, &mut room)?;
-            }
-            let mut pack_deps = pending.info.pack_deps.take();
-            if pending.is_graft {
-                pending.info.reachable_grafts.insert(oid);
-            } else {
-                for p in &pending.parents {
-                    if let Some(pinfo) = scratch.get_verified(cache, p) {
-                        pending.info.reachable_grafts.extend(pinfo.reachable_grafts.iter().copied());
-                        pack_deps = merge_pack_deps(pack_deps, pinfo.pack_deps.as_ref());
-                    } else {
-                        pack_deps = None;
-                    }
-                }
-            }
-            pending.info.pack_deps = if repo_has_shallow || !pending.info.reachable_grafts.is_empty() { None } else { pack_deps };
-            scratch.verified.insert(oid, pending.info);
+            pending.complete(oid, repo, ctx, cache, scratch, &mut room)?;
             continue;
         }
 
@@ -740,8 +733,7 @@ fn walk_unverified_chain(
         };
         let is_graft = allow_shallow && repo.is_shallow_graft(&oid);
 
-        let mut finish = None;
-
+        let mut finish = if is_graft { Finish::Graft } else { Finish::Inherit };
         let info = match parsed.class {
             CommitClassOid::Carrying { expected_tree, expected_parents, gitlinks } => {
                 scratch.carrying_commits += 1;
@@ -753,8 +745,8 @@ fn walk_unverified_chain(
                 let commit_own_deps = cache.object_pack_deps(&oid);
                 scratch.digests.insert(oid, (ctx.hash_commit(&canon), commit_own_deps.clone()));
                 let mut agg_deps = merge_pack_deps(commit_own_deps, tree_deps.as_ref());
-                if fused {
-                    finish = Some(Finish::Parents(expected_parents));
+                if single_pass {
+                    finish = Finish::Parents(expected_parents);
                 } else if !is_graft {
                     for (idx, (p_oid, exp_p)) in parsed.parents.iter().zip(expected_parents.iter()).enumerate() {
                         let (actual_p, p_digest_deps) = match compute_commit_digest_with_deps(repo, ctx, p_oid, cache, &mut scratch.digests) {
@@ -769,14 +761,12 @@ fn walk_unverified_chain(
                         agg_deps = merge_pack_deps(agg_deps, p_digest_deps.as_ref());
                     }
                 }
-                let can_cache_verified = !repo_has_shallow && gitlinks.is_empty() && parsed.unknown_algorithms.is_empty() && !is_graft;
                 VerifiedCommitInfo {
                     status: CommitmentStatus::Verified,
                     unknown_companion_algorithms: parsed.unknown_algorithms,
                     reachable_grafts: BTreeSet::new(),
                     tip_submodules,
                     pack_deps: agg_deps,
-                    can_cache_verified,
                 }
             }
             other => {
@@ -787,21 +777,14 @@ fn walk_unverified_chain(
                     CommitClassOid::Unsupported => (CommitmentStatus::Unsupported { algorithms: parsed.unknown_algorithms }, Vec::new(), None),
                     CommitClassOid::Carrying { .. } => unreachable!(),
                 };
-                let tip_submodules = if fused {
+                let tip_submodules = if single_pass {
                     let (tree, coverage, _) = compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, &GitlinkOidMap::new(), cache)?;
-                    finish = Some(Finish::Plain { tree, body: Body::save(parsed.raw, &mut room) });
+                    finish = Finish::Plain { tree, body: Body::save(parsed.raw, &mut room) };
                     coverage
                 } else {
                     scan_tree_gitlink_coverage(repo, &parsed.tree, cache)?
                 };
-                VerifiedCommitInfo {
-                    status,
-                    unknown_companion_algorithms,
-                    reachable_grafts: BTreeSet::new(),
-                    tip_submodules,
-                    pack_deps,
-                    can_cache_verified: false,
-                }
+                VerifiedCommitInfo { status, unknown_companion_algorithms, reachable_grafts: BTreeSet::new(), tip_submodules, pack_deps }
             }
         };
 
@@ -814,7 +797,7 @@ fn walk_unverified_chain(
                 }
             }
         }
-        stack[pending_idx].1 = Some(Pending { info, parents: parsed.parents, is_graft, finish });
+        stack[pending_idx].1 = Some(Pending { info, parents: parsed.parents, finish });
     }
 
     Ok(())

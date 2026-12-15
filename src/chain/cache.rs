@@ -36,6 +36,12 @@ struct CommitMemo {
     restored: bool,
 }
 
+impl CommitMemo {
+    fn fresh_digest(&self) -> Option<B3Digest> {
+        if self.restored { None } else { self.digest.as_ref().map(|v| v.0) }
+    }
+}
+
 enum Backing {
     Memory,
     Disk { inner: Box<DiskCache>, verified_seeded: bool },
@@ -60,16 +66,14 @@ impl DigestCache {
         Self { backing: Backing::Hook(storage), ..Self::memory_only() }
     }
 
-    pub(super) fn fused(&self) -> bool {
-        matches!(self.backing, Backing::Hook(_))
+    /// Only a complete hook walk requesting full digests can finish on
+    /// ascent. This doesn't require persistent storage (HookCache::Fresh).
+    pub(super) fn single_pass(&self, repo: &GitRepo) -> bool {
+        matches!(self.backing, Backing::Hook(_)) && !repo.has_shallow_grafts()
     }
 
     pub(crate) fn frontier(&self) -> Option<&Frontier> {
         if let Backing::Hook(HookCache::Frontier(f)) = &self.backing { Some(f) } else { None }
-    }
-
-    pub(super) fn take_hook_cache(&mut self) -> Option<HookCache> {
-        if let Backing::Hook(cache) = &mut self.backing { Some(std::mem::replace(cache, HookCache::Fresh)) } else { None }
     }
 
     fn lookup(&mut self, oid: &GitOid) -> Option<Fact> {
@@ -94,19 +98,17 @@ impl DigestCache {
         self.commits.insert(*oid, CommitMemo { digest: Some((d, None)), verified: Some(VerifiedCommitInfo::complete(legacy, None, carrying)), restored: true });
     }
 
-    /// Only facts from this successful full-coverage walk. The caller binds
-    /// them to the physical store and the result of the locked Notebook merge.
-    pub(super) fn facts(&self) -> impl Iterator<Item = (GitOid, Fact)> + '_ {
-        let blobs = self.blobs.iter().map(|(&oid, &(d, _))| (oid, Fact::Blob(d)));
-        let trees = self.trees_plain.iter().filter_map(|(&oid, m)| Some((oid, Fact::Tree(m.digest()?, m.height, m.legacy_gitlinks))));
-        let commits = self.commits.iter().filter_map(|(&oid, m)| {
-            if m.restored {
-                return None;
-            }
-            Some((oid, m.verified.as_ref()?.fact(m.digest.as_ref()?.0)?))
-        });
+    /// Consume the walk. Its backing and lazy publication facts belong to
+    /// one transaction; neither a replay nor a second ref can reuse the memo.
+    pub(crate) fn into_hook(self) -> Option<(HookCache, impl Iterator<Item = (GitOid, Fact)>)> {
+        let Backing::Hook(hook) = self.backing else {
+            return None;
+        };
+        let commits = self.commits.into_iter().filter_map(|(oid, m)| Some((oid, m.verified.as_ref()?.fact(m.fresh_digest()?)?)));
+        let trees = self.trees_plain.into_iter().filter_map(|(oid, m)| Some((oid, Fact::Tree(m.digest()?, m.height, m.legacy_gitlinks))));
+        let blobs = self.blobs.into_iter().map(|(oid, (d, _))| (oid, Fact::Blob(d)));
         // Preserve cuts ahead of individual objects when a run fills up.
-        commits.chain(trees).chain(blobs)
+        Some((hook, commits.chain(trees).chain(blobs)))
     }
 
     fn disk(&self) -> Option<&DiskCache> {
@@ -158,12 +160,14 @@ impl DigestCache {
         self.absorb_staged(staged);
         for (oid, info) in verified {
             self.record_input(&oid);
-            if info.can_cache_verified
-                && let Some(ref deps) = info.pack_deps
+            // Both backings require the same complete carrying result.
+            // GBC additionally needs a pack-only dependency set.
+            if let Some(ref deps) = info.pack_deps
                 && let Some(dig) = self.get_commit_oid(&oid)
+                && let Some(Fact::Carrying(_, legacy)) = info.fact(dig)
                 && let Some(disk) = self.disk_mut()
             {
-                disk.put_verified_commit(oid, Some(deps), dig, info.tip_submodules.legacy_sha1_gitlinks);
+                disk.put_verified_commit(oid, Some(deps), dig, legacy);
             }
             self.commits.entry(oid).or_default().verified = Some(info);
         }
@@ -294,7 +298,7 @@ impl DigestCache {
         use crate::git::ObjKind;
         let blobs = self.blobs.iter().map(|(&oid, &(d, _))| (ObjKind::Blob, oid, d));
         let trees = self.trees_plain.iter().filter_map(|(&oid, m)| m.digest().map(|d| (ObjKind::Tree, oid, d)));
-        let commits = self.commits.iter().filter(|(_, m)| !m.restored).filter_map(|(&oid, m)| m.digest.as_ref().map(|&(d, _)| (ObjKind::Commit, oid, d)));
+        let commits = self.commits.iter().filter_map(|(&oid, m)| Some((ObjKind::Commit, oid, m.fresh_digest()?)));
         blobs.chain(trees).chain(commits)
     }
 }

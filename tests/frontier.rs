@@ -152,6 +152,12 @@ esac
         #[cfg(not(unix))]
         let _ = ids;
     }
+    fn read_once(&self, oid: &str) {
+        #[cfg(unix)]
+        assert_eq!(fs::read_to_string(&self.request).unwrap().matches(&format!("contents {oid}\n")).count(), 1, "object-body reads of {oid}");
+        #[cfg(not(unix))]
+        let _ = oid;
+    }
     fn read_again(&self, oid: &str) {
         #[cfg(unix)]
         assert!(fs::read_to_string(&self.request).unwrap().lines().any(|s| s.strip_prefix("contents ") == Some(oid)), "expected a fresh read of {oid}");
@@ -716,6 +722,104 @@ fn catalog_rotation_keeps_the_base_and_recent_work() {
 }
 
 #[test]
+fn packed_carrying_results_do_not_imply_companion_status_or_notebook_coverage() {
+    use git_bolt::git::{GitRepo, ObjKind};
+    let r = Repo::new("sha1");
+    r.git(&["config", "bolt.notebook", "false"]);
+    fs::write(r.repo.join("file"), "data").unwrap();
+    let plain = r.commit("plain");
+    success(r.bolt().arg("__hook-post-commit").output().unwrap());
+    let stamp = r.head();
+    assert_ne!(stamp, plain);
+    // Both commits have valid BLAKE3 headers. A cached carrying result
+    // cannot represent the companion algorithm of the second one.
+    let mut repo = GitRepo::open(Some(&r.repo)).unwrap();
+    let (_, mut raw) = repo.read_object_oid(&repo.rev_parse_oid("HEAD").unwrap()).unwrap();
+    let end = raw.windows(2).position(|s| s == b"\n\n").unwrap();
+    raw.splice(end..end, b"\nbolt-tree future companion".iter().copied());
+    let other = repo.hash_object_write_oid(ObjKind::Commit, &raw).unwrap().to_hex();
+    drop(repo);
+    r.git(&["update-ref", "refs/heads/companion", &other]);
+    r.git(&["gc", "--quiet"]);
+    r.visit(&stamp);
+    r.visit(&stamp);
+    r.reads(&[]);
+    r.visit(&other);
+    r.visit(&other);
+    r.read_again(&other);
+    assert!(shards(&r.book).is_empty());
+    r.git(&["config", "bolt.notebook", "true"]);
+    r.visit(&stamp);
+    r.read_again(&stamp);
+    r.oracle(&[(&stamp, "refs/heads/main")]);
+}
+
+#[test]
+fn fresh_scan_shares_one_memo_with_direct_objects_in_either_ref_order() {
+    for fmt in ["sha1", "sha256"] {
+        for group in ["a", "z"] {
+            // before or after refs/heads/main
+            let r = Repo::new(fmt);
+            fs::create_dir(r.repo.join("dir")).unwrap();
+            fs::write(r.repo.join("dir/file"), "contents").unwrap();
+            let tip = r.commit("root");
+            let blob = r.git(&["rev-parse", "HEAD:dir/file"]);
+            let dir = r.git(&["rev-parse", "HEAD:dir"]);
+            let root = r.git(&["rev-parse", "HEAD^{tree}"]);
+            for (name, oid) in [("blob", &blob), ("dir", &dir), ("root", &root)] {
+                r.git(&["update-ref", &format!("refs/{group}/{name}"), oid]);
+            }
+            r.visit(&tip);
+            let before = shards(&r.book);
+            fs::write(&r.request, []).unwrap();
+            let summary = success(r.bolt().args(["scan", "--read-only"]).output().unwrap());
+            assert!(summary.contains("4 ref(s), 1 commit(s), 2 tree(s), 1 blob(s) checked (+0 new, 4 matched; 4 total"), "{summary}");
+            assert_eq!(shards(&r.book), before);
+            r.read_again(&tip); // the persistent checkpoint isn't the scan's memo
+            r.read_once(&blob);
+        }
+    }
+}
+
+#[test]
+fn hook_scan_and_peel_agree_on_the_sixty_four_tag_boundary() {
+    use git_bolt::chain::{ChainErrorKind, peel_to_commit_oid};
+    use git_bolt::git::{GitRepo, ObjKind};
+    for fmt in ["sha1", "sha256"] {
+        let r = Repo::new(fmt);
+        fs::write(r.repo.join("file"), "contents").unwrap();
+        let tip = r.commit("tagged");
+        let mut repo = GitRepo::open(Some(&r.repo)).unwrap();
+        for (target, mut kind) in [("HEAD", "commit"), ("HEAD^{tree}", "tree"), ("HEAD:file", "blob")] {
+            let mut oid = repo.rev_parse_oid(target).unwrap();
+            for depth in 1..=65 {
+                let raw = format!("object {}\ntype {kind}\ntag t{depth}\ntagger T <t@example.org> 1700000000 +0000\n\nlayer\n", oid.to_hex());
+                oid = repo.hash_object_write_oid(ObjKind::Tag, raw.as_bytes()).unwrap();
+                kind = "tag";
+                if depth < 63 {
+                    continue;
+                }
+                let id = oid.to_hex();
+                let peeled = peel_to_commit_oid(&mut repo, &oid);
+                if depth > 64 {
+                    assert_eq!(peeled.unwrap_err().kind, ChainErrorKind::Mismatch);
+                } else if target == "HEAD" {
+                    assert_eq!(peeled.unwrap().to_hex(), tip);
+                } else {
+                    assert_eq!(peeled.unwrap_err().kind, ChainErrorKind::NotACommit);
+                }
+                // No anchor trailers: a ref name need not match the tag header.
+                let hook = r.hook(&[(&id, "refs/tags/alias")], false);
+                assert_eq!(hook.status.success(), depth <= 64, "hook: {target} at {depth}: {}", String::from_utf8_lossy(&hook.stderr));
+                r.git(&["update-ref", "refs/tags/alias", &id]);
+                let scan = r.bolt().args(["scan", "--read-only"]).output().unwrap();
+                assert_eq!(scan.status.success(), depth <= 64, "scan: {target} at {depth}: {}", String::from_utf8_lossy(&scan.stderr));
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_objects_and_anchors_keep_their_current_ref_semantics() {
     let r = Repo::new("sha1");
     r.packed();
@@ -739,7 +843,7 @@ fn direct_objects_and_anchors_keep_their_current_ref_semantics() {
         let refs = [(tag.as_str(), refname.as_str())];
         let out = r.hook(&refs, false);
         assert_eq!(out.status.success(), name == "valid", "{}", String::from_utf8_lossy(&out.stderr));
-        r.read_again(&tag);
+        r.read_once(&tag);
         #[cfg(unix)]
         assert!(!fs::read_to_string(&r.request).unwrap().contains(&blob), "anchor check re-read a verified subtree");
         if name == "valid" {

@@ -8,7 +8,7 @@
 //! Squash, Rebase-and-merge, Merge Queues, bots, and cloud coding agents.
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr, split_header_body};
-use crate::chain::{compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use crate::chain::{ChainError, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
 use crate::git::{GitOid, GitRepo, ObjKind};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use crate::hooks::validate_tag_prefix;
@@ -147,9 +147,6 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
     let ctx = ContextKeys::new();
     let tree_dig = compute_commit_tree_digest_oid(repo, &ctx, &commit_oid).map_err(|e| e.message)?;
     let report = verify_commit_chain_oid(repo, &ctx, &commit_oid, None, opts.allow_shallow, true)?;
-    if let Some(msg) = report.status.failure_message() {
-        return Err(msg.to_owned());
-    }
     let dig = report.digest.ok_or_else(|| "missing computed canonical BLAKE3 commit digest".to_string())?;
     let tree_hex = to_hex(&tree_dig);
     let dig_hex = to_hex(&dig);
@@ -292,17 +289,32 @@ fn bare_tag_name(tag_or_ref: &str) -> &str {
     tag_or_ref.strip_prefix("refs/tags/").unwrap_or(tag_or_ref)
 }
 
-struct TagAnchors {
-    tree: Option<B3Digest>,
-    commit: Option<B3Digest>,
+pub(crate) struct TagAnchors {
+    pub(crate) tree: Option<B3Digest>,
+    pub(crate) commit: Option<B3Digest>,
     name_commit: Option<B3Digest>,
     body_commit: Option<B3Digest>,
 }
 
 impl TagAnchors {
-    /// Enforce SPEC §6.1 tag-rename and name/body agreement rules in one single place.
     fn resolve(full_ref: &str, parsed: Option<ParsedAnchorTag>) -> Result<Self, AnchorErr> {
-        let bare = bare_tag_name(full_ref);
+        let name_commit = extract_blake3_pin_from_refname(full_ref).map_err(AnchorErr::Invalid)?;
+        Self::combine(bare_tag_name(full_ref), name_commit, parsed)
+    }
+
+    /// A hook checks the tag header's name only for an actual anchor.
+    /// Ordinary, unanchored tags can still be given local aliases.
+    pub(crate) fn for_update(bare: &str, name_commit: Option<B3Digest>, raw: &[u8]) -> Result<Self, ChainError> {
+        let tag = parse_anchor_tag_object(raw).map_err(ChainError::malformed)?;
+        let anchored = tag.tree_digest.is_some() || tag.commit_digest.is_some();
+        Self::combine(bare, name_commit, anchored.then_some(tag)).map_err(|err| match err {
+            AnchorErr::Invalid(msg) => ChainError::malformed(msg),
+            AnchorErr::Collision(msg) => ChainError::mismatch(msg),
+        })
+    }
+
+    /// Common SPEC §6.1 tag-rename and name/body agreement rules.
+    fn combine(bare: &str, name_commit: Option<B3Digest>, parsed: Option<ParsedAnchorTag>) -> Result<Self, AnchorErr> {
         let (tree, body_commit) = match parsed {
             Some(p) => {
                 let inner_name = p.inner_name;
@@ -317,7 +329,6 @@ impl TagAnchors {
             }
             None => (None, None),
         };
-        let name_commit = extract_blake3_pin_from_refname(full_ref).map_err(AnchorErr::Invalid)?;
         let commit = agree(name_commit, body_commit, |a, b| {
             format!(
                 "COLLISION / DIGEST MISMATCH on tag {:?}: +blake3- name ({}) conflicts with Bolt-Commit body ({})",
@@ -399,8 +410,6 @@ fn verify_anchor_tag_oid(
             let report = verify_commit_chain_oid(repo, &ctx, &commit_oid, anchors.commit.as_ref(), opts.allow_shallow, anchors.commit.is_some())?;
             if require_carrying {
                 let _ = report.require_verified()?;
-            } else if let Some(msg) = report.status.failure_message() {
-                return Err(msg.to_owned());
             }
             match (anchors.commit, anchors.tree) {
                 (Some(exp_commit), _) => {

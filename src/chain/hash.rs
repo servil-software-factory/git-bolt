@@ -631,13 +631,19 @@ pub(super) fn compute_commit_digest_with_deps(
     staged_lookup(staged, cache, root_oid).ok_or_else(|| ChainError::mismatch("failed to compute commit digest"))
 }
 
-/// Peel up to 64 annotated tag layers to a commit, checking declared target types and rejecting cycles.
-pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, ChainError> {
+/// One peel for all target kinds. Inspect only the outer tag for ref-specific
+/// claims, before following its edge. Never materialize a terminal blob.
+pub(crate) fn peel_target_oid(
+    repo: &mut GitRepo,
+    start: &GitOid,
+    mut inspect_outer: impl FnMut(&[u8]) -> Result<(), ChainError>,
+) -> Result<(ObjKind, GitOid), ChainError> {
     ensure_oid_matches_repo(repo, start)?;
     let mut cur = *start;
     let mut seen = HashSet::new();
     let mut expected_kind: Option<ObjKind> = None;
-    for _ in 0..=64 {
+    const MAX_TAG_DEPTH: usize = 64;
+    for depth in 0..=MAX_TAG_DEPTH {
         if !seen.insert(cur) {
             return Err(ChainError::mismatch("tag cycle"));
         }
@@ -647,18 +653,29 @@ pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, 
         {
             return Err(ChainError::mismatch(format!("tag target type mismatch: declared {}, actual {}", exp.as_str(), kind.as_str())));
         }
-        match kind {
-            ObjKind::Commit => return Ok(cur),
-            ObjKind::Tag => {
-                let (_, raw) = repo.read_object_oid(&cur).map_err(ChainError::store)?;
-                let (next, decl_kind) = parse_tag_target_oid(&raw, repo.object_format).map_err(ChainError::mismatch)?;
-                cur = next;
-                expected_kind = Some(decl_kind);
-            }
-            other => return Err(ChainError::not_a_commit(format!("expected commit or tag, got {}", other.as_str()))),
+        if kind != ObjKind::Tag {
+            return Ok((kind, cur));
         }
+        if depth == MAX_TAG_DEPTH {
+            break;
+        }
+        let (_, raw) = repo.read_object_oid(&cur).map_err(ChainError::store)?;
+        if depth == 0 {
+            inspect_outer(&raw)?;
+        }
+        let (next, decl_kind) = parse_tag_target_oid(&raw, repo.object_format).map_err(ChainError::mismatch)?;
+        cur = next;
+        expected_kind = Some(decl_kind);
     }
-    Err(ChainError::mismatch("tag chain exceeds depth 64"))
+    Err(ChainError::mismatch(format!("tag chain exceeds depth {MAX_TAG_DEPTH}")))
+}
+
+/// Peel up to 64 annotated tag layers to a commit, checking declared target types and rejecting cycles.
+pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, ChainError> {
+    match peel_target_oid(repo, start, |_| Ok(()))? {
+        (ObjKind::Commit, oid) => Ok(oid),
+        (kind, _) => Err(ChainError::not_a_commit(format!("expected commit or tag, got {}", kind.as_str()))),
+    }
 }
 
 /// Peel up to 64 annotated tag layers to a SHA-1 commit (1.x compatibility API).

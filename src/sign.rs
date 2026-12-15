@@ -7,16 +7,12 @@
 //! BLAKE3 headers too, while `b3_commit` remains invariant under `gpgsig`.
 
 use crate::canonical::{HeaderBlocks, join_header_body, split_header_body};
-use crate::git::{GitRepo, ObjectFormat};
+use crate::git::{GitRepo, ObjectFormat, TempDirGuard};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SigFormat {
@@ -163,7 +159,7 @@ fn ok_or_stderr(out: std::process::Output, what: &str) -> Result<std::process::O
 }
 
 /// Wire-structure check + cryptographic check; returns verified signer identity bytes.
-fn verify_sig_identity(fmt: SigFormat, program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<Vec<u8>, String> {
+fn verify_sig_identity(fmt: SigFormat, program: &str, tmp_dir: &TempDirGuard, label: &str, payload: &[u8], armor: &str) -> Result<Vec<u8>, String> {
     match fmt {
         SigFormat::Ssh => {
             let pk = extract_ssh_sig_pubkey(armor)?;
@@ -191,7 +187,7 @@ pub(crate) fn resign_payload(repo: &GitRepo, stripped: &StrippedSig, unsigned_ca
         return Err(format!("commit uses {} signature but gpg.format is {}", fmt.as_str(), cfg_fmt.as_str()));
     }
     let program = fmt.program(repo)?;
-    let tmp_dir = PrivateTempDir::new(&repo.git_dir)?;
+    let tmp_dir = TempDirGuard::create_in(&repo.git_dir, "resign")?;
     let orig_id = verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)
         .map_err(|e| format!("original {} commit signature did not verify over unsigned commit payload ({e})", fmt.label()))?;
     let raw_sig = match fmt {
@@ -306,39 +302,9 @@ fn split_git_cmdline(s: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-/// RAII exclusive `0o700` temporary signing directory, removed automatically on drop (unwind-safe).
-struct PrivateTempDir(PathBuf);
-
-impl PrivateTempDir {
-    fn new(git_dir: &Path) -> Result<Self, String> {
-        let pid = std::process::id();
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        for _ in 0..32 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = git_dir.join(format!("bolt-resign-{pid}-{seq}-{nanos}"));
-            match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create temp signing dir: {e}")),
-            }
-        }
-        Err("could not allocate unique temp signing dir".into())
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
+impl TempDirGuard {
     fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-        let path = self.join(name);
+        let path = self.path().join(name);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -353,12 +319,6 @@ impl PrivateTempDir {
 
     fn write_sig(&self, label: &str, armor: &str) -> Result<PathBuf, String> {
         self.write_file(&format!("{label}.sig"), format!("{}\n", normalize_armor(armor)).as_bytes())
-    }
-}
-
-impl Drop for PrivateTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -412,7 +372,7 @@ fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
     Err("no SSH signing key configured (user.signingkey / gpg.ssh.defaultKeyCommand)".into())
 }
 
-fn verify_ssh_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
+fn verify_ssh_sig(program: &str, tmp_dir: &TempDirGuard, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
     let sig_path = tmp_dir.write_sig(label, armor)?;
     let run_one = |prog: &str| -> Result<(), String> {
         let mut cmd = scrubbed_signer_cmd(prog);
@@ -425,7 +385,7 @@ fn verify_ssh_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload:
     run_one(program).or_else(|err| if program == "ssh-keygen" { Err(err) } else { run_one("ssh-keygen").map_err(|_| err) })
 }
 
-fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &PrivateTempDir, unsigned: &[u8]) -> Result<String, String> {
+fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &TempDirGuard, unsigned: &[u8]) -> Result<String, String> {
     let key = resolve_ssh_key(repo)?;
     let payload_path = tmp_dir.write_file("payload", unsigned)?;
 
@@ -442,7 +402,7 @@ fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &PrivateTempDir, unsigne
     }
     cmd.arg(&payload_path);
     let _ = run_signer(cmd, None, &format!("{program} -Y sign"))?;
-    fs::read_to_string(tmp_dir.join("payload.sig")).map_err(|e| format!("read ssh signature: {e}"))
+    fs::read_to_string(tmp_dir.path().join("payload.sig")).map_err(|e| format!("read ssh signature: {e}"))
 }
 
 fn extract_committer_ident(raw: &[u8]) -> Result<String, String> {
@@ -462,7 +422,7 @@ fn gnupg_status_lines(raw: &str) -> impl Iterator<Item = &str> {
     raw.lines().filter_map(|l| l.strip_prefix("[GNUPG:] "))
 }
 
-fn verify_gpg_like_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
+fn verify_gpg_like_sig(program: &str, tmp_dir: &TempDirGuard, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
     let sig_path = tmp_dir.write_sig(label, armor)?;
     let mut cmd = scrubbed_signer_cmd(program);
     // Isolate machine-readable `[GNUPG:]` status records on stdout (`--status-fd=1`), separate
