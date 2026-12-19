@@ -1,6 +1,6 @@
 [package]
 name = "git-bolt"
-version = "4.0.0+dev"
+version = "4.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "git-bolt: zero-mutation BLAKE3 integrity for Git (anchors, notebook, and workflow pins)"

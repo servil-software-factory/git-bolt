@@ -2,13 +2,23 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased
+## 4.1.0 — 2026-12-19
+
+**100% backwards-compatible with `v4.0.0`** — adds an unobtrusive, deterministic
+`BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1) for resolving
+and fetching untagged commits by 256-bit BLAKE3 ID, plus `GBFR` v4 frontier replay
+hardening and clearer damaged-Notebook recovery guidance.
 
 ### Added
-- **Unobtrusive, deterministic `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1, `#198`, closes `#192`):**
-  - `git bolt index update [--rebuild] [--json]` builds or incrementally updates a 1-level 256-way sharded fixed-width binary commit index (`<00..ff>`, 8-byte endianless header, `52 B`/row SHA-1 or `64 B`/row SHA-256 with `kinds` bitmask collapsing plain `H1 == H3` commits into one row) as a deterministic `0 +0000` orphan commit on hidden ref `refs/bolt/index` (zero working-tree clutter, invisible to default `git clone`, skipped cleanly by hooks/`fsck`/`coverage`/`scan`). Uses a trusted local incremental checkpoint with automatic rebuild on shrunken reachability and atomic compare-and-swap `update-ref`.
-  - `git bolt index lookup <8..64-hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]` resolves exact or unambiguous prefix BLAKE3 commit IDs in one shard read (with zero-config local Notebook fallback for H1 when absent or not yet indexed) and cryptographically verifies candidates by default.
-  - `git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]` succeeds offline when `--into` already verifies locally, or partial-clones only the root tree and the single matching shard blob (`--depth=1 --filter=blob:none`) in an isolated hook-disabled scratch repo (preserving user global auth/transport config for private remotes), fetches the untagged candidate commit directly by native Git OID, and fails closed with exit `2` (`StatedDigest`) on any mismatch before touching `--into`.
+- **Unobtrusive, deterministic `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1, `#198`, `#199`, `#202`, closes `#192`):**
+  - `git bolt index update [--rebuild] [--json]` builds or incrementally updates a 1-level 256-way sharded fixed-width binary commit index (`<00..ff>`, 8-byte endianless header, `52 B`/row SHA-1 or `64 B`/row SHA-256 with `kinds` bitmask collapsing plain `H1 == H3` commits into one row) as a deterministic `0 +0000` orphan commit on hidden ref `refs/bolt/index` (zero working-tree clutter, invisible to default `git clone`, skipped cleanly by hooks/`fsck`/`coverage`/`scan`). Uses a trusted local incremental checkpoint with automatic rebuild on shrunken reachability or forward-compat extensions and atomic compare-and-swap `--no-deref` `update-ref`.
+  - `git bolt index lookup <8..=64-hex|blake3:hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]` resolves exact or unambiguous prefix BLAKE3 commit IDs in one shard read (with zero-config local Notebook fallback for H1 when absent, not yet indexed, or locally unavailable) and cryptographically verifies candidates by default.
+  - `git bolt index fetch <remote-or-url> <64-hex|blake3:64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]` succeeds offline (`shard_bytes: 0`) when `--into` already resolves to a locally verified commit, or partial-clones only the root tree and the single matching shard blob (`--depth=1 --filter=blob:none`) in an isolated hook-disabled scratch repo (preserving user global auth/transport config for private remotes), fetches the untagged candidate commit directly by native Git OID with hooks/`ext::`/submodules disabled and `--no-write-fetch-head`, fails closed with exit `2` (`StatedDigest`) on any mismatch before touching `--into`, and publishes `--into` atomically via compare-and-swap.
+  - Documented normatively in [SPEC.md §6.4](SPEC.md#64-unobtrusive-blake3--git-oid-commit-lookup-index-refsboltindex-gbix-v1); wire format converged across two independent 3-family Simplicity Audits and validated end-to-end with a stateless SHA-1 ↔ SHA-256 bidirectional migration bridge (`bolt-bridge`) and live GitHub partial-clone & HTTP/2 CDN fetches.
+
+### Changed & Fixed
+- **Damaged Notebook recovery guidance (`#204`, `@Yonkoo11`):** exit-3 `OwnFiles` error output and `README.md` now also name the two non-destructive temporary escape hatches (`GIT_BOLT_NO_NOTEBOOK=1` for one command, or `git bolt disable [--local]`) alongside `git bolt doctor --repair`, with regression tests and planted-fault control.
+- **Two pre-registered 3-family security & correctness audits (`audits/v4.1.0/REPORT.md`, `audits/v4.1.0-r2/REPORT.md`, `#200`, `#201`, `#203`, `#205`):** 18/18 final `finish=stop` clean-room runs across `claude-fable-5.2`, `gemini-4-neon`, and `gpt-6.3-astra` (Wayback-archived before running, `$20.03` USD combined). Fixed `GBFR` v4 `BlobMemo::{Computed,Cut}` + `cuts_hit` tracking, `VerifySession::needs_replay()` guard before `persist_stamp()`, `cached_commit_ids` `claims_id == 0` & `cuts_hit` replay guard, strict `is_index_ref` confinement & symbolic-ref rejection to/from `refs/bolt/index` (including `HEAD`), direct index-only ref-tx isolation, NUL-delimited `ls-tree --full-tree -z` full root-tree validation, `--into` `refs/bolt/*` rejection & CAS update & offline probe error propagation, `--no-filters` shard writes, and UTF-8 `tools/controls.py` I/O (**251 tests**, **109 planted-fault controls**).
 
 ## 4.0.0 — 2026-12-18
 
