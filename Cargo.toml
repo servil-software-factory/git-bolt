@@ -16,7 +16,7 @@ name = "git-bolt"
 path = "src/main.rs"
 
 [dependencies]
-blake3-servil-core = "=0.20.0"
+blake3-servil-core = "=0.21.0"
 
 [profile.test]
 opt-level = 3
