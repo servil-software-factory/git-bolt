@@ -226,15 +226,20 @@ impl Notebook {
         let path = self.dir.join("log");
         let mut raw = Vec::new();
         if let Some(file) = open_regular_file(&path, "Notebook log")? {
-            file.take(MAX_LOG_BYTES).read_to_end(&mut raw).map_err(|e| format!("read Notebook log {}: {e}", path.display()))?;
+            file.take(MAX_LOG_BYTES + 1).read_to_end(&mut raw).map_err(|e| format!("read Notebook log {}: {e}", path.display()))?;
+        }
+        if raw.len() as u64 > MAX_LOG_BYTES {
+            return Err(format!("Notebook log {}: it is larger than {MAX_LOG_BYTES} bytes", path.display()));
         }
         let mut rest = &raw[..];
         while let Some((entry, state, after)) = split_entry(rest, row_len(self.format)) {
             let records = if state_after(&self.state(), entry) == state { Record::decode_all(&entry[4..], self.format) } else { None };
             let Some(records) = records else {
-                // The log that went into `base` ends in the state from which that was made. And where the end of an entry was
-                // not written before the power failed, there can be zeros.
-                if self.base.as_ref().is_some_and(|base| raw.ends_with(&base.follows)) || rest.ends_with(&[0; 4]) {
+                // The log that went into `base` starts from the state before `base` and ends in `base.follows`.
+                // Where the end of the last entry was not written before power failed, the remaining bytes can be zeros.
+                let stale_log = rest.len() == raw.len() && self.base.as_ref().is_some_and(|base| raw.ends_with(&base.follows));
+                let zeroed_tail = rest.ends_with(&[0; 4]) && after.iter().all(|&b| b == 0);
+                if stale_log || zeroed_tail {
                     break;
                 }
                 return Err(format!("Notebook log {}: the entry at byte {} is damaged", path.display(), raw.len() - rest.len()));
@@ -242,6 +247,9 @@ impl Notebook {
             self.log.extend(records.into_iter().map(|r| (r.oid, r)));
             self.states.push(state);
             rest = after;
+        }
+        if rest.first_chunk::<4>().is_some_and(|bytes| u32::from_le_bytes(*bytes) > MAX_LOG_RECORDS as u32) {
+            return Err(format!("Notebook log {}: the record count at byte {} is damaged", path.display(), raw.len() - rest.len()));
         }
         self.log_len = (raw.len() - rest.len()) as u64;
         Ok(())
@@ -845,6 +853,69 @@ mod tests {
             fs::write(&log, "\x01\0\0\0".repeat(100)).unwrap();
             merge_damaged(&dir, &all[..3]);
             assert_eq!(Notebook::put_aside_earlier(dir.path()).into_keys().collect::<Vec<_>>(), [3, 4, 5, 6]);
+        }
+    }
+
+    /// Trailing zeros, a stale `base.follows` suffix, a corrupt count above `MAX_LOG_RECORDS`,
+    /// and oversized logs must all be reported as damage instead of silently truncating the log.
+    #[test]
+    fn log_corruption_masks_and_oversized_logs_are_reported_as_damage() {
+        let dir = repo_dir("book-log-guards");
+        let all = many(5100, 1);
+        merge(&dir, &all[..3]).unwrap();
+        merge(&dir, &all[..5000]).unwrap();
+        let base_follows = open(&dir).base.as_ref().unwrap().follows;
+        assert_ne!(base_follows, NOTHING);
+        merge(&dir, &all[..5003]).unwrap();
+        merge(&dir, &all[..5009]).unwrap();
+        let log = Notebook::dir(dir.path()).join("log");
+        let good = fs::read(&log).unwrap();
+
+        // 1. Damage in entry 1 followed by valid entry 2 and trailing zero bytes at EOF.
+        let mut masked_by_zeros = good.clone();
+        masked_by_zeros[4] ^= 1;
+        masked_by_zeros.extend_from_slice(&[0; 16]);
+        fs::write(&log, &masked_by_zeros).unwrap();
+        let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "{e}");
+
+        // 2. Corrupted entry 1 record count (above MAX_LOG_RECORDS) in byte 2 or byte 3.
+        for at in [2, 3] {
+            let mut bad_count = good.clone();
+            bad_count[at] ^= 1;
+            fs::write(&log, &bad_count).unwrap();
+            let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+            assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "byte {at}: {e}");
+        }
+
+        // 3. Valid entry 1 followed by damaged entry 2 ending in `base.follows`.
+        let mut fake_stale = good.clone();
+        fake_stale[good.len() - 40] ^= 1;
+        fake_stale.extend_from_slice(&base_follows);
+        fs::write(&log, &fake_stale).unwrap();
+        let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "{e}");
+
+        // 4. Oversized log exceeding MAX_LOG_BYTES.
+        let mut oversized = good.clone();
+        oversized.resize(MAX_LOG_BYTES as usize + 1, 0);
+        fs::write(&log, &oversized).unwrap();
+        let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(e.exit_code() == 3 && e.message().contains("larger than"), "{e}");
+
+        // 5. Legitimate crash-zeroed multi-byte count (> 255 records) still recovers cleanly.
+        let dir2 = repo_dir("book-log-multibyte-crash");
+        let big = many(400, 2);
+        merge(&dir2, &big[..3]).unwrap();
+        let log2 = Notebook::dir(dir2.path()).join("log");
+        let first_len = fs::read(&log2).unwrap().len();
+        merge(&dir2, &big[..303]).unwrap();
+        let both2 = fs::read(&log2).unwrap();
+        for cut in [first_len, first_len + 1, first_len + 2, first_len + 100] {
+            let mut zeroed = both2.clone();
+            zeroed[cut..].fill(0);
+            fs::write(&log2, &zeroed).unwrap();
+            assert_eq!(open(&dir2).len(), 3, "multibyte zeroed cut at {cut}");
         }
     }
 
