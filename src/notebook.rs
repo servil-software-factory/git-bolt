@@ -14,11 +14,11 @@ pub mod v5;
 use crate::canonical::hash_with_context;
 use crate::digest::{B3Digest, Digest};
 use crate::error::{BoltError, FailureKind};
-use crate::fsutil::{Durable, Unfinished, create_dir_like, lock_beside, open_regular_file, share_like, write_whole};
+use crate::fsutil::{Durable, Unfinished, create_dir_like, lock_beside, open_regular_file, open_regular_write_io, share_file_like, write_whole};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, parse_commit, tree_entry_at};
 use crate::text::show_path;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -310,16 +310,17 @@ impl Notebook {
         entry.extend_from_slice(&state);
         let path = self.dir.join("log");
         let is_new = fs::symlink_metadata(&path).is_err();
-        let written = OpenOptions::new().write(true).create(true).truncate(false).open(&path).and_then(|mut file| {
+        let written = open_regular_write_io(&path).and_then(|mut file| {
             // Behind the last entry that counts is only what a crash left there.
             file.set_len(self.log_len)?;
             file.seek(SeekFrom::End(0))?;
-            file.write_all(&entry)
+            file.write_all(&entry)?;
+            if is_new {
+                share_file_like(&file, &self.like);
+            }
+            Ok(())
         });
         written.map_err(|e| format!("write Notebook log {}: {e}", path.display()))?;
-        if is_new {
-            share_like(&path, &self.like);
-        }
         self.log_len += entry.len() as u64;
         self.log.extend(new.iter().map(|r| (r.oid, *r)));
         self.states.push(state);
@@ -932,5 +933,44 @@ mod tests {
         assert_eq!(mode(Notebook::dir(dir.path()).join("base")), 0o664);
         assert_eq!(mode(Notebook::dir(dir.path())), 0o775);
         assert_eq!(mode(dir.path().join(".bolt-notebook.lock")), 0o664);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_refuses_symlink_and_fifo_log_without_modifying_target_or_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Baseline: appending to a fresh regular notebook directory succeeds.
+        let base_dir = repo_dir("book-append-baseline");
+        let mut base_book = open(&base_dir);
+        base_book.add(&many(1, 1)).unwrap();
+
+        // 1. Symlinked `log` must fail closed without truncating or appending to its target.
+        let dir = repo_dir("book-append-symlink");
+        let target = dir.path().join("outside-target");
+        fs::write(&target, b"keep intact").unwrap();
+        let mut book = open(&dir);
+        fs::create_dir_all(Notebook::dir(dir.path())).unwrap();
+        symlink(&target, Notebook::dir(dir.path()).join("log")).unwrap();
+        let err = book.add(&many(1, 1)).unwrap_err();
+        assert!(err.message().contains("no regular file"), "symlinked log gave: {err}");
+        assert_eq!(fs::read(&target).unwrap(), b"keep intact", "symlink target must not be truncated or overwritten");
+
+        // 2. FIFO at `log` must fail immediately without blocking.
+        let fifo_dir = repo_dir("book-append-fifo");
+        let mut fifo_book = open(&fifo_dir);
+        fs::create_dir_all(Notebook::dir(fifo_dir.path())).unwrap();
+        let fifo = Notebook::dir(fifo_dir.path()).join("log");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo should run on Unix");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(fifo_book.add(&many(1, 1)));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(5)).expect("Notebook::append blocked on a FIFO log").unwrap_err();
+        assert!(err.message().contains("no regular file"), "FIFO log gave: {err}");
     }
 }

@@ -13,7 +13,7 @@ pub(crate) use midx::verify_midx;
 
 use crate::chain::hash_content;
 use crate::digest::B3Digest;
-use crate::fsutil::TempDir;
+use crate::fsutil::{TempDir, open_regular_file_io};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreError, StoreErrorKind};
 use crate::text::show_path;
 use std::cmp::Ordering;
@@ -82,7 +82,7 @@ impl PackIndex {
         let failed = |e: io::Error| format!("read {}: {e}", path.display());
         let wrong = || format!("{} is not the index of a pack as Git writes it (`git fsck` says more)", path.display());
         let width = format.oid_len();
-        let mut file = File::open(path).map_err(failed)?;
+        let mut file = open_regular_file_io(path).map_err(failed)?;
         let len = file.metadata().map_err(failed)?.len();
         let mut start = [0; NAMES_AT];
         file.read_exact(&mut start).map_err(|_| wrong())?;
@@ -113,7 +113,7 @@ impl PackIndex {
             file.seek(SeekFrom::End(-(back as i64))).and_then(|_| file.read_exact(&mut checksum)).map(|()| checksum)
         };
         let pack = pack_for_index(path).ok_or_else(wrong)?;
-        let of_pack = File::open(&pack).and_then(|mut pack| at_the_end(&mut pack, width)).map_err(|e| format!("read {}: {e}", pack.display()))?;
+        let of_pack = open_regular_file_io(&pack).and_then(|mut pack| at_the_end(&mut pack, width)).map_err(|e| format!("read {}: {e}", pack.display()))?;
         if at_the_end(&mut file, 2 * width).map_err(failed)? != of_pack {
             return Err(wrong());
         }
@@ -522,13 +522,13 @@ struct PreparedPack {
 /// while equal copies with a cycle in the original index fail closed rather than letting real Git spin.
 fn prepare_pack(path: &Path, pack_path: &Path, index: &PackIndex, oids: &BTreeSet<GitOid>, format: ObjectFormat) -> Result<PreparedPack, String> {
     let width = format.oid_len();
-    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw = midx::read_regular_bytes(path)?;
     let n = index.len();
     let offsets = midx::PackOffsets::from_bytes(&raw, n, format, path)?;
     if raw.get(NAMES_AT..offsets.crcs_at) != Some(index.names.as_slice()) {
         return Err(format!("{} has changed", path.display()));
     }
-    let mut pack = File::open(pack_path).map_err(|e| format!("read {}: {e}", pack_path.display()))?;
+    let mut pack = open_regular_file_io(pack_path).map_err(|e| format!("read {}: {e}", pack_path.display()))?;
     let slot_offset = |slot: usize| -> Result<u64, String> { offsets.offset(slot).ok_or_else(|| format!("{} has an invalid offset", path.display())) };
 
     let check_graph =
@@ -1077,5 +1077,78 @@ mod tests {
                 "identical duplicate loose copies should be accepted (with_pack={with_pack})"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_index_and_prepare_pack_refuse_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::create("copies-pack-symlinks-fifos").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let pack_id = [0x42u8; 20];
+        let mut raw_idx = Vec::new();
+        raw_idx.extend_from_slice(b"\xfftOc\0\0\0\x02");
+        raw_idx.extend_from_slice(&[0u8; 256 * 4]);
+        raw_idx.extend_from_slice(&pack_id);
+        raw_idx.extend_from_slice(&[0u8; 20]);
+        let out_pack = outside.join("pack-00.pack");
+        let out_idx = outside.join("pack-00.idx");
+        fs::write(&out_pack, [b"PACK".as_slice(), &pack_id].concat()).unwrap();
+        fs::write(&out_idx, &raw_idx).unwrap();
+        // Baseline: non-symlinked regular pack + index succeed in both `PackIndex::read` and `prepare_pack`.
+        let parsed = PackIndex::read(&out_idx, ObjectFormat::Sha1).unwrap();
+        prepare_pack(&out_idx, &out_pack, &parsed, &BTreeSet::new(), ObjectFormat::Sha1).unwrap();
+
+        // 1. Symlinked `.idx` fails closed in `PackIndex::read` and `prepare_pack`.
+        let d1 = dir.path().join("d1");
+        fs::create_dir_all(&d1).unwrap();
+        fs::copy(&out_pack, d1.join("pack-00.pack")).unwrap();
+        symlink(&out_idx, d1.join("pack-00.idx")).unwrap();
+        let err = PackIndex::read(&d1.join("pack-00.idx"), ObjectFormat::Sha1).err().unwrap();
+        assert!(err.contains("no regular file"), "symlinked idx gave: {err}");
+        let err = prepare_pack(&d1.join("pack-00.idx"), &d1.join("pack-00.pack"), &parsed, &BTreeSet::new(), ObjectFormat::Sha1).err().unwrap();
+        assert!(err.contains("no regular file"), "prepare_pack symlinked idx gave: {err}");
+
+        // 2. Symlinked `.pack` fails closed in `PackIndex::read` and `prepare_pack`.
+        let d2 = dir.path().join("d2");
+        fs::create_dir_all(&d2).unwrap();
+        fs::copy(&out_idx, d2.join("pack-00.idx")).unwrap();
+        symlink(&out_pack, d2.join("pack-00.pack")).unwrap();
+        let err = PackIndex::read(&d2.join("pack-00.idx"), ObjectFormat::Sha1).err().unwrap();
+        assert!(err.contains("no regular file"), "symlinked pack gave: {err}");
+        let err = prepare_pack(&d2.join("pack-00.idx"), &d2.join("pack-00.pack"), &parsed, &BTreeSet::new(), ObjectFormat::Sha1).err().unwrap();
+        assert!(err.contains("no regular file"), "prepare_pack symlinked pack gave: {err}");
+
+        // 3. FIFO at `.idx` and `.pack` fail immediately without blocking.
+        let d3 = dir.path().join("d3");
+        fs::create_dir_all(&d3).unwrap();
+        fs::copy(&out_pack, d3.join("pack-00.pack")).unwrap();
+        let fifo_idx = d3.join("pack-00.idx");
+        assert!(Command::new("mkfifo").arg(&fifo_idx).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let p = fifo_idx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(PackIndex::read(&p, ObjectFormat::Sha1));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(5)).expect("PackIndex::read blocked on FIFO .idx").err().unwrap();
+        assert!(err.contains("no regular file"), "FIFO idx gave: {err}");
+
+        let d4 = dir.path().join("d4");
+        fs::create_dir_all(&d4).unwrap();
+        fs::copy(&out_idx, d4.join("pack-00.idx")).unwrap();
+        let fifo_pack = d4.join("pack-00.pack");
+        assert!(Command::new("mkfifo").arg(&fifo_pack).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let p = d4.join("pack-00.idx");
+        std::thread::spawn(move || {
+            let _ = tx.send(PackIndex::read(&p, ObjectFormat::Sha1));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(5)).expect("PackIndex::read blocked on FIFO .pack").err().unwrap();
+        assert!(err.contains("no regular file"), "FIFO pack gave: {err}");
     }
 }

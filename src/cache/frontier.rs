@@ -7,10 +7,9 @@ use super::{Fact, FileFingerprint, PackIdentity, Reader, StoreFiles, index_path,
 use crate::canonical::hash_with_context;
 use crate::copies::{Copies, PackIndex, Store, verify_midx};
 use crate::digest::B3Digest;
-use crate::fsutil::{Durable, create_dir_like, read_regular_file, write_whole};
+use crate::fsutil::{Durable, create_dir_like, open_regular_file_io, read_regular_file, write_whole};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,7 +100,7 @@ fn only_prior_ticks_on_the_same_device_can_skip_file_bytes() {
 fn witness(path: &Path, fp: FileFingerprint, budget: &mut u64) -> Option<B3Digest> {
     use blake3_servil_core::{Mode, convenience::Hasher, initialize};
     *budget = budget.checked_sub(fp.size)?;
-    let file = File::open(path).ok()?;
+    let file = open_regular_file_io(path).ok()?;
     if FileFingerprint::from_metadata(&file.metadata().ok()?) != Some(fp) {
         return None;
     }
@@ -368,7 +367,7 @@ impl Sources {
                 additions.extend(extra.iter().flat_map(|(store, index)| index.oids().map(|oid| (*store, oid))));
                 if !additions.is_empty() {
                     for n in old_packs {
-                        let mut index = File::open(index_path(common, &files.packs[n])).ok()?;
+                        let mut index = open_regular_file_io(&index_path(common, &files.packs[n])).ok()?;
                         for &(store, oid) in &additions {
                             if crate::copies::PackIndex::probe_file(&mut index, &oid)? {
                                 copies.add(store, oid);
@@ -400,7 +399,7 @@ impl Sources {
             *probes += seal.packs.len();
             if *probes <= MAX_SPARSE_PROBES {
                 for id in seal.pack_ids() {
-                    if crate::copies::PackIndex::probe_file(&mut File::open(index_path(common, &id)).ok()?, oid)? {
+                    if crate::copies::PackIndex::probe_file(&mut open_regular_file_io(&index_path(common, &id)).ok()?, oid)? {
                         return Some(());
                     }
                 }
@@ -636,5 +635,40 @@ mod tests {
             assert!(still(Sealed { fp: before, digest: read }) && !still(Sealed { fp: before, digest: Some([7; 32]) }));
         }
         drop(test);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn witness_refuses_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = crate::fsutil::TempDir::create("frontier-witness-regular").unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"hello").unwrap();
+        let fp = FileFingerprint::from_regular_file(&target).unwrap();
+
+        // Baseline: regular file witnesses cleanly.
+        let mut budget = u64::MAX;
+        assert!(witness(&target, fp, &mut budget).is_some());
+
+        // 1. Symlink pointing at the exact same file fails closed (`None`).
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+        let mut budget = u64::MAX;
+        assert!(witness(&link, fp, &mut budget).is_none(), "witness must not follow symlinks");
+
+        // 2. FIFO fails immediately (`None`) without blocking.
+        let fifo = dir.path().join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let mut b = u64::MAX;
+            let _ = tx.send(witness(&p, fp, &mut b));
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("witness blocked on a FIFO").is_none());
     }
 }

@@ -141,6 +141,12 @@ pub(crate) fn open_regular_file_io(path: &Path) -> io::Result<File> {
     open_regular_with(path, OpenOptions::new().read(true))
 }
 
+/// Opens or creates a regular file for reading and writing without truncating, following symlinks,
+/// or blocking on a FIFO.
+pub(crate) fn open_regular_write_io(path: &Path) -> io::Result<File> {
+    open_regular_with(path, OpenOptions::new().read(true).write(true).create(true).truncate(false))
+}
+
 /// Opens a file, or returns `None` if there is none. A symbolic link, a pipe or a directory is an error.
 pub(crate) fn open_regular_file(path: &Path, what: &str) -> Result<Option<File>, String> {
     match open_regular_file_io(path) {
@@ -182,7 +188,7 @@ pub(crate) fn share_like(path: &Path, like: &Path) {
 }
 
 /// Applies `like`'s file permissions directly to an already-open regular file descriptor.
-fn share_file_like(file: &File, like: &Path) {
+pub(crate) fn share_file_like(file: &File, like: &Path) {
     #[cfg(unix)]
     if let Ok(like) = fs::metadata(like) {
         use std::os::unix::fs::PermissionsExt;
@@ -374,7 +380,7 @@ pub(crate) fn lock_beside(path: &Path, like: &Path) -> Result<File, BoltError> {
     let lock = path.with_file_name(format!(".{}.lock", path.file_name().unwrap_or_default().display()));
     let failed = |e: io::Error| BoltError::own_files(format!("lock {}: {e}", lock.display()));
     let is_new = fs::symlink_metadata(&lock).is_err();
-    let file = open_regular_with(&lock, OpenOptions::new().read(true).write(true).create(true).truncate(false)).map_err(failed)?;
+    let file = open_regular_write_io(&lock).map_err(failed)?;
     if is_new {
         share_file_like(&file, like);
     }

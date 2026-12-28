@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const MAX_CHAIN_BYTES: u64 = 16 << 20;
 
 /// Reads a regular file atomically without following symlinks or blocking on a FIFO.
-fn read_regular_bytes(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn read_regular_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let mut file = open_regular_file_io(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw).map_err(|e| format!("read {}: {e}", path.display()))?;
