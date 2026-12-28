@@ -1,7 +1,12 @@
 //! `git-bolt` gives the commits of a Git repository a second ID, a BLAKE3 digest of their files and
-//! their history, and compares it with what is stated or recorded. `SPEC.md` has the formats and
-//! `DESIGN.md` the reasons. This library is made for the program of the same name. Others can use it,
-//! but it changes with every version.
+//! their history, and compares it with what is stated or recorded. This library is made for the
+//! program of the same name. Others can use it, but it changes with every version.
+//!
+//! **Contract:** Exact digest formats, canonical encoding rules, and refusal conditions are
+//! specified in `SPEC.md`; threat model, caller obligations, and non-goals are in `SECURITY.md`;
+//! design rationale is in `DESIGN.md`. Verification is fail-closed: mismatches reject refs or
+//! return typed errors, and `git-bolt` does not validate what happened before the first digest you
+//! compare against or look inside submodules.
 //!
 //! - [`chain`]: the digests of commits and their files, and stamps. Start with [`chain::Verifier`].
 //! - [`digest`]: digests as they are stated and written

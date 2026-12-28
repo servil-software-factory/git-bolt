@@ -25,6 +25,8 @@ A digest is only useful if you can compare it with one from a source that you tr
 
 Without such a digest, `git-bolt` cannot tell you whether the first copy that you get is right. It never says who made the files, or whether they are any good. And it does not look into submodules: they are repositories of their own.
 
+The full contract — exact digest formats, caller obligations, what `git-bolt` covers, and what it does not — is in [SPEC.md](SPEC.md) and [SECURITY.md](SECURITY.md#what-it-protects-from).
+
 ## Try it
 
 This changes nothing in your repositories. [Download the program](https://github.com/servil-software-factory/git-bolt/releases/latest) for Linux, macOS or Windows, or, if you have Rust, run `cargo install git-bolt --locked`. (If you use version 5, read [how to upgrade](ADVANCED.md#from-version-5) first.)

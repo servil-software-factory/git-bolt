@@ -52,7 +52,7 @@ Before every major release, AI models from three companies read the code and loo
 2. **We fix what they find.** Each problem that we can confirm gets a test.
 3. **We publish everything:** what became of each finding, what the audit cost, and all answers as we received them, including failed ones.
 
-The whole procedure is in [chapter 5 of our manual](https://github.com/servil-software-factory/.github/blob/main/manual/05-preregistered-audits.md).
+The whole procedure is in [chapter 7 of our manual](https://github.com/servil-software-factory/.github/blob/main/manual/07-preregistered-audits.md).
 
 | Audit | What was examined | Answers | Cost |
 | --- | --- | --- | --- |
