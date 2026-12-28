@@ -137,6 +137,25 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
 }
 
+/// Returns `Some(None)` if `path` does not exist (without following symlinks),
+/// `Some(Some(meta))` if it exists, or `None` on I/O error.
+fn absent_or_meta(path: &Path) -> Option<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Some(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// True when `path` is absent (no file or symlink) or is a real (non-symlink) directory.
+fn absent_or_real_dir(path: &Path) -> bool {
+    match absent_or_meta(path) {
+        Some(None) => true,
+        Some(Some(meta)) => meta.file_type().is_dir(),
+        None => false,
+    }
+}
+
 fn parse_pack_stem(name: &str, suffix: &str, format: ObjectFormat) -> Option<GitOid> {
     let stem = name.strip_prefix("pack-")?.strip_suffix(suffix)?;
     GitOid::from_hex(stem, format).ok()
@@ -183,30 +202,38 @@ impl StoreFiles {
     fn scan(common_dir: &Path, format: ObjectFormat) -> Option<Self> {
         let objects_dir = common_dir.join("objects");
         if !is_real_dir(&objects_dir)
+            || !absent_or_real_dir(&objects_dir.join("info"))
+            || !absent_or_real_dir(&common_dir.join("info"))
             || has_active_lines(&objects_dir.join("info").join("alternates"))
             || has_active_lines(&common_dir.join("info").join("grafts"))
         {
             return None;
         }
 
-        // Packs that Git can use: each has an index beside it.
+        // Packs that Git can use: each has an index beside it, and every index has its pack.
         let mut pack_paths: HashMap<GitOid, PathBuf> = HashMap::new();
         let mut idx_paths: HashMap<GitOid, PathBuf> = HashMap::new();
         let pack_dir = objects_dir.join("pack");
-        if pack_dir.try_exists().ok()? {
-            if !is_real_dir(&pack_dir) {
+        if let Some(pack_meta) = absent_or_meta(&pack_dir)? {
+            if !pack_meta.file_type().is_dir() {
                 return None;
             }
             for entry in fs::read_dir(&pack_dir).ok()? {
                 let entry = entry.ok()?;
                 let fname = entry.file_name();
                 let name = fname.to_str()?;
-                if name.ends_with(".pack") {
-                    pack_paths.insert(parse_pack_stem(name, ".pack", format)?, entry.path());
-                } else if name.ends_with(".idx") {
-                    idx_paths.insert(parse_pack_stem(name, ".idx", format)?, entry.path());
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".pack") {
+                    if pack_paths.insert(parse_pack_stem(name, ".pack", format)?, entry.path()).is_some() {
+                        return None;
+                    }
+                } else if lower.ends_with(".idx") && idx_paths.insert(parse_pack_stem(name, ".idx", format)?, entry.path()).is_some() {
+                    return None;
                 }
             }
+        }
+        if idx_paths.len() != pack_paths.len() {
+            return None;
         }
         let mut packs = Vec::with_capacity(pack_paths.len());
         for (hash, pack_path) in pack_paths {
@@ -217,11 +244,16 @@ impl StoreFiles {
         packs.sort_unstable_by_key(|p| p.hash);
         let mut midx = BTreeMap::new();
         let (flat, chain) = ("multi-pack-index", "multi-pack-index.d");
-        if midx_path(common_dir, flat).try_exists().ok()? {
-            midx.insert(flat.to_owned(), FileFingerprint::from_regular_file(&midx_path(common_dir, flat))?);
+        let flat_path = midx_path(common_dir, flat);
+        if let Some(meta) = absent_or_meta(&flat_path)? {
+            midx.insert(flat.to_owned(), FileFingerprint::from_metadata(&meta)?);
         }
-        if midx_path(common_dir, chain).try_exists().ok()? {
-            for entry in fs::read_dir(midx_path(common_dir, chain)).ok()? {
+        let chain_path = midx_path(common_dir, chain);
+        if let Some(meta) = absent_or_meta(&chain_path)? {
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+            for entry in fs::read_dir(&chain_path).ok()? {
                 let entry = entry.ok()?;
                 midx.insert(format!("{chain}/{}", entry.file_name().to_str()?), FileFingerprint::from_regular_file(&entry.path())?);
             }
@@ -389,6 +421,9 @@ mod tests {
             (&format!("objects/AB/{rest}"), "x", false),
             ("objects/pack/of-another-name.pack", "x", false),
             (&format!("objects/pack/pack-{}.pack", "2".repeat(40)), "without an index", false),
+            (&format!("objects/pack/pack-{}.idx", "2".repeat(40)), "without a pack", false),
+            (&format!("objects/pack/pack-{}.PACK", "2".repeat(40)), "uppercase pack", false),
+            (&format!("objects/pack/pack-{}.IDX", "2".repeat(40)), "uppercase idx", false),
             ("objects/pack/multi-pack-index/file", "x", false),
             ("objects/pack/multi-pack-index.d/file/file", "x", false),
         ] {
@@ -397,19 +432,56 @@ mod tests {
             assert_eq!(is_ok(&dir), is_used, "{file} with {text:?}");
         }
         // The same names, but of a file and not of a directory, or of a link to one.
-        for name in ["objects/pack/multi-pack-index.d", "objects/ab"] {
+        for name in ["objects/pack/multi-pack-index.d", "objects/ab", "objects/info", "info"] {
             let dir = store();
+            let p = dir.path().join(name);
+            if p.is_dir() {
+                fs::remove_dir_all(&p).unwrap();
+            }
             write(&dir, name, "x");
             assert!(!is_ok(&dir), "{name}");
         }
+        // Paired uppercase `.PACK`/`.IDX` extensions must fail closed independently of orphan checks.
+        for (p_ext, i_ext) in [("PACK", "IDX"), ("PACK", "idx"), ("pack", "IDX")] {
+            let dir = store();
+            let stem = "2".repeat(40);
+            write(&dir, &format!("objects/pack/pack-{stem}.{p_ext}"), "x");
+            write(&dir, &format!("objects/pack/pack-{stem}.{i_ext}"), "x");
+            assert!(!is_ok(&dir), "paired .{p_ext}/.{i_ext}");
+        }
         #[cfg(unix)]
-        for name in ["objects", "objects/pack", "objects/ab", &format!("objects/ab/{rest}"), &format!("objects/pack/pack-{}.pack", PACK.to_hex())] {
+        for name in [
+            "objects",
+            "objects/pack",
+            "objects/info",
+            "info",
+            "objects/pack/multi-pack-index.d",
+            "objects/ab",
+            &format!("objects/ab/{rest}"),
+            &format!("objects/pack/pack-{}.pack", PACK.to_hex()),
+        ] {
             let (dir, elsewhere) = (store(), TempDir::create("elsewhere").unwrap());
             write(&dir, &format!("objects/ab/{rest}"), "x");
+            write(&dir, "objects/pack/multi-pack-index.d/multi-pack-index-chain", "");
             let moved = elsewhere.path().join("moved");
             fs::rename(dir.path().join(name), &moved).unwrap();
             std::os::unix::fs::symlink(moved, dir.path().join(name)).unwrap();
-            assert!(!is_ok(&dir), "{name}");
+            assert!(!is_ok(&dir), "symlinked {name}");
+        }
+        // Dangling symlinks at optional store paths must also disable the frontier cache.
+        #[cfg(unix)]
+        for name in ["objects/pack", "objects/info", "info", "objects/pack/multi-pack-index", "objects/pack/multi-pack-index.d"] {
+            let dir = store();
+            let target = dir.path().join(name);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&target).unwrap();
+                } else {
+                    fs::remove_file(&target).unwrap();
+                }
+            }
+            std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &target).unwrap();
+            assert!(!is_ok(&dir), "dangling symlink {name}");
         }
     }
 }
