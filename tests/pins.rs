@@ -935,3 +935,70 @@ fn leaf_commit(sandbox: &Sandbox, name: &str, action_yml: &str) -> String {
     let r = sandbox.repo(name);
     r.commit("action.yml", action_yml)
 }
+
+#[test]
+fn repo_url_canonicalizes_valid_host_neutral_urls() {
+    for (input, expected) in [
+        ("https://GitHub.com/Acme/Act.git", "https://github.com/acme/act"),
+        ("https://GitHub.com/Acme/Act.GIT/", "https://github.com/acme/act"),
+        ("https://GitHub.com:443/Acme/Act.git", "https://github.com:443/acme/act"),
+        ("https://Git.Example-1.org:8443/Team/Repo.git", "https://git.example-1.org:8443/Team/Repo"),
+        ("http://127.0.0.1:8080/org/repo", "http://127.0.0.1:8080/org/repo"),
+        ("git://localhost/org/repo.git", "git://localhost/org/repo"),
+        ("ssh://git@SSH.GitHub.com:443/Org/Repo.git", "ssh://git@ssh.github.com:443/Org/Repo"),
+        ("ssh://DeployUser@Example.com/Org/Repo", "ssh://DeployUser@example.com/Org/Repo"),
+        ("https://[::1]/Org/Repo.git", "https://[::1]/Org/Repo"),
+        ("https://[2001:DB8::1]:8443/Org/Repo", "https://[2001:db8::1]:8443/Org/Repo"),
+        ("ssh://git@[::1]:2222/Org/Repo", "ssh://git@[::1]:2222/Org/Repo"),
+        ("file:///srv/git/Repo.git/", "file:///srv/git/Repo"),
+    ] {
+        assert_eq!(git_bolt::pins::repo_url(input).as_deref(), Ok(expected), "{input}");
+    }
+}
+
+#[test]
+fn repo_url_rejects_credential_smuggling_option_injection_and_malformed_authorities() {
+    for bad in [
+        // Multiple '@' in ssh authority (embedded password / userinfo smuggling).
+        "ssh://git@attacker:secret@github.com/owner/repo",
+        "ssh://git@other@example.com/owner/repo",
+        // Leading '-' in ssh username (OpenSSH option-injection surface).
+        "ssh://-oProxyCommand=evil@github.com/owner/repo",
+        "ssh://-@example.com/owner/repo",
+        // Passwords and non-ssh userinfo.
+        "ssh://git:secret@github.com/owner/repo",
+        "https://user@github.com/owner/repo",
+        // Empty, malformed, or trailing-garbage IPv6 brackets.
+        "https://[]/owner/repo",
+        "https://[not-ipv6]/owner/repo",
+        "https://[::1/owner/repo",
+        "https://[::1]garbage/owner/repo",
+        "https://[::1]:notaport/owner/repo",
+        "https://[::1]:0/owner/repo",
+        "https://[::1]:0443/owner/repo",
+        "https://[::1]:65536/owner/repo",
+        // Empty, non-numeric, zero-prefixed, out-of-range, or extra-colon ports.
+        "https://github.com:/owner/repo",
+        "https://github.com:abc/owner/repo",
+        "https://github.com:0/owner/repo",
+        "https://github.com:0443/owner/repo",
+        "https://github.com:+443/owner/repo",
+        "https://github.com:65536/owner/repo",
+        "https://a:b:c/owner/repo",
+        // Trailing DNS root dot (which would bypass github.com path lowercasing) and malformed hostnames.
+        "https://github.com./Owner/Repo",
+        "https://.github.com/owner/repo",
+        "https://a..b/owner/repo",
+        "https://-bad.example/owner/repo",
+        "https://bad-.example/owner/repo",
+        "https://foo]bar/owner/repo",
+        "https://a%2fb/owner/repo",
+        // Empty path segments hidden before `.git` suffix or traversal via `..git`.
+        "https://github.com/owner/repo///.git",
+        "https://github.com/owner/repo/..git",
+        "https://github.com/owner/repo/...git",
+        "https://github.com/.git",
+    ] {
+        assert!(git_bolt::pins::repo_url(bad).is_err(), "must reject malformed repo URL: {bad}");
+    }
+}

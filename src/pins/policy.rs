@@ -46,9 +46,40 @@ pub fn github_repo_url(text: &str) -> Result<String, String> {
     Ok(format!("https://github.com/{}", repo_name(text)?))
 }
 
+/// Validates a TCP port string: `1..=65535` in canonical decimal form (no leading zero or sign).
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && !port.starts_with('0') && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Validates a non-bracketed hostname or IPv4 address (dot-separated RFC 1123 labels; no trailing root dot).
+fn valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// Validates a lowercased `host[:port]` or `[ipv6][:port]` authority suffix and returns the host part.
+fn parse_hostport(hostport: &str) -> Option<&str> {
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let (addr, rest) = after_open.split_once(']')?;
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(valid_port) {
+            return None;
+        }
+        return Some(&hostport[..addr.len() + 2]);
+    }
+    let host = match hostport.split_once(':') {
+        Some((host, port)) if valid_port(port) => host,
+        Some(_) => return None,
+        None => hostport,
+    };
+    valid_hostname(host).then_some(host)
+}
+
 /// Validates and canonicalizes an explicit, host-neutral repository URL (`https://`, `http://`,
 /// `ssh://`, `git://`, or `file://`). Rejects bare `owner/name` (no implicit default host),
-/// whitespace/control bytes, queries/fragments, passwords, and `.`/`..` path traversal.
+/// whitespace/control bytes, queries/fragments, passwords, malformed hosts/ports, and `.`/`..` path traversal.
 /// Lowercases scheme and host, strips trailing `/` and `.git`, and preserves path case on
 /// arbitrary Git servers. On `github.com` the path is lowercased too: GitHub does not tell
 /// `Owner/Name` from `owner/name`, and the workflow scanner writes lowercase.
@@ -65,15 +96,13 @@ pub fn repo_url(text: &str) -> Result<String, String> {
         return Err(bad());
     }
     let clean_path = |raw: &str| -> Result<String, String> {
-        let stripped = raw.trim_end_matches('/');
-        let stripped = stripped.strip_suffix(".git").unwrap_or(stripped).trim_end_matches('/');
-        if stripped.is_empty() {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             return Err(bad());
         }
-        for seg in stripped.split('/') {
-            if matches!(seg, "" | "." | "..") {
-                return Err(bad());
-            }
+        let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
+        if stripped.is_empty() || stripped.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+            return Err(bad());
         }
         Ok(stripped.to_owned())
     };
@@ -86,23 +115,22 @@ pub fn repo_url(text: &str) -> Result<String, String> {
     let Some((authority, path)) = rest.split_once('/') else {
         return Err(bad());
     };
-    let canon_auth = if let Some((user, hostport)) = authority.split_once('@') {
-        if scheme != "ssh" || user.is_empty() || user.contains(':') || user.contains('@') || hostport.is_empty() {
+    let (canon_auth, host_only) = if let Some((user, hostport)) = authority.split_once('@') {
+        if scheme != "ssh" || user.is_empty() || user.starts_with('-') || user.contains(':') || hostport.is_empty() {
             return Err(bad());
         }
-        format!("{user}@{}", hostport.to_ascii_lowercase())
+        let lower_hp = hostport.to_ascii_lowercase();
+        (format!("{user}@{lower_hp}"), lower_hp)
     } else {
         if authority.is_empty() {
             return Err(bad());
         }
-        authority.to_ascii_lowercase()
+        let lower_hp = authority.to_ascii_lowercase();
+        (lower_hp.clone(), lower_hp)
     };
-    let host_only = canon_auth.rsplit_once('@').map_or(canon_auth.as_str(), |(_, h)| h);
-    let host_part =
-        if host_only.starts_with('[') { host_only.split_once(']').map_or("", |(h, _)| h) } else { host_only.split_once(':').map_or(host_only, |(h, _)| h) };
-    if host_part.is_empty() || host_part.starts_with('-') || host_part.starts_with('.') {
+    let Some(host_part) = parse_hostport(&host_only) else {
         return Err(bad());
-    }
+    };
     let lower_path;
     let path = if host_part == "github.com" {
         lower_path = path.to_ascii_lowercase();
