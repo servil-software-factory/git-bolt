@@ -135,9 +135,15 @@ fn open_regular_with(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
+/// Opens a regular file for reading without following symlinks or blocking on a FIFO, returning the
+/// raw [`io::Result`] so callers such as checkout verification can keep their own diagnostics.
+pub(crate) fn open_regular_file_io(path: &Path) -> io::Result<File> {
+    open_regular_with(path, OpenOptions::new().read(true))
+}
+
 /// Opens a file, or returns `None` if there is none. A symbolic link, a pipe or a directory is an error.
 pub(crate) fn open_regular_file(path: &Path, what: &str) -> Result<Option<File>, String> {
-    match open_regular_with(path, OpenOptions::new().read(true)) {
+    match open_regular_file_io(path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{what} {}: {e}", path.display())),

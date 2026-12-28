@@ -5,12 +5,23 @@
 //! another object when the MIDX is absent or rewritten. Every entry in a MIDX must match a validated `.idx`.
 
 use super::{NAMES_AT, PackIndex};
-use crate::fsutil::is_there;
+use crate::fsutil::{is_there, open_regular_file_io, read_regular_file, refuse_symlink};
 use crate::git::{GitOid, ObjectFormat};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Maximum size for a `multi-pack-index-chain` list of hex layer checksums.
+const MAX_CHAIN_BYTES: u64 = 16 << 20;
+
+/// Reads a regular file atomically without following symlinks or blocking on a FIFO.
+fn read_regular_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let mut file = open_regular_file_io(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(raw)
+}
 
 /// The pack offsets table from one v2 `.idx` file, loaded only when a MIDX or delta check needs it.
 pub(super) struct PackOffsets {
@@ -37,7 +48,7 @@ impl PackOffsets {
     }
 
     pub(super) fn read(path: &Path, expected_len: usize, format: ObjectFormat) -> Result<Self, String> {
-        let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let raw = read_regular_bytes(path)?;
         Self::from_bytes(&raw, expected_len, format, path)
     }
 
@@ -77,8 +88,11 @@ pub(crate) fn verify_midx(pack_dir: &Path, packs: &[(PathBuf, &PackIndex)], form
         check_layer(&flat, format, &by_name, &mut offsets, None)?;
     }
     if has_chain {
+        refuse_symlink(&chain_dir)?;
         let chain_file = chain_dir.join("multi-pack-index-chain");
-        let text = fs::read_to_string(&chain_file).map_err(|e| format!("read {}: {e}", chain_file.display()))?;
+        let raw =
+            read_regular_file(&chain_file, MAX_CHAIN_BYTES, "multi-pack-index-chain")?.ok_or_else(|| format!("read {}: not found", chain_file.display()))?;
+        let text = String::from_utf8(raw).map_err(|e| format!("read {}: {e}", chain_file.display()))?;
         if !text.is_empty() {
             let mut seen_layers = HashSet::new();
             let body = text.strip_suffix('\n').unwrap_or(&text);
@@ -112,7 +126,7 @@ fn check_layer(
 ) -> Result<(), String> {
     let bad = |why: &str| format!("{}: {why}", path.display());
     let width = format.oid_len();
-    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw = read_regular_bytes(path)?;
     if raw.len() < 12 + 12 + width {
         return Err(bad("not a valid multi-pack-index"));
     }
@@ -266,6 +280,7 @@ fn os_from_bytes(bytes: &[u8]) -> Option<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -362,6 +377,88 @@ mod tests {
         fs::write(chain_dir.join("multi-pack-index-chain"), format!("{h}\n{h}\n")).unwrap();
         let err = verify_midx(&pack_dir, &[], ObjectFormat::Sha1).unwrap_err();
         assert!(err.contains("duplicate multi-pack-index-chain entry"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_midx_rejects_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let assert_fifo_fails_fast = |pack_dir: PathBuf, fifo: &Path, label: &str| {
+            let status = Command::new("mkfifo").arg(fifo).status().expect("mkfifo should run on Unix");
+            assert!(status.success(), "mkfifo failed for {label}");
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(verify_midx(&pack_dir, &[], ObjectFormat::Sha1));
+            });
+            let err = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("verify_midx blocked on a FIFO at {label}")).unwrap_err();
+            assert!(err.contains("no regular file"), "{label} FIFO gave: {err}");
+        };
+
+        let dir = unique_temp_dir("midx-symlinks-fifos");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let h = "33".repeat(20);
+        let mut valid_layer = minimal_midx(ObjectFormat::Sha1, 0, None);
+        let len = valid_layer.len();
+        valid_layer[len - 20..].fill(0x33);
+        let out_midx = outside.join("multi-pack-index");
+        fs::write(&out_midx, &valid_layer).unwrap();
+        let out_chain_dir = outside.join("multi-pack-index.d");
+        fs::create_dir_all(&out_chain_dir).unwrap();
+        fs::write(out_chain_dir.join(format!("multi-pack-index-{h}.midx")), &valid_layer).unwrap();
+        let out_chain_file = out_chain_dir.join("multi-pack-index-chain");
+        fs::write(&out_chain_file, format!("{h}\n")).unwrap();
+        // Baseline: the non-symlinked outside fixtures pass `verify_midx` cleanly.
+        verify_midx(&outside, &[], ObjectFormat::Sha1).unwrap();
+
+        // 1. Symlinked flat `multi-pack-index` pointing to a valid MIDX outside fails closed.
+        let p1 = dir.join("p1");
+        fs::create_dir_all(&p1).unwrap();
+        symlink(&out_midx, p1.join("multi-pack-index")).unwrap();
+        let err = verify_midx(&p1, &[], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("no regular file"), "symlinked flat midx gave: {err}");
+
+        // 2. Symlinked `multi-pack-index.d` directory fails closed.
+        let p2 = dir.join("p2");
+        fs::create_dir_all(&p2).unwrap();
+        symlink(&out_chain_dir, p2.join("multi-pack-index.d")).unwrap();
+        let err = verify_midx(&p2, &[], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("symbolic link"), "symlinked chain dir gave: {err}");
+
+        // 3. Symlinked `multi-pack-index-chain` file fails closed.
+        let p3 = dir.join("p3");
+        let p3_chain = p3.join("multi-pack-index.d");
+        fs::create_dir_all(&p3_chain).unwrap();
+        fs::write(p3_chain.join(format!("multi-pack-index-{h}.midx")), &valid_layer).unwrap();
+        symlink(&out_chain_file, p3_chain.join("multi-pack-index-chain")).unwrap();
+        let err = verify_midx(&p3, &[], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("no regular file"), "symlinked chain file gave: {err}");
+
+        // 4. Symlinked incremental `.midx` layer fails closed.
+        let p4 = dir.join("p4");
+        let p4_chain = p4.join("multi-pack-index.d");
+        fs::create_dir_all(&p4_chain).unwrap();
+        fs::write(p4_chain.join("multi-pack-index-chain"), format!("{h}\n")).unwrap();
+        symlink(&out_midx, p4_chain.join(format!("multi-pack-index-{h}.midx"))).unwrap();
+        let err = verify_midx(&p4, &[], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("no regular file"), "symlinked layer gave: {err}");
+
+        // 5. FIFO at `multi-pack-index` and `multi-pack-index-chain` fail immediately without blocking.
+        let p5 = dir.join("p5");
+        fs::create_dir_all(&p5).unwrap();
+        assert_fifo_fails_fast(p5.clone(), &p5.join("multi-pack-index"), "multi-pack-index");
+
+        let p6 = dir.join("p6");
+        let p6_chain = p6.join("multi-pack-index.d");
+        fs::create_dir_all(&p6_chain).unwrap();
+        assert_fifo_fails_fast(p6, &p6_chain.join("multi-pack-index-chain"), "multi-pack-index-chain");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

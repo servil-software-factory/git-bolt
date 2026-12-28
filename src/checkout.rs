@@ -10,14 +10,14 @@ use crate::canonical::{DirHasher, MAX_TREE_DEPTH, Target, file_hasher, hash_file
 use crate::chain::{Stamp, Verifier};
 use crate::digest::{B3Digest, Digest, Format, Scope};
 use crate::error::BoltError;
-use crate::fsutil::read_regular_file;
+use crate::fsutil::{open_regular_file_io, read_regular_file};
 use crate::git::{GitOid, GitRepo, ObjKind, check_git_tree, parse_commit, tree_entry_at};
 use crate::hooks::check::{check_peeled_commit, resolve};
 use crate::tag::{By, Stated};
 use crate::text::{count, sanitize_for_tty, show_path};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, FileType};
+use std::fs::{self, FileType};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -308,6 +308,7 @@ impl WalkState<'_, '_> {
                 self.note_mismatch(format!("{rel}: expected submodule directory, found {}", file_type_label(meta.file_type())));
                 return Ok(());
             }
+            let sub_id = dir_id(&meta);
             let mut entries = match fs::read_dir(&disk_path) {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -315,7 +316,13 @@ impl WalkState<'_, '_> {
                     return Ok(());
                 }
             };
-            match entries.next() {
+            let first = entries.next();
+            drop(entries);
+            if !matches_dir(&disk_path, sub_id) {
+                self.note_mismatch(format!("{rel}: directory changed while it was being read"));
+                return Ok(());
+            }
+            match first {
                 None => self.submodules.push(SubmoduleNote { path: rel.to_owned(), oid, state: SubmoduleState::Empty }),
                 Some(Ok(_)) if self.skip_submodules => self.submodules.push(SubmoduleNote { path: rel.to_owned(), oid, state: SubmoduleState::Skipped }),
                 Some(Ok(_)) => self.note_mismatch(format!(
@@ -360,7 +367,7 @@ impl WalkState<'_, '_> {
             self.note_mismatch(format!("{rel}: expected file, found {}", file_type_label(meta.file_type())));
             return Ok(());
         }
-        let mut file = match File::open(&disk_path) {
+        let mut file = match open_regular_file_io(&disk_path) {
             Ok(file) => file,
             Err(e) => {
                 self.note_mismatch(format!("{rel}: cannot open file: {e}"));
@@ -505,7 +512,11 @@ fn is_own_git_admin(entry_path: &Path, repo_git_dir: &Path) -> bool {
     if meta.is_file() {
         let Ok(Some(raw)) = read_regular_file(entry_path, 64 * 1024, "gitfile") else { return false };
         let Ok(text) = std::str::from_utf8(&raw) else { return false };
-        let Some(target) = text.lines().next().and_then(|line| line.strip_prefix("gitdir:")) else { return false };
+        let line = text.trim_end_matches(['\r', '\n']);
+        if line.contains(['\r', '\n']) {
+            return false;
+        }
+        let Some(target) = line.strip_prefix("gitdir:") else { return false };
         let target = Path::new(target.trim());
         let resolved = if target.is_absolute() { target.to_path_buf() } else { entry_path.parent().unwrap_or_else(|| Path::new(".")).join(target) };
         return fs::canonicalize(&resolved).is_ok_and(|got| got == want_git_dir);
@@ -696,5 +707,26 @@ mod tests {
     fn distinct_invalid_utf8_names_produce_distinct_diagnostics() {
         assert_ne!(join_rel("", b"report-\x80.txt"), join_rel("", b"report-\x81.txt"));
         assert_eq!(join_rel("dir", b"report-\x80.txt"), r"dir/report-\x80.txt");
+    }
+
+    #[test]
+    fn is_own_git_admin_rejects_multiline_gitfiles() {
+        let dir = crate::fsutil::TempDir::create("checkout-gitfile").unwrap();
+        let real_git_dir = dir.path().join("real-git-dir");
+        fs::create_dir(&real_git_dir).unwrap();
+        let gitfile = dir.path().join(".git");
+
+        fs::write(&gitfile, format!("gitdir: {}\n", real_git_dir.display())).unwrap();
+        assert!(is_own_git_admin(&gitfile, &real_git_dir));
+
+        fs::write(&gitfile, format!("gitdir: {}\r\n", real_git_dir.display())).unwrap();
+        assert!(is_own_git_admin(&gitfile, &real_git_dir));
+
+        // Extra trailing line is not a valid Git gitfile and must not be silently skipped.
+        fs::write(&gitfile, format!("gitdir: {}\nextra payload\n", real_git_dir.display())).unwrap();
+        assert!(!is_own_git_admin(&gitfile, &real_git_dir));
+
+        fs::write(&gitfile, format!("gitdir: {}\rextra\n", real_git_dir.display())).unwrap();
+        assert!(!is_own_git_admin(&gitfile, &real_git_dir));
     }
 }

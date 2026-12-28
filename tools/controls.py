@@ -735,6 +735,13 @@ of("src/copies/midx.rs",
     ("copies", "multi-pack-index layer trailer mismatch with chain hash is ignored",
      "if let Some(expected) = expected_trailer\n        && &raw[data_end..] != expected.as_bytes()\n    {",
      "if false && expected_trailer.is_some() {"),
+    ("lib", "symlinked multi-pack-index.d directory is followed instead of refused",
+     "refuse_symlink(&chain_dir)?;", "let _ = &chain_dir;"),
+    ("lib", "multi-pack-index layer follows symlinks or blocks on FIFOs instead of atomic regular open",
+     "open_regular_file_io(path)", "std::fs::File::open(path)"),
+    ("lib", "multi-pack-index-chain follows symlinks instead of using read_regular_file",
+     'read_regular_file(&chain_file, MAX_CHAIN_BYTES, "multi-pack-index-chain")?',
+     'std::fs::read(&chain_file).map(Some).map_err(|e| format!("read {}: {e}", chain_file.display()))?'),
 )
 of("src/checkout.rs",
     ("checkout", "bare repository is not refused by verify checkout", "if repo.is_bare() {", NEVER),
@@ -763,6 +770,9 @@ of("src/checkout.rs",
      "map.retain(|name, _| !name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(\".git\")));\n        if let Some(path) = map.get(OsStr::new(\".git\")) {"),
     ("checkout", "verify checkout --tree-only --no-shallow accepts a shallow clone",
      "if !opts.allow_shallow && verifier.repo.has_shallow_grafts() {", NEVER),
+    ("lib", "is_own_git_admin skips a multi-line .git file with trailing payload",
+     "let line = text.trim_end_matches(['\\r', '\\n']);\n        if line.contains(['\\r', '\\n']) {\n            return false;\n        }\n        let Some(target) = line.strip_prefix(\"gitdir:\") else { return false };",
+     "let Some(target) = text.lines().next().and_then(|line| line.strip_prefix(\"gitdir:\")) else { return false };"),
 )
 
 
