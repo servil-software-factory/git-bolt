@@ -36,10 +36,108 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
     if is_link { Err(format!("{} is a symbolic link", path.display())) } else { Ok(()) }
 }
 
+#[cfg(unix)]
+mod unix_open {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    pub(super) const NOFOLLOW: Option<i32> = Some(0x0100);
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    pub(super) const NONBLOCK: Option<i32> = Some(0x0004);
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "s390x")
+    ))]
+    pub(super) const NOFOLLOW: Option<i32> = Some(0o0040_0000);
+    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+    pub(super) const NOFOLLOW: Option<i32> = Some(0o0010_0000);
+    #[cfg(target_os = "linux")]
+    pub(super) const NONBLOCK: Option<i32> = Some(0o0000_4000);
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        )
+    )))]
+    pub(super) const NOFOLLOW: Option<i32> = None;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    pub(super) const NONBLOCK: Option<i32> = None;
+
+    #[cfg(target_os = "linux")]
+    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(40); // ELOOP
+    #[cfg(any(target_os = "macos", target_os = "openbsd"))]
+    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(62); // ELOOP
+    #[cfg(target_os = "freebsd")]
+    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(31); // EMLINK
+    #[cfg(target_os = "netbsd")]
+    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(79); // EFTYPE
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "openbsd", target_os = "freebsd", target_os = "netbsd")))]
+    pub(super) const NOFOLLOW_ERRNO: Option<i32> = None;
+}
+
+/// Opens a regular file without following symlinks or blocking on a FIFO, then verifies the opened
+/// descriptor refers to a regular file (and on Windows, not a reparse point).
+fn open_regular_with(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
+    let not_regular = || io::Error::other("this is no regular file");
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let (Some(nofollow), Some(nonblock)) = (unix_open::NOFOLLOW, unix_open::NONBLOCK) {
+            opts.custom_flags(nofollow | nonblock);
+        } else if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.is_file()
+        {
+            return Err(not_regular());
+        }
+        opts.open(path).map_err(|e| if unix_open::NOFOLLOW_ERRNO.is_some_and(|code| e.raw_os_error() == Some(code)) { not_regular() } else { e })?
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path).map_err(|e| {
+            if e.kind() == ErrorKind::PermissionDenied && fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) { not_regular() } else { e }
+        })?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(not_regular());
+        }
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.is_file()
+        {
+            return Err(not_regular());
+        }
+        opts.open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
 /// Opens a file, or returns `None` if there is none. A symbolic link, a pipe or a directory is an error.
 pub(crate) fn open_regular_file(path: &Path, what: &str) -> Result<Option<File>, String> {
-    let opened = fs::symlink_metadata(path).and_then(|meta| if meta.is_file() { File::open(path) } else { Err(io::Error::other("this is no regular file")) });
-    match opened {
+    match open_regular_with(path, OpenOptions::new().read(true)) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{what} {}: {e}", path.display())),
@@ -65,6 +163,9 @@ pub(crate) fn read_text_file(path: &Path) -> Result<String, String> {
 pub(crate) fn share_like(path: &Path, like: &Path) {
     #[cfg(unix)]
     if let (Ok(new), Ok(like)) = (fs::symlink_metadata(path), fs::metadata(like)) {
+        if new.file_type().is_symlink() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let all = like.permissions().mode() & 0o7777;
         let mode = if new.is_dir() { all } else { all & 0o666 };
@@ -74,11 +175,29 @@ pub(crate) fn share_like(path: &Path, like: &Path) {
     let _ = (path, like);
 }
 
+/// Applies `like`'s file permissions directly to an already-open regular file descriptor.
+fn share_file_like(file: &File, like: &Path) {
+    #[cfg(unix)]
+    if let Ok(like) = fs::metadata(like) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = like.permissions().mode() & 0o666;
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (file, like);
+}
+
 /// Creates a directory with the permissions of `like`, if it is not there yet.
+/// Refuses an existing symlink or non-directory at `dir`.
 pub(crate) fn create_dir_like(dir: &Path, like: &Path) -> Result<(), String> {
     match fs::create_dir(dir) {
         Ok(()) => share_like(dir, like),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir).map_err(|e| format!("create directory {}: {e}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("{} is not a directory", dir.display()));
+            }
+        }
         Err(e) => return Err(format!("create directory {}: {e}", dir.display())),
     }
     Ok(())
@@ -243,15 +362,15 @@ pub fn is_there(path: &Path) -> Result<bool, String> {
 }
 
 /// Keeps other processes out until the file that is returned is closed. It stands beside `path`, with the
-/// permissions of `like`.
+/// permissions of `like`. Refuses symlinks, directories, and FIFOs without following or blocking on them.
 pub(crate) fn lock_beside(path: &Path, like: &Path) -> Result<File, BoltError> {
     const TRIES: usize = if cfg!(test) { 4 } else { 200 };
     let lock = path.with_file_name(format!(".{}.lock", path.file_name().unwrap_or_default().display()));
     let failed = |e: io::Error| BoltError::own_files(format!("lock {}: {e}", lock.display()));
     let is_new = fs::symlink_metadata(&lock).is_err();
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).map_err(failed)?;
+    let file = open_regular_with(&lock, OpenOptions::new().read(true).write(true).create(true).truncate(false)).map_err(failed)?;
     if is_new {
-        share_like(&lock, like);
+        share_file_like(&file, like);
     }
     for _ in 0..TRIES {
         match file.try_lock() {
@@ -328,5 +447,70 @@ mod tests {
         fs::remove_file(dir.path().join(".book.lock")).unwrap();
         fs::create_dir(dir.path().join(".book.lock")).unwrap();
         assert_eq!(lock_beside(&path, dir.path()).unwrap_err().kind(), FailureKind::OwnFiles);
+    }
+
+    #[test]
+    fn create_dir_like_lock_beside_and_share_like_refuse_symlinks_and_non_regular_files() {
+        let dir = TempDir::create("fsutil-guards").unwrap();
+        let file = dir.path().join("plain");
+        fs::write(&file, b"ok").unwrap();
+        // `create_dir_like` must refuse a regular file at `dir`.
+        assert!(create_dir_like(&file, dir.path()).unwrap_err().contains("is not a directory"));
+        // And accept an existing real directory.
+        let real_dir = dir.path().join("real");
+        create_dir_like(&real_dir, dir.path()).unwrap();
+        create_dir_like(&real_dir, dir.path()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // `create_dir_like` must refuse a symlink to an existing directory.
+            let dir_link = dir.path().join("dir-link");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            assert!(create_dir_like(&dir_link, dir.path()).unwrap_err().contains("is not a directory"));
+
+            // `share_like` must not follow a symlink and change the target's permissions.
+            let target = dir.path().join("victim");
+            fs::write(&target, b"keep").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            let wide_dir = dir.path().join("wide");
+            fs::create_dir(&wide_dir).unwrap();
+            fs::set_permissions(&wide_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            let target_link = dir.path().join("victim-link");
+            std::os::unix::fs::symlink(&target, &target_link).unwrap();
+            share_like(&target_link, &wide_dir);
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+
+            // `lock_beside` must refuse both live and dangling symlinks without creating or chmodding targets.
+            let live_path = dir.path().join("live");
+            let live_lock = dir.path().join(".live.lock");
+            std::os::unix::fs::symlink(&target, &live_lock).unwrap();
+            assert_eq!(lock_beside(&live_path, &wide_dir).unwrap_err().kind(), FailureKind::OwnFiles);
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+
+            let dangling_target = dir.path().join("must-not-be-created");
+            let dangling_path = dir.path().join("dangling");
+            let dangling_lock = dir.path().join(".dangling.lock");
+            std::os::unix::fs::symlink(&dangling_target, &dangling_lock).unwrap();
+            assert_eq!(lock_beside(&dangling_path, &wide_dir).unwrap_err().kind(), FailureKind::OwnFiles);
+            assert!(!dangling_target.exists(), "lock_beside must never create a dangling symlink target");
+
+            // `open_regular_file` and `lock_beside` must reject a FIFO promptly without blocking.
+            let fifo_path = dir.path().join("pipe");
+            let fifo_lock = dir.path().join(".pipe.lock");
+            let mkfifo = std::process::Command::new("mkfifo").arg(&fifo_lock).status().expect("run mkfifo");
+            assert!(mkfifo.success(), "mkfifo failed with {mkfifo}");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (fifo_lock_t, fifo_path_t, wide_dir_t) = (fifo_lock.clone(), fifo_path.clone(), wide_dir.clone());
+            std::thread::spawn(move || {
+                let open_err = open_regular_file(&fifo_lock_t, "file").unwrap_err();
+                let lock_err = lock_beside(&fifo_path_t, &wide_dir_t).unwrap_err();
+                let _ = tx.send((open_err, lock_err.kind()));
+            });
+            let (open_err, lock_kind) = rx.recv_timeout(Duration::from_secs(5)).expect("opening FIFO must not block");
+            assert!(open_err.ends_with("this is no regular file"), "{open_err}");
+            assert_eq!(lock_kind, FailureKind::OwnFiles);
+        }
     }
 }
