@@ -4,7 +4,7 @@
 //! different offset than that pack's `.idx` records, Git could read one object during verification and
 //! another object when the MIDX is absent or rewritten. Every entry in a MIDX must match a validated `.idx`.
 
-use super::{NAMES_AT, PackIndex};
+use super::PackIndex;
 use crate::fsutil::{is_there, open_regular_file_io, read_regular_file, refuse_symlink};
 use crate::git::{GitOid, ObjectFormat};
 use std::collections::{HashMap, HashSet};
@@ -23,50 +23,6 @@ pub(super) fn read_regular_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// The pack offsets table from one v2 `.idx` file, loaded only when a MIDX or delta check needs it.
-pub(super) struct PackOffsets {
-    n: usize,
-    pub(super) crcs_at: usize,
-    pub(super) offs_at: usize,
-    pub(super) large_at: usize,
-    off4: Vec<u8>,
-    off8: Vec<u8>,
-}
-
-impl PackOffsets {
-    pub(super) fn from_bytes(raw: &[u8], expected_len: usize, format: ObjectFormat, path: &Path) -> Result<Self, String> {
-        let width = format.oid_len();
-        let crcs_at = NAMES_AT.checked_add(expected_len.checked_mul(width).ok_or("pack index overflow")?).ok_or("pack index overflow")?;
-        let offs_at = crcs_at.checked_add(expected_len.checked_mul(4).ok_or("pack index overflow")?).ok_or("pack index overflow")?;
-        let large_at = offs_at.checked_add(expected_len.checked_mul(4).ok_or("pack index overflow")?).ok_or("pack index overflow")?;
-        let trailer_at = raw
-            .len()
-            .checked_sub(2 * width)
-            .filter(|&end| large_at <= end && (end - large_at).is_multiple_of(8))
-            .ok_or_else(|| format!("{} has changed", path.display()))?;
-        Ok(Self { n: expected_len, crcs_at, offs_at, large_at, off4: raw[offs_at..large_at].to_vec(), off8: raw[large_at..trailer_at].to_vec() })
-    }
-
-    pub(super) fn read(path: &Path, expected_len: usize, format: ObjectFormat) -> Result<Self, String> {
-        let raw = read_regular_bytes(path)?;
-        Self::from_bytes(&raw, expected_len, format, path)
-    }
-
-    pub(super) fn offset(&self, slot: usize) -> Option<u64> {
-        if slot >= self.n {
-            return None;
-        }
-        let v = u32::from_be_bytes(self.off4.get(slot * 4..slot * 4 + 4)?.try_into().ok()?);
-        if v & 0x8000_0000 == 0 {
-            return Some(u64::from(v));
-        }
-        let idx = (v & 0x7fff_ffff) as usize;
-        let at = idx.checked_mul(8)?;
-        let end = at.checked_add(8)?;
-        Some(u64::from_be_bytes(self.off8.get(at..end)?.try_into().ok()?))
-    }
-}
-
 /// Checks that every `multi-pack-index` (and every layer of `multi-pack-index.d/`) in `pack_dir`
 /// references only packs in `packs` and agrees with their `.idx` files on every `(oid, offset)`.
 pub(crate) fn verify_midx(pack_dir: &Path, packs: &[(PathBuf, &PackIndex)], format: ObjectFormat) -> Result<(), String> {
@@ -77,15 +33,14 @@ pub(crate) fn verify_midx(pack_dir: &Path, packs: &[(PathBuf, &PackIndex)], form
     if !has_flat && !has_chain {
         return Ok(());
     }
-    let mut by_name: HashMap<OsString, (&Path, &PackIndex)> = HashMap::with_capacity(packs.len());
+    let mut by_name: HashMap<OsString, &PackIndex> = HashMap::with_capacity(packs.len());
     for (path, index) in packs {
         if let Some(name) = path.file_name() {
-            by_name.insert(name.to_os_string(), (path.as_path(), *index));
+            by_name.insert(name.to_os_string(), *index);
         }
     }
-    let mut offsets: HashMap<OsString, PackOffsets> = HashMap::new();
     if has_flat {
-        check_layer(&flat, format, &by_name, &mut offsets, None)?;
+        check_layer(&flat, format, &by_name, None)?;
     }
     if has_chain {
         refuse_symlink(&chain_dir)?;
@@ -105,7 +60,7 @@ pub(crate) fn verify_midx(pack_dir: &Path, packs: &[(PathBuf, &PackIndex)], form
                 }
                 let expected_trailer = GitOid::from_hex(line, format).expect("validated hex matches format");
                 let layer = chain_dir.join(format!("multi-pack-index-{line}.midx"));
-                check_layer(&layer, format, &by_name, &mut offsets, Some(&expected_trailer))?;
+                check_layer(&layer, format, &by_name, Some(&expected_trailer))?;
             }
         }
     }
@@ -117,13 +72,7 @@ fn is_chain_hash(line: &str, format: ObjectFormat) -> bool {
     line.len() == format.oid_len() * 2 && line.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn check_layer(
-    path: &Path,
-    format: ObjectFormat,
-    by_name: &HashMap<OsString, (&Path, &PackIndex)>,
-    offsets: &mut HashMap<OsString, PackOffsets>,
-    expected_trailer: Option<&GitOid>,
-) -> Result<(), String> {
+fn check_layer(path: &Path, format: ObjectFormat, by_name: &HashMap<OsString, &PackIndex>, expected_trailer: Option<&GitOid>) -> Result<(), String> {
     let bad = |why: &str| format!("{}: {why}", path.display());
     let width = format.oid_len();
     let raw = read_regular_bytes(path)?;
@@ -246,12 +195,8 @@ fn check_layer(
             u64::from(off32)
         };
         let pack_name = layer_packs.get(pack_id).ok_or_else(|| bad("pack ID out of range"))?;
-        let &(idx_path, pack_idx) = by_name.get(pack_name).ok_or_else(|| bad("missing pack index"))?;
-        if !offsets.contains_key(pack_name) {
-            offsets.insert(pack_name.clone(), PackOffsets::read(idx_path, pack_idx.len(), format)?);
-        }
-        let pack_off = &offsets[pack_name];
-        if !pack_idx.find(&oid).any(|slot| pack_off.offset(slot) == Some(offset)) {
+        let pack_idx = by_name.get(pack_name).copied().ok_or_else(|| bad("missing pack index"))?;
+        if !pack_idx.find(&oid).any(|slot| pack_idx.offset(slot) == Some(offset)) {
             return Err(bad(&format!("disagrees with {} on object {}", pack_name.to_string_lossy(), oid.to_hex())));
         }
     }

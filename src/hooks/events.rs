@@ -187,9 +187,9 @@ fn verify_objects(
     let mut verifier = Verifier::for_hook(repo, reuse);
     verify_refs(&mut verifier, objects.iter().copied(), rules, warnings)?;
     let seen = notebook::seen(verifier.computed())?;
-    let facts = verifier.into_facts();
+    let mut facts = verifier.into_facts();
     let mut writer = Writer::open(&common_dir, format)?;
-    let holds = facts.as_ref().is_none_or(|(frontier, _)| frontier.current() && frontier.prior.as_ref().is_none_or(|state| writer.had(state)));
+    let holds = facts.as_mut().is_none_or(|(frontier, _)| frontier.current() && frontier.prior.as_ref().is_none_or(|state| writer.had(state)));
     let recorded = holds.then(|| writer.record(&seen)).transpose();
     if let Some(what) = writer.damage() {
         *damage = Some(what.to_owned());

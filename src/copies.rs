@@ -65,19 +65,20 @@ fn has_suffix(name: &OsStr, suffix: &[u8]) -> bool {
     }
 }
 
-/// The names of the objects in a pack, in their order.
+/// The names and pack-file offsets of the objects in a v2 pack index, in their order.
 pub(crate) struct PackIndex {
     format: ObjectFormat,
     /// How many names begin with this byte or a lower one.
     counts: [usize; 256],
     names: Vec<u8>,
+    off4: Vec<u8>,
+    off8: Vec<u8>,
     /// Whether an ID is there more than once. Git itself never writes such a pack.
     repeats: bool,
 }
 
 impl PackIndex {
-    /// Reads the index of a pack, which has to be as Git writes it, in version 2. What stands behind the names is not
-    /// looked at, but for the checksum that says which pack this is for.
+    /// Reads a version 2 pack index (names, 4-byte/8-byte offsets, and pack checksum) in a single pass.
     pub(crate) fn read(path: &Path, format: ObjectFormat) -> Result<Self, String> {
         let failed = |e: io::Error| format!("read {}: {e}", path.display());
         let wrong = || format!("{} is not the index of a pack as Git writes it (`git fsck` says more)", path.display());
@@ -98,15 +99,32 @@ impl PackIndex {
         }
         // For each object a name, a checksum and a place in the pack, then the places that do not fit there, which take
         // 8 bytes each, and two checksums.
-        let least = (counts[255] as u64).checked_mul(width as u64 + 8).and_then(|rows| rows.checked_add((NAMES_AT + 2 * width) as u64));
+        let n = counts[255];
+        let least = (n as u64).checked_mul(width as u64 + 8).and_then(|rows| rows.checked_add((NAMES_AT + 2 * width) as u64));
         if !counts.is_sorted() || !least.is_some_and(|least| least <= len && (len - least).is_multiple_of(8)) {
             return Err(wrong());
         }
-        let byte_len = counts[255].checked_mul(width).ok_or_else(wrong)?;
+        let byte_len = n.checked_mul(width).ok_or_else(wrong)?;
         let mut names = Vec::new();
         names.try_reserve_exact(byte_len).map_err(|_| wrong())?;
         names.resize(byte_len, 0);
         file.read_exact(&mut names).map_err(failed)?;
+
+        // Seek past the 4*n CRC table and read 4-byte and 8-byte offset tables from the same handle.
+        let crc_bytes = (n as u64).checked_mul(4).ok_or_else(wrong)?;
+        file.seek(SeekFrom::Current(i64::try_from(crc_bytes).map_err(|_| wrong())?)).map_err(failed)?;
+        let off4_len = n.checked_mul(4).ok_or_else(wrong)?;
+        let mut off4 = Vec::new();
+        off4.try_reserve_exact(off4_len).map_err(|_| wrong())?;
+        off4.resize(off4_len, 0);
+        file.read_exact(&mut off4).map_err(failed)?;
+
+        let off8_len = usize::try_from(len - least.unwrap()).map_err(|_| wrong())?;
+        let mut off8 = Vec::new();
+        off8.try_reserve_exact(off8_len).map_err(|_| wrong())?;
+        off8.resize(off8_len, 0);
+        file.read_exact(&mut off8).map_err(failed)?;
+
         // Like Git, this goes by the checksum at the end of the pack. Not every program puts it into the name.
         let at_the_end = |file: &mut File, back: usize| {
             let mut checksum = vec![0; width];
@@ -129,9 +147,23 @@ impl PackIndex {
             }
             prev = Some(name);
         }
-        let index = Self { format, counts, names, repeats };
+        let index = Self { format, counts, names, off4, off8, repeats };
         let ends = |names: Range<usize>, first: u8| names.is_empty() || [names.start, names.end - 1].iter().all(|&n| index.name(n)[0] == first);
         if (0..=255).all(|first| ends(index.bucket(first), first)) { Ok(index) } else { Err(wrong()) }
+    }
+
+    pub(crate) fn offset(&self, slot: usize) -> Option<u64> {
+        if slot >= self.len() {
+            return None;
+        }
+        let v = u32::from_be_bytes(self.off4.get(slot * 4..slot * 4 + 4)?.try_into().ok()?);
+        if v & 0x8000_0000 == 0 {
+            return Some(u64::from(v));
+        }
+        let idx = (v & 0x7fff_ffff) as usize;
+        let at = idx.checked_mul(8)?;
+        let end = at.checked_add(8)?;
+        Some(u64::from_be_bytes(self.off8.get(at..end)?.try_into().ok()?))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -203,19 +235,13 @@ impl PackIndex {
 /// What Git reads objects from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Store {
-    /// The loose objects in this `objects` directory, plus any non-canonical (e.g. uppercase) on-disk paths.
-    Loose(PathBuf, BTreeMap<GitOid, PathBuf>),
-    /// An additional case-variant loose object file for one specific ID in an `objects` directory
-    /// that already had another copy of that ID.
-    LooseFile(GitOid, PathBuf),
+    /// Canonical lowercase loose objects (`objects/<2 lower>/<rest lower>`) in this `objects` directory.
+    Loose(PathBuf),
+    /// A non-canonical (e.g. uppercase) loose object file given its own store index so it cannot shadow
+    /// the canonical lowercase copy or another case variant.
+    LooseFile(PathBuf),
     /// The pack with this index.
     Pack(PathBuf),
-}
-
-impl Store {
-    pub(crate) fn loose(objects: PathBuf) -> Self {
-        Self::Loose(objects, BTreeMap::new())
-    }
 }
 
 /// The objects that are in more than one place, by store number.
@@ -338,8 +364,8 @@ impl Unequal {
     /// Why nobody may read an object with this ID.
     pub(crate) fn error(&self, oid: &GitOid) -> StoreError {
         let name = |store: &Store| match store {
-            Store::Loose(objects, actual) => show_path(actual.get(oid).map_or_else(|| loose_path(objects, oid), PathBuf::clone).as_path()),
-            Store::LooseFile(_, path) => show_path(path),
+            Store::Loose(objects) => show_path(&loose_path(objects, oid)),
+            Store::LooseFile(path) => show_path(path),
             Store::Pack(index) => show_path(&pack_for_index(index).unwrap_or_else(|| index.with_extension("pack"))),
         };
         let places = self
@@ -404,18 +430,15 @@ impl View {
         let mut bad = HashMap::new();
         let mut orig_cyclic = HashMap::new();
         match store {
-            Store::Loose(objects, actual) => {
+            Store::Loose(objects) => {
                 for oid in oids {
-                    let src = actual.get(oid).cloned().unwrap_or_else(|| loose_path(objects, oid));
+                    let src = loose_path(objects, oid);
                     let link = loose_path(&to("objects"), oid);
                     fs::create_dir_all(link.parent().unwrap_or(dir.path())).and_then(|()| link_file(&src, &link)).map_err(failed)?;
                 }
             }
-            Store::LooseFile(target, src) => {
+            Store::LooseFile(src) => {
                 for oid in oids {
-                    if oid != target {
-                        return Err(format!("loose file store for {} asked for {}", target.to_hex(), oid.to_hex()));
-                    }
                     let link = loose_path(&to("objects"), oid);
                     fs::create_dir_all(link.parent().unwrap_or(dir.path())).and_then(|()| link_file(src, &link)).map_err(failed)?;
                 }
@@ -522,14 +545,9 @@ struct PreparedPack {
 /// while equal copies with a cycle in the original index fail closed rather than letting real Git spin.
 fn prepare_pack(path: &Path, pack_path: &Path, index: &PackIndex, oids: &BTreeSet<GitOid>, format: ObjectFormat) -> Result<PreparedPack, String> {
     let width = format.oid_len();
-    let raw = midx::read_regular_bytes(path)?;
     let n = index.len();
-    let offsets = midx::PackOffsets::from_bytes(&raw, n, format, path)?;
-    if raw.get(NAMES_AT..offsets.crcs_at) != Some(index.names.as_slice()) {
-        return Err(format!("{} has changed", path.display()));
-    }
     let mut pack = open_regular_file_io(pack_path).map_err(|e| format!("read {}: {e}", pack_path.display()))?;
-    let slot_offset = |slot: usize| -> Result<u64, String> { offsets.offset(slot).ok_or_else(|| format!("{} has an invalid offset", path.display())) };
+    let slot_offset = |slot: usize| -> Result<u64, String> { index.offset(slot).ok_or_else(|| format!("{} has an invalid offset", path.display())) };
 
     let check_graph =
         |start_off: u64, pack: &mut File, verified: &mut HashSet<u64>, resolve: &dyn Fn(&GitOid) -> Result<Vec<u64>, String>| -> Result<(), String> {
@@ -587,11 +605,26 @@ fn prepare_pack(path: &Path, pack_path: &Path, index: &PackIndex, oids: &BTreeSe
         return Ok(PreparedPack { rewritten: None, aliases: HashMap::new(), bad: orig_cyclic, orig_cyclic: HashMap::new() });
     }
 
+    // Rare path (`index.repeats == true`): read raw `.idx` bytes to copy the CRC and 64-bit offset
+    // tables into the rewritten index.
+    let raw = midx::read_regular_bytes(path)?;
+    let crcs_at = NAMES_AT.checked_add(n.checked_mul(width).ok_or("pack index overflow")?).ok_or("pack index overflow")?;
+    let offs_at = crcs_at.checked_add(n.checked_mul(4).ok_or("pack index overflow")?).ok_or("pack index overflow")?;
+    let large_at = offs_at.checked_add(n.checked_mul(4).ok_or("pack index overflow")?).ok_or("pack index overflow")?;
+    let trailer_end = raw.len().checked_sub(2 * width).filter(|&end| large_at <= end && (end - large_at).is_multiple_of(8));
+    if trailer_end.is_none_or(|end| {
+        raw.get(NAMES_AT..crcs_at) != Some(index.names.as_slice())
+            || raw.get(offs_at..large_at) != Some(index.off4.as_slice())
+            || raw.get(large_at..end) != Some(index.off8.as_slice())
+    }) {
+        return Err(format!("{} has changed", path.display()));
+    }
+
     let mut rows: Vec<(GitOid, [u8; 4], [u8; 4], u64)> = Vec::with_capacity(n);
     for i in 0..n {
         let oid = GitOid::from_bytes(&raw[NAMES_AT + i * width..NAMES_AT + (i + 1) * width], format).expect("width matches");
-        let crc: [u8; 4] = raw[offsets.crcs_at + i * 4..offsets.crcs_at + (i + 1) * 4].try_into().unwrap();
-        let off4: [u8; 4] = raw[offsets.offs_at + i * 4..offsets.offs_at + (i + 1) * 4].try_into().unwrap();
+        let crc: [u8; 4] = raw[crcs_at + i * 4..crcs_at + (i + 1) * 4].try_into().unwrap();
+        let off4: [u8; 4] = raw[offs_at + i * 4..offs_at + (i + 1) * 4].try_into().unwrap();
         rows.push((oid, crc, off4, slot_offset(i)?));
     }
 
@@ -686,7 +719,7 @@ fn prepare_pack(path: &Path, pack_path: &Path, index: &PackIndex, oids: &BTreeSe
     rows.iter().for_each(|r| out.extend_from_slice(r.0.as_bytes()));
     rows.iter().for_each(|r| out.extend_from_slice(&r.1));
     rows.iter().for_each(|r| out.extend_from_slice(&r.2));
-    out.extend_from_slice(&raw[offsets.large_at..]);
+    out.extend_from_slice(&raw[large_at..]);
     Ok(PreparedPack { rewritten: Some(out), aliases, bad, orig_cyclic })
 }
 
@@ -733,6 +766,7 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
     for objects in repo.object_dirs()? {
         let dir = objects.join("pack");
         let entries = names_in(&dir)?;
+        let entry_set: HashSet<&std::ffi::OsStr> = entries.iter().map(OsString::as_os_str).collect();
         let mut dir_packs = Vec::new();
         for name in &entries {
             if has_suffix(name, b".pack") {
@@ -740,16 +774,13 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
                 let Some(idx_path) = replace_suffix(&pack_path, b".pack", ".idx") else {
                     return Err(format!("{} has no valid pack index name", pack_path.display()));
                 };
-                if !idx_path.exists() {
+                if !idx_path.file_name().is_some_and(|n| entry_set.contains(n)) && !idx_path.exists() {
                     return Err(format!("{} has no .idx file (`git index-pack` or `git fsck`)", pack_path.display()));
                 }
-            }
-        }
-        for name in &entries {
-            if has_suffix(name, b".idx") {
+            } else if has_suffix(name, b".idx") {
                 let index = dir.join(name);
                 let Some(pack) = pack_for_index(&index) else { continue };
-                if pack.exists() {
+                if pack.file_name().is_some_and(|n| entry_set.contains(n)) || pack.exists() {
                     let pack_pos = packs.len();
                     packs.push((stores.len(), PackIndex::read(&index, format)?));
                     stores.push(Store::Pack(index.clone()));
@@ -760,9 +791,7 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
         pack_dirs.push((dir, dir_packs));
 
         let base_store = stores.len();
-        let mut actual_paths: BTreeMap<GitOid, PathBuf> = BTreeMap::new();
-        let mut seen_loose: HashSet<GitOid> = HashSet::new();
-        let mut extra_loose: Vec<(GitOid, PathBuf)> = Vec::new();
+        stores.push(Store::Loose(objects.clone()));
         for sub in names_in(&objects)? {
             let Some(sub_str) = sub.to_str() else { continue };
             if sub_str.len() != 2 || !sub_str.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -781,13 +810,13 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
                 let full_lower = format!("{sub_lower}{}", rest_str.to_ascii_lowercase());
                 let Ok(oid) = GitOid::from_hex(&full_lower, format) else { continue };
                 let is_noncanonical = sub_str != sub_lower || rest_str != rest_str.to_ascii_lowercase();
-                register_loose_entry(oid, sub_dir.join(&rest), is_noncanonical, base_store, &mut seen_loose, &mut actual_paths, &mut loose, &mut extra_loose);
+                if is_noncanonical {
+                    loose.push((oid, stores.len()));
+                    stores.push(Store::LooseFile(sub_dir.join(&rest)));
+                } else {
+                    loose.push((oid, base_store));
+                }
             }
-        }
-        stores.push(Store::Loose(objects, actual_paths));
-        for (oid, path) in extra_loose {
-            loose.push((oid, stores.len()));
-            stores.push(Store::LooseFile(oid, path));
         }
     }
     let unequal = Copies::among(&packs, loose).compare(&stores, format);
@@ -799,31 +828,6 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
         verify_midx(&dir, &refs, format)?;
     }
     Ok(unequal)
-}
-
-/// Record one discovered loose-object file in an `objects/` directory. The first path seen for `oid`
-/// lives in `base_store` (`Store::Loose`); any additional case-variant path for the same `oid` in the
-/// same `objects/` directory is placed in `extra_loose` so it gets its own `Store::LooseFile` and
-/// cannot shadow the canonical lowercase copy.
-#[allow(clippy::too_many_arguments)]
-fn register_loose_entry(
-    oid: GitOid,
-    path: PathBuf,
-    is_noncanonical: bool,
-    base_store: usize,
-    seen: &mut HashSet<GitOid>,
-    actual_paths: &mut BTreeMap<GitOid, PathBuf>,
-    loose: &mut Vec<(GitOid, usize)>,
-    extra_loose: &mut Vec<(GitOid, PathBuf)>,
-) {
-    if seen.insert(oid) {
-        if is_noncanonical {
-            actual_paths.insert(oid, path);
-        }
-        loose.push((oid, base_store));
-    } else {
-        extra_loose.push((oid, path));
-    }
 }
 
 /// The names of what is in a directory, if that is there.
@@ -1026,21 +1030,19 @@ mod tests {
             }
             let mut loose = Vec::new();
             let base_store = stores.len();
-            let mut actual_paths = BTreeMap::new();
-            let mut seen = HashSet::new();
-            let mut extra_loose = Vec::new();
+            stores.push(Store::Loose(fake_objects.clone()));
             let entries = if canonical_first {
                 [(canonical_dst.clone(), false), (decoy_good.clone(), true)]
             } else {
                 [(decoy_good.clone(), true), (canonical_dst.clone(), false)]
             };
             for (path, noncanonical) in entries {
-                register_loose_entry(oid, path, noncanonical, base_store, &mut seen, &mut actual_paths, &mut loose, &mut extra_loose);
-            }
-            stores.push(Store::Loose(fake_objects.clone(), actual_paths));
-            for (extra_oid, path) in extra_loose {
-                loose.push((extra_oid, stores.len()));
-                stores.push(Store::LooseFile(extra_oid, path));
+                if noncanonical {
+                    loose.push((oid, stores.len()));
+                    stores.push(Store::LooseFile(path));
+                } else {
+                    loose.push((oid, base_store));
+                }
             }
             let unequal = Copies::among(&packs, loose).compare(&stores, ObjectFormat::Sha1);
             assert!(unequal.get(&oid).is_some_and(Unequal::is_different), "with_pack={with_pack} canonical_first={canonical_first}");
@@ -1061,17 +1063,10 @@ mod tests {
                 stores.push(Store::Pack(pack_idx_path.clone()));
             }
             let base_store = stores.len();
-            let mut loose = Vec::new();
-            let mut actual_paths = BTreeMap::new();
-            let mut seen = HashSet::new();
-            let mut extra_loose = Vec::new();
-            register_loose_entry(oid, canonical_good.clone(), false, base_store, &mut seen, &mut actual_paths, &mut loose, &mut extra_loose);
-            register_loose_entry(oid, decoy_good.clone(), true, base_store, &mut seen, &mut actual_paths, &mut loose, &mut extra_loose);
-            stores.push(Store::Loose(canonical_good_dir.clone(), actual_paths));
-            for (extra_oid, path) in extra_loose {
-                loose.push((extra_oid, stores.len()));
-                stores.push(Store::LooseFile(extra_oid, path));
-            }
+            stores.push(Store::Loose(canonical_good_dir.clone()));
+            let mut loose = vec![(oid, base_store)];
+            loose.push((oid, stores.len()));
+            stores.push(Store::LooseFile(decoy_good.clone()));
             assert!(
                 Copies::among(&packs, loose).compare(&stores, ObjectFormat::Sha1).is_empty(),
                 "identical duplicate loose copies should be accepted (with_pack={with_pack})"
@@ -1111,7 +1106,9 @@ mod tests {
         symlink(&out_idx, d1.join("pack-00.idx")).unwrap();
         let err = PackIndex::read(&d1.join("pack-00.idx"), ObjectFormat::Sha1).err().unwrap();
         assert!(err.contains("no regular file"), "symlinked idx gave: {err}");
-        let err = prepare_pack(&d1.join("pack-00.idx"), &d1.join("pack-00.pack"), &parsed, &BTreeSet::new(), ObjectFormat::Sha1).err().unwrap();
+        let mut parsed_rep = PackIndex::read(&out_idx, ObjectFormat::Sha1).unwrap();
+        parsed_rep.repeats = true;
+        let err = prepare_pack(&d1.join("pack-00.idx"), &d1.join("pack-00.pack"), &parsed_rep, &BTreeSet::new(), ObjectFormat::Sha1).err().unwrap();
         assert!(err.contains("no regular file"), "prepare_pack symlinked idx gave: {err}");
 
         // 2. Symlinked `.pack` fails closed in `PackIndex::read` and `prepare_pack`.

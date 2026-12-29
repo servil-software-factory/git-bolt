@@ -182,7 +182,7 @@ struct Seal {
 }
 
 impl Seal {
-    fn capture(common: &Path, files: &StoreFiles, cutoff: Cutoff, old: Option<&Seal>) -> Option<(Self, Sources)> {
+    fn capture(common: &Path, files: &StoreFiles, cutoff: Cutoff, old: Option<&Seal>, validate_sources: bool) -> Option<(Self, Sources)> {
         if let Some(prior) = old
             && (!prior.midx.keys().eq(files.midx.keys())
                 || prior.packs.keys().any(|hash| files.packs.binary_search_by_key(hash, |live| live.hash).is_err())
@@ -190,7 +190,7 @@ impl Seal {
         {
             return None;
         }
-        let sources = Sources::validate(common, files, old)?;
+        let sources = if validate_sources { Sources::validate(common, files, old)? } else { Sources::Uncovered };
         // Packs are read whole, whatever their size. That is needed seldom, and takes a small part of
         // the time that it takes to verify again what is in them.
         let mut no_limit = u64::MAX;
@@ -343,7 +343,7 @@ impl Sources {
     /// Every object that is here more than once has to have equal copies: which one Git reads can change.
     fn validate(common: &Path, files: &StoreFiles, prior: Option<&Seal>) -> Option<Self> {
         // The first store has the loose objects, and those after it are the packs in their order.
-        let mut stores = vec![Store::loose(common.join("objects"))];
+        let mut stores = vec![Store::Loose(common.join("objects"))];
         stores.extend(files.packs.iter().map(|id| Store::Pack(index_path(common, id))));
         let read = |n: usize| PackIndex::read(&index_path(common, &files.packs[n]), files.format).ok().map(|index| (n + 1, index));
         let all_loose = || files.loose.keys().map(|&oid| (oid, 0)).collect();
@@ -421,6 +421,8 @@ pub(crate) struct Frontier {
     seal: Seal,
     sources: Sources,
     changed: bool,
+    /// `true` once `current()` has verified `seal_still_valid()` after all object reads completed.
+    seal_checked_after_reads: bool,
     /// The state of the Notebook when the facts were recorded there.
     pub prior: Option<B3Digest>,
     pub used: bool,
@@ -460,16 +462,14 @@ impl Frontier {
             if !reuse || !repo.unequal().is_ok_and(BTreeMap::is_empty) {
                 return None;
             }
-            let mut frontier = Self::of(repo, true)?;
-            frontier.sources = Sources::Uncovered;
-            return Some(frontier);
+            return Self::of(repo, true, false);
         }
-        let frontier = Self::of(repo, reuse)?;
+        let frontier = Self::of(repo, reuse, true)?;
         repo.all_copies_are_equal();
         Some(frontier)
     }
 
-    fn of(repo: &GitRepo, reuse: bool) -> Option<Self> {
+    fn of(repo: &GitRepo, reuse: bool, validate_sources: bool) -> Option<Self> {
         if !cfg!(any(unix, windows)) || !super::enabled() {
             return None;
         }
@@ -480,19 +480,42 @@ impl Frontier {
         let files = StoreFiles::scan(common, fmt)?;
         if reuse
             && let Some((old, state, catalog)) = Self::load(common, fmt)
-            && let Some((seal, sources)) = Seal::capture(common, &files, cutoff, Some(&old))
+            && let Some((seal, sources)) = Seal::capture(common, &files, cutoff, Some(&old), validate_sources)
         {
             // Also when nothing was added: files that had to be read this time can be trusted by their
             // timestamps next time.
             let is_same = (&seal.midx, &seal.packs, &seal.loose) == (&old.midx, &old.packs, &old.loose);
             let changed = !is_same || old.fingerprints().any(|fp| !old.cutoff.stable(fp) && cutoff.stable(fp));
-            return Some(Self { common: common.clone(), fmt, allow_commit_cuts, seal, sources, changed, prior: Some(state), used: false, catalog });
+            return Some(Self {
+                common: common.clone(),
+                fmt,
+                allow_commit_cuts,
+                seal,
+                sources,
+                changed,
+                seal_checked_after_reads: false,
+                prior: Some(state),
+                used: false,
+                catalog,
+            });
         }
-        let (seal, sources) = Seal::capture(common, &files, cutoff, None)?;
-        Some(Self { common: common.clone(), fmt, allow_commit_cuts, seal, sources, changed: true, prior: None, used: false, catalog: Catalog::default() })
+        let (seal, sources) = Seal::capture(common, &files, cutoff, None, validate_sources)?;
+        Some(Self {
+            common: common.clone(),
+            fmt,
+            allow_commit_cuts,
+            seal,
+            sources,
+            changed: true,
+            seal_checked_after_reads: false,
+            prior: None,
+            used: false,
+            catalog: Catalog::default(),
+        })
     }
 
     pub(crate) fn record_input(&mut self, oid: &GitOid) {
+        self.seal_checked_after_reads = false;
         if !matches!(self.sources, Sources::Uncovered) && self.sources.check(&self.common, &self.seal, oid).is_none() {
             self.sources = Sources::Uncovered;
         }
@@ -509,14 +532,22 @@ impl Frontier {
 
     /// Under the Notebook lock, never enroll packs or open pack views.
     /// A concurrent change can be checked by a fresh walk outside the lock.
-    pub(crate) fn current(&self) -> bool {
-        !self.used || self.seal_still_valid()
+    pub(crate) fn current(&mut self) -> bool {
+        if !self.used {
+            return true;
+        }
+        let ok = self.seal_still_valid();
+        self.seal_checked_after_reads = ok;
+        ok
     }
 
     /// The new loose commit must not change any earlier resolution.
     pub(crate) fn after_stamp(&mut self) -> bool {
+        self.seal_checked_after_reads = false;
         let files = StoreFiles::scan(&self.common, self.fmt);
-        let Some((seal, _)) = files.and_then(|files| Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal))) else { return false };
+        let Some((seal, _)) = files.and_then(|files| Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal), true)) else {
+            return false;
+        };
         self.seal = seal;
         true
     }
@@ -537,6 +568,9 @@ impl Frontier {
             // Nothing to write: the on-disk manifest already reflects this seal and Notebook state.
             return Some(());
         }
+        if !self.seal_checked_after_reads && !self.seal_still_valid() {
+            return None;
+        }
         let mut prefix = MAGIC.to_vec();
         prefix.push(self.fmt.oid_len() as u8);
         self.seal.encode(&mut prefix)?;
@@ -549,9 +583,6 @@ impl Frontier {
         self.catalog.encode(&mut buf)?;
         let checksum = hash_with_context(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
-        if !self.seal_still_valid() {
-            return None;
-        }
         write_whole(&dir.join("manifest"), Some(&like), Durable::No, |out| out.write_all(&buf).map_err(|e| e.to_string())).ok()
     }
 }
@@ -588,7 +619,7 @@ mod tests {
         let (test, files) = store();
         let common = &test.repo.common_dir;
         let scan = || StoreFiles::scan(common, ObjectFormat::Sha1);
-        let try_seal = || Seal::capture(common, &scan().unwrap(), Cutoff::capture(&common.join("objects")).unwrap(), None).map(|(s, _)| s);
+        let try_seal = || Seal::capture(common, &scan().unwrap(), Cutoff::capture(&common.join("objects")).unwrap(), None, true).map(|(s, _)| s);
         let seal = || try_seal().unwrap();
         let away = common.join("away");
         let is_same = |seal: &Seal| scan().is_some_and(|files| seal.still_same(common, &files));
@@ -614,7 +645,7 @@ mod tests {
             fs::remove_dir(&away).unwrap();
         }
         // In the same tick of the clock, only the bytes show it.
-        let mut raced = Seal::capture(common, &scan().unwrap(), Cutoff { device: 0, nanos: 0 }, None).unwrap().0;
+        let mut raced = Seal::capture(common, &scan().unwrap(), Cutoff { device: 0, nanos: 0 }, None, true).unwrap().0;
         assert!(is_same(&raced));
         raced.loose.values_mut().next().unwrap().digest = Some([7; 32]);
         assert!(!is_same(&raced));

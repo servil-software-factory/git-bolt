@@ -68,15 +68,26 @@ fn header(format: ObjectFormat, first_byte: u8) -> [u8; 8] {
 
 /// The file with the digests that begin with a certain byte.
 pub fn encode_shard(format: ObjectFormat, first_byte: u8, rows: &[IndexRow]) -> Result<Vec<u8>, String> {
+    if rows.is_empty() {
+        return Err("it is not one for this repository, or damaged".to_owned());
+    }
     let mut rows = rows.to_vec();
     rows.sort_unstable();
     rows.dedup();
-    let mut out = header(format, first_byte).to_vec();
+    let row_len = 32 + format.oid_len();
+    let total_len = 8usize.checked_add(rows.len().checked_mul(row_len).ok_or("shard size overflow")?).ok_or("shard size overflow")?;
+    if total_len > MAX_METADATA_OBJECT_BYTES {
+        return Err(format!("it has more than {} MiB", MAX_METADATA_OBJECT_BYTES >> 20));
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header(format, first_byte));
     for row in rows {
+        if row.oid.format() != format || row.digest[0] != first_byte {
+            return Err("it is not one for this repository, or damaged".to_owned());
+        }
         out.extend_from_slice(&row.digest);
         out.extend_from_slice(row.oid.as_bytes());
     }
-    decode_shard(&out, format, first_byte)?;
     Ok(out)
 }
 
@@ -240,9 +251,8 @@ fn is_here(repo: &mut GitRepo, oid: &GitOid) -> bool {
 
 /// Finds the commit with a digest. The Notebook of this repository is asked first, and then the index.
 pub fn lookup(repo: &mut GitRepo, query: &Query) -> Result<GitOid, BoltError> {
-    if let Some((oid, copies)) =
-        repo.unequal().map_err(BoltError::policy)?.iter().find(|(_, c)| c.is_different()).or_else(|| repo.unequal().ok().and_then(|u| u.iter().next()))
-    {
+    let unequal = repo.unequal().map_err(BoltError::policy)?;
+    if let Some((oid, copies)) = unequal.iter().find(|(_, c)| c.is_different()).or_else(|| unequal.iter().next()) {
         return Err(BoltError::from(copies.error(oid)));
     }
     let recorded = Notebook::of(repo)?.commits_between(&query.low, &query.high)?;
