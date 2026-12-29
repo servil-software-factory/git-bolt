@@ -797,6 +797,8 @@ of("src/copies/midx.rs",
     ("lib", "multi-pack-index-chain follows symlinks instead of using read_regular_file",
      'read_regular_file(&chain_file, MAX_CHAIN_BYTES, "multi-pack-index-chain")?',
      'std::fs::read(&chain_file).map(Some).map_err(|e| format!("read {}: {e}", chain_file.display()))?'),
+    ("lib", "truncated LOFF chunk with non-8-byte length is ignored",
+     "if loff.is_some_and(|b| !b.len().is_multiple_of(8)) {", NEVER),
 )
 of("src/checkout.rs",
     ("checkout", "core.worktree redirection is not refused by verify checkout",

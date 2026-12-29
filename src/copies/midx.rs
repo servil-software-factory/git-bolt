@@ -173,6 +173,9 @@ fn check_layer(path: &Path, format: ObjectFormat, by_name: &HashMap<OsString, &P
     {
         return Err(bad("OIDL or OOFF size mismatch"));
     }
+    if loff.is_some_and(|b| !b.len().is_multiple_of(8)) {
+        return Err(bad("invalid LOFF chunk size"));
+    }
 
     let mut prev_oid: Option<&[u8]> = None;
     for i in 0..n_oids {
@@ -186,8 +189,12 @@ fn check_layer(path: &Path, format: ObjectFormat, by_name: &HashMap<OsString, &P
         let oid = GitOid::from_bytes(oid_bytes, format).expect("width matches format");
         let pack_id = u32::from_be_bytes(ooff[i * 8..i * 8 + 4].try_into().unwrap()) as usize;
         let off32 = u32::from_be_bytes(ooff[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-        let offset = if off32 & 0x8000_0000 != 0 {
-            let loff = loff.ok_or_else(|| bad("64-bit offset without LOFF chunk"))?;
+        // Per gitformat-pack(5) and Git's `nth_midxed_offset`, bit 31 selects an index
+        // in `LOFF` only when the optional `LOFF` chunk is present; without `LOFF`, every
+        // offset is < 2^32 and `OOFF` stores raw unsigned 32-bit offsets (including 2..4 GiB).
+        let offset = if let Some(loff) = loff
+            && off32 & 0x8000_0000 != 0
+        {
             let at = ((off32 & 0x7fff_ffff) as usize).checked_mul(8).ok_or_else(|| bad("LOFF index overflow"))?;
             let end = at.checked_add(8).ok_or_else(|| bad("LOFF index overflow"))?;
             u64::from_be_bytes(loff.get(at..end).ok_or_else(|| bad("LOFF index out of bounds"))?.try_into().unwrap())
@@ -403,6 +410,198 @@ mod tests {
         let p6_chain = p6.join("multi-pack-index.d");
         fs::create_dir_all(&p6_chain).unwrap();
         assert_fifo_fails_fast(p6, &p6_chain.join("multi-pack-index-chain"), "multi-pack-index-chain");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Write a minimal valid v2 `.idx` (and its trailing-checksum `.pack` partner) for sorted `(oid, offset)` pairs.
+    fn write_pack_index(dir: &Path, stem: &str, format: ObjectFormat, entries: &[(GitOid, u64)]) -> (PathBuf, PackIndex) {
+        let width = format.oid_len();
+        let pack_checksum = vec![0xABu8; width];
+        let idx_path = dir.join(format!("{stem}.idx"));
+        let pack_path = dir.join(format!("{stem}.pack"));
+        fs::write(&pack_path, &pack_checksum).unwrap();
+
+        let mut counts = [0u32; 256];
+        for (oid, _) in entries {
+            let b = usize::from(oid.as_bytes()[0]);
+            for slot in &mut counts[b..] {
+                *slot += 1;
+            }
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\xfftOc\0\0\0\x02");
+        for c in counts {
+            raw.extend_from_slice(&c.to_be_bytes());
+        }
+        for (oid, _) in entries {
+            raw.extend_from_slice(oid.as_bytes());
+        }
+        raw.resize(raw.len() + entries.len() * 4, 0); // CRCs
+        let mut off8 = Vec::new();
+        for &(_, off) in entries {
+            if off < 0x8000_0000 {
+                raw.extend_from_slice(&(off as u32).to_be_bytes());
+            } else {
+                let idx = (off8.len() / 8) as u32;
+                raw.extend_from_slice(&(0x8000_0000 | idx).to_be_bytes());
+                off8.extend_from_slice(&off.to_be_bytes());
+            }
+        }
+        raw.extend_from_slice(&off8);
+        raw.extend_from_slice(&pack_checksum);
+        raw.extend_from_slice(&vec![0xCDu8; width]);
+        fs::write(&idx_path, &raw).unwrap();
+        let parsed = PackIndex::read(&idx_path, format).unwrap();
+        (idx_path, parsed)
+    }
+
+    /// Build a syntactically valid MIDX v1 layer containing `PNAM`, `OIDF`, `OIDL`, `OOFF`, and optional `LOFF`.
+    fn build_midx(format: ObjectFormat, pack_idx_name: &str, entries: &[(GitOid, u32)], loff: Option<&[u8]>, trailer_byte: u8) -> Vec<u8> {
+        let hash_id = if format == ObjectFormat::Sha1 { 1u8 } else { 2u8 };
+        let mut pnam = pack_idx_name.as_bytes().to_vec();
+        pnam.push(0);
+        while !pnam.len().is_multiple_of(4) {
+            pnam.push(0);
+        }
+        let mut counts = [0u32; 256];
+        let mut oidl = Vec::new();
+        let mut ooff = Vec::new();
+        for &(oid, off32) in entries {
+            let b = usize::from(oid.as_bytes()[0]);
+            for slot in &mut counts[b..] {
+                *slot += 1;
+            }
+            oidl.extend_from_slice(oid.as_bytes());
+            ooff.extend_from_slice(&0u32.to_be_bytes());
+            ooff.extend_from_slice(&off32.to_be_bytes());
+        }
+        let mut oidf = Vec::with_capacity(1024);
+        for c in counts {
+            oidf.extend_from_slice(&c.to_be_bytes());
+        }
+        let mut chunks: Vec<([u8; 4], Vec<u8>)> = vec![(*b"PNAM", pnam), (*b"OIDF", oidf), (*b"OIDL", oidl), (*b"OOFF", ooff)];
+        if let Some(l) = loff {
+            chunks.push((*b"LOFF", l.to_vec()));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MIDX");
+        out.push(1);
+        out.push(hash_id);
+        out.push(chunks.len() as u8);
+        out.push(0);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        let mut off = (12 + (chunks.len() + 1) * 12) as u64;
+        for (id, data) in &chunks {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&off.to_be_bytes());
+            off += data.len() as u64;
+        }
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&off.to_be_bytes());
+        for (_, data) in &chunks {
+            out.extend_from_slice(data);
+        }
+        out.extend_from_slice(&vec![trailer_byte; format.oid_len()]);
+        out
+    }
+
+    #[test]
+    fn midx_without_loff_accepts_offsets_at_or_above_2gib_and_rejects_mismatch() {
+        // Regression test for #279: when all pack offsets are < 2^32, Git omits the `LOFF` chunk
+        // and stores raw unsigned 32-bit offsets in `OOFF` (so offsets in [2 GiB, 4 GiB) have bit 31 set).
+        let dir = unique_temp_dir("no-loff-2gib");
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let sub = dir.join(format!("{format:?}"));
+            fs::create_dir_all(&sub).unwrap();
+            let make_oid = |lead: u8| {
+                let mut raw = vec![0u8; format.oid_len()];
+                raw[0] = lead;
+                raw[1] = 0x42;
+                GitOid::from_bytes(&raw, format).unwrap()
+            };
+            let entries = [
+                (make_oid(0x10), 12u64),
+                (make_oid(0x20), 0x8000_0000u64), // exact 2 GiB (bit 31 set, no LOFF)
+                (make_oid(0x30), 0xAFFF_1234u64), // ~2.75 GiB (bit 31 set, no LOFF)
+                (make_oid(0x40), 0xFFFF_FFFFu64), // 4 GiB - 1 (max raw 32-bit offset)
+            ];
+            let (idx_path, pack_idx) = write_pack_index(&sub, "pack-large", format, &entries);
+            let ooff_entries: Vec<(GitOid, u32)> = entries.iter().map(|&(oid, off)| (oid, off as u32)).collect();
+
+            // 1. Flat `multi-pack-index` without `LOFF` matching `.idx` succeeds.
+            let midx = build_midx(format, "pack-large.idx", &ooff_entries, None, 0x55);
+            fs::write(sub.join("multi-pack-index"), &midx).unwrap();
+            verify_midx(&sub, &[(idx_path.clone(), &pack_idx)], format).unwrap();
+
+            // 2. Incremental layer in `multi-pack-index.d/` without `LOFF` also succeeds.
+            fs::remove_file(sub.join("multi-pack-index")).unwrap();
+            let chain_dir = sub.join("multi-pack-index.d");
+            fs::create_dir_all(&chain_dir).unwrap();
+            let h = "55".repeat(format.oid_len());
+            fs::write(chain_dir.join(format!("multi-pack-index-{h}.midx")), &midx).unwrap();
+            fs::write(chain_dir.join("multi-pack-index-chain"), format!("{h}\n")).unwrap();
+            verify_midx(&sub, &[(idx_path.clone(), &pack_idx)], format).unwrap();
+            fs::remove_dir_all(&chain_dir).unwrap();
+
+            // 3. A 1-byte disagreement on a >= 2 GiB offset without `LOFF` still fails closed.
+            let mut bad_ooff = ooff_entries.clone();
+            bad_ooff[2].1 += 1;
+            fs::write(sub.join("multi-pack-index"), build_midx(format, "pack-large.idx", &bad_ooff, None, 0x55)).unwrap();
+            let err = verify_midx(&sub, &[(idx_path.clone(), &pack_idx)], format).unwrap_err();
+            assert!(err.contains("disagrees with pack-large.idx"), "{format:?} mismatch gave: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midx_with_loff_decodes_64bit_offsets_and_rejects_bad_loff() {
+        let dir = unique_temp_dir("with-loff-64bit");
+        let make_oid = |lead: u8| {
+            let mut raw = [0u8; 20];
+            raw[0] = lead;
+            raw[1] = 0x77;
+            GitOid::from_bytes(&raw, ObjectFormat::Sha1).unwrap()
+        };
+        let entries = [
+            (make_oid(0x10), 128u64),           // < 2 GiB (direct)
+            (make_oid(0x20), 0x8000_0000u64),   // 2 GiB (LOFF[0])
+            (make_oid(0x30), 0x1_0000_0042u64), // > 4 GiB (LOFF[1])
+        ];
+        let (idx_path, pack_idx) = write_pack_index(&dir, "pack-huge", ObjectFormat::Sha1, &entries);
+        let ooff_entries = [
+            (entries[0].0, 128u32),
+            (entries[1].0, 0x8000_0000u32), // LOFF index 0
+            (entries[2].0, 0x8000_0001u32), // LOFF index 1
+        ];
+        let mut loff = Vec::new();
+        loff.extend_from_slice(&entries[1].1.to_be_bytes());
+        loff.extend_from_slice(&entries[2].1.to_be_bytes());
+
+        // 1. Valid `LOFF` matching `.idx` succeeds.
+        fs::write(dir.join("multi-pack-index"), build_midx(ObjectFormat::Sha1, "pack-huge.idx", &ooff_entries, Some(&loff), 0x66)).unwrap();
+        verify_midx(&dir, &[(idx_path.clone(), &pack_idx)], ObjectFormat::Sha1).unwrap();
+
+        // 2. Non-8-byte-multiple `LOFF` (even when every referenced entry is in bounds) fails closed.
+        let mut padded_loff = loff.clone();
+        padded_loff.extend_from_slice(&[0u8; 4]);
+        fs::write(dir.join("multi-pack-index"), build_midx(ObjectFormat::Sha1, "pack-huge.idx", &ooff_entries, Some(&padded_loff), 0x66)).unwrap();
+        let err = verify_midx(&dir, &[(idx_path.clone(), &pack_idx)], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("invalid LOFF chunk size"), "non-8-byte LOFF gave: {err}");
+
+        // 3. Out-of-bounds `LOFF` index (including empty `LOFF`) fails closed.
+        for bad_loff in [&[][..], &loff[..8]] {
+            fs::write(dir.join("multi-pack-index"), build_midx(ObjectFormat::Sha1, "pack-huge.idx", &ooff_entries, Some(bad_loff), 0x66)).unwrap();
+            let err = verify_midx(&dir, &[(idx_path.clone(), &pack_idx)], ObjectFormat::Sha1).unwrap_err();
+            assert!(err.contains("LOFF index out of bounds"), "OOB LOFF (len={}) gave: {err}", bad_loff.len());
+        }
+
+        // 4. `LOFF` entry disagreeing with `.idx` fails closed.
+        let mut bad_loff = loff.clone();
+        bad_loff[15] ^= 1;
+        fs::write(dir.join("multi-pack-index"), build_midx(ObjectFormat::Sha1, "pack-huge.idx", &ooff_entries, Some(&bad_loff), 0x66)).unwrap();
+        let err = verify_midx(&dir, &[(idx_path.clone(), &pack_idx)], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("disagrees with pack-huge.idx"), "LOFF mismatch gave: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
