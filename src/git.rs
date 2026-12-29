@@ -337,7 +337,7 @@ pub(crate) fn keep_beginning(mut stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
     })
 }
 
-struct BatchProc {
+pub(crate) struct BatchProc {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -363,6 +363,32 @@ impl BatchProc {
         Ok(Self { child, stdin, stdout })
     }
 
+    pub(crate) fn spawn_buffered(repo: &GitRepo, delta_bases_mib: usize) -> Option<Self> {
+        let mut cmd = repo.cmd();
+        cmd.args(["-c", &format!("core.deltaBaseCacheLimit={delta_bases_mib}m"), "cat-file", "--batch-command", "--buffer"]);
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let stdin = BufWriter::new(child.stdin.take()?);
+        let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take()?);
+        Some(Self { child, stdin, stdout })
+    }
+
+    pub(crate) fn ask_batch(&mut self, what: &str, oids: &[GitOid]) -> std::io::Result<()> {
+        for oid in oids {
+            writeln!(self.stdin, "{what} {}", oid.to_hex())?;
+        }
+        self.stdin.write_all(b"flush\n")?;
+        self.stdin.flush()
+    }
+
+    pub(crate) fn next_header(&mut self, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
+        let line = read_bounded_batch_line(&mut self.stdout)?;
+        parse_batch_header(&line, oid, &oid.to_hex())
+    }
+
+    pub(crate) fn stdout_mut(&mut self) -> &mut BufReader<ChildStdout> {
+        &mut self.stdout
+    }
+
     fn send_cmd(&mut self, verb: &str, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
         let hex = oid.to_hex();
         writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|_| cat_file_ended())?;
@@ -370,7 +396,7 @@ impl BatchProc {
         parse_batch_header(&line, oid, &hex)
     }
 
-    fn read_trailing_lf(&mut self) -> Result<(), StoreError> {
+    pub(crate) fn read_trailing_lf(&mut self) -> Result<(), StoreError> {
         let mut nl = [0u8; 1];
         self.stdout.read_exact(&mut nl).map_err(|e| StoreError::failed(format!("cat-file trailing newline: {e}")))?;
         if nl[0] != b'\n' {
@@ -508,7 +534,9 @@ impl GitRepo {
         }
         let git_dir = PathBuf::from(os_string(raw_lines[0])?);
         let common_dir = PathBuf::from(os_string(raw_lines[1])?);
-        let is_bare = raw_lines[2] == b"true";
+        // Linked worktrees of a bare repository still have a checkout (`gitdir` + `commondir` files).
+        let is_linked_worktree = git_dir.join("gitdir").is_file() && git_dir.join("commondir").is_file();
+        let is_bare = !is_linked_worktree && raw_lines[2] == b"true";
         let fmt_str = std::str::from_utf8(raw_lines[3]).map_err(|_| "non-UTF-8 git object format".to_string())?;
         let object_format =
             ObjectFormat::from_name(fmt_str).ok_or_else(|| format!("unsupported git object format {fmt_str:?}; git-bolt supports sha1 and sha256"))?;
@@ -705,18 +733,23 @@ impl GitRepo {
         GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
     }
 
-    /// Whether this repository is configured as bare (`core.bare = true`).
-    /// Linked worktrees of a bare repository still have a checkout (`gitdir` + `commondir` files).
-    pub(crate) fn is_bare(&self) -> bool {
-        if self.git_dir.join("gitdir").is_file() && self.git_dir.join("commondir").is_file() {
-            return false;
-        }
-        let mut cmd = scrubbed_git_cmd(&self.real_git, Some(&self.git_dir));
-        cmd.args(["rev-parse", "--is-bare-repository"]).output().ok().filter(|out| out.status.success()).is_some_and(|out| chomp_eol(&out.stdout) == b"true")
-    }
-
     /// The top of the checkout, if there is one.
     pub fn work_tree(&self) -> Option<PathBuf> {
+        if self.is_bare {
+            return None;
+        }
+        // Linked worktree: `<git_dir>/gitdir` points directly to `<worktree>/.git`.
+        if self.git_dir.join("commondir").is_file()
+            && let Ok(raw) = fs::read(self.git_dir.join("gitdir"))
+            && let Ok(gitfile) = os_string(chomp_eol(&raw))
+            && !gitfile.is_empty()
+        {
+            let p = PathBuf::from(gitfile);
+            let abs = if p.is_absolute() { p } else { self.git_dir.join(p) };
+            if let Some(root) = abs.parent() {
+                return Some(root.to_path_buf());
+            }
+        }
         let mut cmd = scrubbed_git_cmd(&self.real_git, None);
         if let Some(dir) = &self.dir {
             cmd.arg("-C").arg(dir);
@@ -1203,6 +1236,32 @@ fn any_bytes_are_read_as_a_tree_or_refused() {
         try_it(&tree[..at]);
     }
     assert!(read > 80 * 256 && refused > 2_000, "{read} {refused}");
+}
+
+#[test]
+fn bare_dot_git_and_linked_worktree_of_bare_report_consistent_is_bare_and_work_tree() {
+    let dir = crate::fsutil::TempDir::create("bare-wt").unwrap();
+    let real_git = resolve_real_git().unwrap();
+    let bare = dir.path().join(".git");
+    assert!(scrubbed_git_cmd(&real_git, None).args(["init", "-q", "--bare"]).arg(&bare).status().unwrap().success());
+    // Bare repo whose directory happens to be named `.git` must be bare with no work tree.
+    let bare_repo = GitRepo::open_with_git_dir(&bare).unwrap();
+    assert!(bare_repo.is_bare);
+    assert_eq!(bare_repo.work_tree(), None);
+
+    // Create a commit inside the bare repo and attach a linked worktree.
+    let empty_tree = bare_repo.write_object(ObjKind::Tree, b"").unwrap();
+    let raw_commit = format!("tree {}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\ninit\n", empty_tree.to_hex());
+    let commit = bare_repo.write_object(ObjKind::Commit, raw_commit.as_bytes()).unwrap();
+    assert!(scrubbed_git_cmd(&real_git, Some(&bare)).args(["update-ref", "refs/heads/main", &commit.to_hex()]).status().unwrap().success());
+    let wt = dir.path().join("linked-wt");
+    assert!(scrubbed_git_cmd(&real_git, Some(&bare)).args(["worktree", "add", "-q"]).arg(&wt).arg("main").status().unwrap().success());
+    let wt_git_dir = bare.join("worktrees/linked-wt");
+    let wt_repo = GitRepo::open_with_git_dir(&wt_git_dir).unwrap();
+    assert!(!wt_repo.is_bare, "linked worktree of bare repo must not be reported as bare");
+    let expected_wt = fs::canonicalize(&wt).unwrap();
+    let got_wt = fs::canonicalize(wt_repo.work_tree().expect("linked worktree has a work tree")).unwrap();
+    assert_eq!(got_wt, expected_wt);
 }
 
 #[test]

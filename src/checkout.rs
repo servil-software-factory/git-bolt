@@ -72,13 +72,10 @@ pub fn verify_checkout(repo: &mut GitRepo, rev: &str, opts: &CheckoutOptions<'_>
     if opts.scope == Scope::Tree && opts.strict {
         return Err(BoltError::policy("--tree-only and --strict cannot be used together"));
     }
-    if repo.is_bare() {
-        return Err(BoltError::policy("this repository has no checkout"));
-    }
+    let root = repo.work_tree().ok_or_else(|| BoltError::policy("this repository has no checkout"))?;
     if repo.setting("core.worktree").map_err(BoltError::policy)?.is_some() {
         return Err(BoltError::policy("core.worktree is set; run `git bolt verify checkout` in a standard checkout or worktree"));
     }
-    let root = repo.work_tree().ok_or_else(|| BoltError::policy("this repository has no checkout"))?;
     let root_meta = fs::symlink_metadata(&root).map_err(|_| BoltError::policy(format!("checkout directory {} is not there", show_path(&root))))?;
     if !root_meta.is_dir() {
         return Err(BoltError::policy(format!("checkout path {} is not a directory", show_path(&root))));

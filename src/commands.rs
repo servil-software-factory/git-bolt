@@ -70,9 +70,21 @@ pub fn disable(args: &Args) -> Done {
 }
 
 pub fn fetch(args: &Args) -> Done {
-    // No name of a remote or of a ref begins like this one, so it can only be meant for git-bolt.
-    let (ours, rest): (Vec<String>, Vec<String>) = args.operands.iter().cloned().partition(|arg| arg == "--verify-sig");
-    match hooks::fetch(&rest, !ours.is_empty())? {
+    // Strip `--verify-sig` only before `--` so positional arguments after `--` are passed through verbatim.
+    let mut verify_sig = false;
+    let mut rest = Vec::with_capacity(args.operands.len());
+    let mut after_sep = false;
+    for arg in &args.operands {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            rest.push(arg.clone());
+        } else if !after_sep && arg == "--verify-sig" {
+            verify_sig = true;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    match hooks::fetch(&rest, verify_sig)? {
         Fetched::Verified { before_writing } => {
             if !before_writing {
                 say("warning: Git did not run the check before it wrote the refs; what they lead to was verified afterwards");

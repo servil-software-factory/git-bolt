@@ -103,7 +103,7 @@ impl<'r> Verifier<'r> {
     }
 
     fn walk(&mut self, tip: &GitOid, inside: &mut HashSet<GitOid>) -> Result<(), ChainError> {
-        let mut fetched = prefetch_cold_history(self.repo, tip, &mut self.cache, self.allow_shallow);
+        let mut fetched = prefetch_cold_history(self.repo, tip, &mut self.cache, self.allow_shallow)?;
         let mut stack = Held::new(ObjKind::Commit);
         let mut next = Some(*tip);
         loop {

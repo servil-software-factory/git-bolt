@@ -4,16 +4,15 @@
 //! the walk, which also reports the errors. It hashes nothing that the walk would not hash.
 
 use super::cache::{DigestCache, Tree};
+use super::error::{ChainError, ChainErrorKind};
 use super::hash::{file_digest, hash_content};
-use crate::canonical::{DirHasher, MAX_TREE_DEPTH, Target};
+use crate::canonical::{DirHasher, MAX_TREE_DEPTH, Target, TreeOrderValidator};
 use crate::digest::B3Digest;
-use crate::git::{
-    GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind, check_git_tree, parent_at, parse_batch_header, parse_commit, read_bounded_batch_line, tree_entry_at,
-};
+use crate::git::{BatchProc, GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind, parent_at, parse_commit, tree_entry_at};
 use crate::text::say;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::io::{self, BufReader, Read};
+use std::process::ChildStdout;
 
 const LONG_HISTORY: usize = if cfg!(test) { 8 } else { 256 };
 const MAX_WORKERS: usize = 32;
@@ -27,50 +26,29 @@ const REQUESTS: usize = 48;
 /// Git holds an object in memory as a whole. Larger ones are left to a single process.
 const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 /// How much of the commits all processes together keep for the walk, and how much of the links between them.
-const MAX_KEPT_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 /// What all processes together may use to keep the bases of deltas, in MiB.
 const DELTA_BASES_MIB: usize = 2048;
 
 struct Worker {
-    child: Child,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    proc: BatchProc,
     /// It stopped in the middle of an answer, so nothing more can be asked of it.
     broken: bool,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    /// Git gave two answers for one object ID during prefetch; must never be silently swallowed.
+    seen_twice: Option<ChainError>,
 }
 
 impl Worker {
     fn start(repo: &GitRepo, delta_bases_mib: usize) -> Option<Self> {
-        let mut cmd = repo.cmd();
-        cmd.args(["-c", &format!("core.deltaBaseCacheLimit={delta_bases_mib}m"), "cat-file", "--batch-command", "--buffer"]);
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let stdin = BufWriter::new(child.stdin.take()?);
-        let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take()?);
-        Some(Self { child, stdin, stdout, broken: false })
-    }
-
-    fn ask(&mut self, what: &str, oids: &[GitOid]) -> io::Result<()> {
-        for oid in oids {
-            writeln!(self.stdin, "{what} {}", oid.to_hex())?;
-        }
-        self.stdin.write_all(b"flush\n")?;
-        self.stdin.flush()
+        Some(Self { proc: BatchProc::spawn_buffered(repo, delta_bases_mib)?, broken: false, seen_twice: None })
     }
 
     /// The size of the object that the next answer is about, if it is there, of this kind and not large.
-    fn size(&mut self, oid: &GitOid, wanted: ObjKind) -> io::Result<Option<usize>> {
-        let header = read_bounded_batch_line(&mut self.stdout).map_err(|e| io::Error::other(e.message))?;
-        match parse_batch_header(&header, oid, &oid.to_hex()) {
+    fn size(&mut self, oid: &GitOid, wanted: ObjKind) -> Result<Option<usize>, ChainError> {
+        match self.proc.next_header(oid) {
             Ok((kind, size)) => Ok(usize::try_from(size).ok().filter(|&size| kind == wanted && size <= MAX_OBJECT_BYTES)),
             Err(e) if e.kind == StoreErrorKind::Missing => Ok(None),
-            Err(e) => Err(io::Error::other(e.message)),
+            Err(e) => Err(ChainError::from(e)),
         }
     }
 
@@ -78,27 +56,29 @@ impl Worker {
     /// read all of the content.
     fn each(&mut self, oids: &[GitOid], wanted: ObjKind, mut on_object: impl FnMut(GitOid, usize, &mut BufReader<ChildStdout>) -> io::Result<()>) {
         self.broken = true; // Also if `on_object` panics.
-        let mut answers = || -> io::Result<()> {
+        let mut answers = || -> Result<(), ChainError> {
             for batch in oids.chunks(REQUESTS) {
-                self.ask("info", batch)?;
+                self.proc.ask_batch("info", batch).map_err(|e| ChainError::failed(e.to_string()))?;
                 let mut small = Vec::with_capacity(batch.len());
                 for &oid in batch {
                     small.extend(self.size(&oid, wanted)?.map(|_| oid));
                 }
-                self.ask("contents", &small)?;
+                self.proc.ask_batch("contents", &small).map_err(|e| ChainError::failed(e.to_string()))?;
                 for oid in small {
-                    let size = self.size(&oid, wanted)?.ok_or_else(|| io::Error::other("two answers for one object"))?;
-                    on_object(oid, size, &mut self.stdout)?;
-                    let mut end = [0u8; 1];
-                    self.stdout.read_exact(&mut end)?;
-                    if end != *b"\n" {
-                        return Err(io::Error::other("more content than was announced"));
-                    }
+                    let size = self.size(&oid, wanted)?.ok_or_else(|| ChainError::seen_twice(oid, format!("two answers for one object {}", oid.to_hex())))?;
+                    on_object(oid, size, self.proc.stdout_mut()).map_err(|e| ChainError::failed(e.to_string()))?;
+                    self.proc.read_trailing_lf().map_err(ChainError::from)?;
                 }
             }
             Ok(())
         };
-        self.broken = answers().is_err();
+        match answers() {
+            Ok(()) => self.broken = false,
+            Err(e) if e.kind == ChainErrorKind::SeenTwice => {
+                self.seen_twice = Some(e);
+            }
+            Err(_) => {}
+        }
     }
 
     fn read_each(&mut self, oids: &[GitOid], wanted: ObjKind, mut on_object: impl FnMut(GitOid, &[u8])) {
@@ -122,22 +102,34 @@ impl Worker {
 }
 
 /// Gives every process an equal part of the objects, each in a thread of its own, and collects what
-/// comes back. A process that broke down gets nothing more to do.
-fn share<T: Send>(workers: &mut Vec<Worker>, oids: &[GitOid], work: impl Fn(&mut Worker, &[GitOid]) -> T + Sync) -> Vec<T> {
+/// comes back. Panics in worker threads propagate rather than silently falling back; a `SeenTwice`
+/// error from any worker is returned immediately so a transient race can never be hidden.
+fn share<T: Send>(workers: &mut Vec<Worker>, oids: &[GitOid], work: impl Fn(&mut Worker, &[GitOid]) -> T + Sync) -> Result<Vec<T>, ChainError> {
     workers.retain(|worker| !worker.broken);
     let parts = workers.len().min(oids.len().div_ceil(MIN_SHARE));
     if parts == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let work = &work;
-    std::thread::scope(|threads| {
+    let out = std::thread::scope(|threads| {
         let started: Vec<_> = workers
             .iter_mut()
             .zip(oids.chunks(oids.len().div_ceil(parts)))
             .filter_map(|(worker, part)| std::thread::Builder::new().spawn_scoped(threads, move || work(worker, part)).ok())
             .collect();
-        started.into_iter().filter_map(|thread| thread.join().ok()).collect()
-    })
+        let mut results = Vec::with_capacity(started.len());
+        for thread in started {
+            match thread.join() {
+                Ok(val) => results.push(val),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results
+    });
+    if let Some(err) = workers.iter_mut().find_map(|w| w.seen_twice.take()) {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 /// Whether there are many commits between `tip` and the first one that is known, or where the
@@ -224,12 +216,14 @@ fn list(worker: &mut Worker, oids: &[GitOid], fmt: ObjectFormat) -> (Vec<GitOid>
 }
 
 /// Hashes a directory if everything in it is known. Otherwise it returns the directories in it that are not.
+/// Validates tree entry ordering, names, and duplicates in the same single pass.
 fn hash_dir(fmt: ObjectFormat, raw: &[u8], cache: &DigestCache) -> Option<Result<Tree, BTreeSet<GitOid>>> {
-    check_git_tree(raw, fmt).ok()?;
+    let mut order = TreeOrderValidator::with_capacity(raw.len() / (fmt.oid_len() + 16));
     let mut dir = DirHasher::default();
     let mut to_come = BTreeSet::new();
     let (mut at, mut height, mut submodules) = (0, 1, false);
     while let Some(entry) = tree_entry_at(raw, at, fmt).ok()? {
+        order.push(entry.name, entry.is_dir()).ok()?;
         at = entry.end;
         let target = if entry.is_submodule() {
             submodules = true;
@@ -254,23 +248,32 @@ fn hash_dir(fmt: ObjectFormat, raw: &[u8], cache: &DigestCache) -> Option<Result
     (height <= MAX_TREE_DEPTH).then(|| Ok(Tree { digest: dir.finish(), height, submodules }))
 }
 
+fn single_thread_requested() -> bool {
+    std::env::var_os("GIT_BOLT_SINGLE_THREAD").is_some_and(|v| v == "1" || v == "true")
+}
+
 /// Hashes the files and directories of all commits that the walk from `tip` will come to, if these
 /// are many, into `cache`. Returns the commits themselves, as far as there was room for them.
-pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mut DigestCache, allow_shallow: bool) -> HashMap<GitOid, Vec<u8>> {
+pub(super) fn prefetch_cold_history(
+    repo: &mut GitRepo,
+    tip: &GitOid,
+    cache: &mut DigestCache,
+    allow_shallow: bool,
+) -> Result<HashMap<GitOid, Vec<u8>>, ChainError> {
     let mut fetched = HashMap::new();
     // The workers do not know which objects nobody may read.
     let is_safe = repo.unequal().is_ok_and(|unequal| unequal.is_empty());
-    if !is_safe || crate::hooks::env_flag("GIT_BOLT_SINGLE_THREAD") || !starts_a_long_history(repo, tip, cache, allow_shallow, &mut fetched) {
-        return fetched;
+    if !is_safe || single_thread_requested() || !starts_a_long_history(repo, tip, cache, allow_shallow, &mut fetched) {
+        return Ok(fetched);
     }
-    let Some(mut oids) = rev_list(repo, tip) else { return fetched };
+    let Some(mut oids) = rev_list(repo, tip) else { return Ok(fetched) };
     oids.retain(|oid| !fetched.contains_key(oid) && !cache.is_settled(oid));
     let total = oids.len() + fetched.len();
     let cores = if cfg!(test) { 4 } else { std::thread::available_parallelism().map_or(4, usize::from) };
     let count = total.div_ceil(MIN_SHARE).min(cores).min(MAX_WORKERS);
     let mut workers: Vec<Worker> = if count < 2 { Vec::new() } else { (0..count).map_while(|_| Worker::start(repo, DELTA_BASES_MIB / count)).collect() };
     if workers.len() < 2 {
-        return fetched;
+        return Ok(fetched);
     }
     if total >= PROGRESS_FROM {
         say(&format!("verifying {total} uncached commits across {} workers...", workers.len()));
@@ -278,7 +281,7 @@ pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mu
     let fmt = repo.object_format;
 
     let max_kept = MAX_KEPT_BYTES / workers.len();
-    let read = share(&mut workers, &oids, |worker, oids| read_commits(worker, oids, fmt, max_kept));
+    let read = share(&mut workers, &oids, |worker, oids| read_commits(worker, oids, fmt, max_kept))?;
     let mut commits: HashMap<GitOid, Commit> = read.into_iter().flatten().collect();
     drop(oids);
     commits.extend(fetched.drain().filter_map(|(oid, raw)| {
@@ -309,7 +312,7 @@ pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mu
     let mut files = Found::default();
     let mut levels = Vec::new();
     while !level.is_empty() && levels.len() < MAX_TREE_DEPTH {
-        let parts = share(&mut workers, &level, |worker, oids| list(worker, oids, fmt));
+        let parts = share(&mut workers, &level, |worker, oids| list(worker, oids, fmt))?;
         levels.push(std::mem::take(&mut level));
         for (subdirs, blobs) in parts {
             for oid in subdirs {
@@ -327,12 +330,18 @@ pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mu
     drop(dirs);
     let files = files.order;
 
-    for (oid, digest) in share(&mut workers, &files, |worker, oids| worker.hash_files(oids)).into_iter().flatten() {
+    for (oid, digest) in share(&mut workers, &files, |worker, oids| worker.hash_files(oids))?.into_iter().flatten() {
         cache.add_file(oid, digest);
     }
-    // Now the large ones, one at a time. If one is missing, the walk will say so.
+    // Now the large ones, one at a time. `SeenTwice` propagates immediately; missing/malformed
+    // blobs are left to the sequential walk for ref-attributed reporting.
     for oid in &files {
-        if cache.hashed_file(oid).is_none() && file_digest(repo, oid, cache).is_err() {
+        if cache.hashed_file(oid).is_none()
+            && let Err(e) = file_digest(repo, oid, cache)
+        {
+            if e.kind == ChainErrorKind::SeenTwice {
+                return Err(e);
+            }
             break;
         }
     }
@@ -351,7 +360,7 @@ pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mu
             let mut results = Vec::with_capacity(oids.len());
             worker.read_each(oids, ObjKind::Tree, |oid, raw| results.extend(hash_dir(fmt, raw, known).map(|result| (oid, result))));
             results
-        });
+        })?;
         let (mut done, mut blocked) = (Vec::new(), Vec::new());
         for (oid, result) in results.into_iter().flatten() {
             match result {
@@ -384,7 +393,7 @@ pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mu
             }
         }
     }
-    fetched
+    Ok(fetched)
 }
 
 #[cfg(test)]
@@ -429,7 +438,7 @@ mod tests {
             commits.push(test.commit(*tree, &parents, &n.to_string()));
         }
         let mut cache = DigestCache::default();
-        let fetched = prefetch_cold_history(&mut test.repo, commits.last().unwrap(), &mut cache, false);
+        let fetched = prefetch_cold_history(&mut test.repo, commits.last().unwrap(), &mut cache, false).unwrap();
         assert_eq!(fetched.len(), commits.len());
         for (trees, is_right) in [(&right[..], true), (&wrong, false)] {
             for tree in trees {
@@ -441,5 +450,25 @@ mod tests {
             assert_eq!(cache.hashed_file(oid), Some(hash_file(text.as_bytes())));
         }
         assert_eq!([leaf, gone].map(|oid| cache.hashed_file(&oid)), [None, None]);
+    }
+
+    #[test]
+    fn share_propagates_seen_twice_and_worker_panics() {
+        let test = TestRepo::new();
+        let oid = GitOid::Sha1([7; 20]);
+        let oids = [oid; MIN_SHARE];
+        let mut workers = vec![Worker::start(&test.repo, 64).unwrap()];
+        let err = share(&mut workers, &oids, |worker, _| {
+            worker.seen_twice = Some(ChainError::seen_twice(oid, "two answers for one object"));
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, ChainErrorKind::SeenTwice);
+        assert_eq!(err.object, Some(oid));
+
+        let mut workers = vec![Worker::start(&test.repo, 64).unwrap()];
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = share(&mut workers, &oids, |_, _| panic!("worker boom"));
+        }));
+        assert!(panicked.is_err(), "worker panics must propagate rather than silently falling back");
     }
 }

@@ -31,20 +31,20 @@ The full contract — exact digest formats, caller obligations, what `git-bolt` 
 
 This changes nothing in your repositories. [Download the program](https://github.com/servil-software-factory/git-bolt/releases/latest) for Linux, macOS or Windows, or, if you have Rust, run `cargo install git-bolt --locked`. (If you use version 5, read [how to upgrade](ADVANCED.md#from-version-5) first.)
 
-Then check a release of `git-bolt` itself. We announced version 5.1.0 on [X](https://x.com/johnservil/status/2134763774855041398) and on [Bluesky](https://bsky.app/profile/johnservil.bsky.social/post/3n54xwhncfx2s), with the full name of its tag. The digest in that name was computed by the rules of version 5, which differ from today's:
+Then check a release of `git-bolt` itself, using the digest-bound tag published on the [v6.1.0 release](https://github.com/servil-software-factory/git-bolt/releases/tag/v6.1.0%2Bb3-3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh):
 
 ```text
 $ git clone https://github.com/servil-software-factory/git-bolt
 $ cd git-bolt
-$ git bolt check v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40
-commit 009f5d00581a726748447e27a5edd40b3703c170 (v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40)
-  digest:     b3:j78skb6j11jxwvf57tv5z590pk04y29nwhxfbszhggqvf3ze3rah
-  compared:   its name, Bolt-Tree, Bolt-Commit: right, by the rules of git-bolt 5
-  history:    complete; 229 commits, 0 with a complete stamp
+$ git bolt check v6.1.0+b3-3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh
+commit a0e48ca07e2f36365f30993f47318be90508fc1b (v6.1.0+b3-3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh)
+  digest:     b3:3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh
+  compared:   its name, Bolt-Tree, Bolt-Commit: right
+  history:    complete; 243 commits, 0 with a complete stamp
   stamp:      none; in other formats, not checked: blake3-v3
 ```
 
-The `compared` line has the answer: the files and the history match the tag name in the announcement. If anybody had changed a file, or a commit from years ago, you would see an error here. (The `digest` line shows a different digest because it uses today's rules. `Bolt-Tree` and `Bolt-Commit` in the tag message also state digests. [Stamps](#stamp-your-commits) are explained below.)
+The `digest` and `compared` lines match the tag name character-for-character: the files and the full history match the release tag. If anybody had changed a file, or a commit from years ago, you would see an error here. (`Bolt-Tree` and `Bolt-Commit` in the tag message also state digests. [Stamps](#stamp-your-commits) are explained below.)
 
 ## Publish a release
 
@@ -122,7 +122,7 @@ Before you turn it on:
 - **It needs Git 2.54 or later.** With Git 2.36 to 2.53, use `git bolt fetch` in place of `git fetch`. That checks what you fetch, and needs no setup.
 - **It can stop a Git command** if a digest is wrong or something it needs is missing. This happens in partial clones (`git clone --filter`), and in shallow clones (`--depth`) if a fetched tag states a commit digest in its name or its message. The message says what to do next.
 - **It does not change your commits,** and your other hooks still run.
-- **It adds about 5 ms** to a commit or a fetch. The first time it runs in a repository, it reads the whole history. That takes 4 seconds for Git's own repository, with 87,000 commits, and 99 seconds for the Linux kernel, with 1.5 million. It does this again after Git has packed its files anew (`git gc`), which Git does by itself from time to time. On Windows, hooks re-read loose objects on each run until `git gc` packs them. ([How we measured](QUALITY.md#speed))
+- **It adds about 5 ms** to a commit or a fetch. The first time it runs in a repository, it reads the whole history. That takes 4 seconds for Git's own repository, with 87,000 commits, and 99 seconds for the Linux kernel, with 1.5 million. It does this again after Git has packed its files anew (`git gc`), which Git does by itself from time to time. On Windows, hooks re-hash pack and loose object files on each run because `git-bolt` forbids `unsafe` OS FFI for inode/file-ID queries. ([How we measured](QUALITY.md#speed))
 
 ```sh
 git bolt enable

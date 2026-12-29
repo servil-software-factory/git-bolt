@@ -42,16 +42,26 @@ fn run() -> Result<(), BoltError> {
         _ => {
             let result = cli::run(&words).map(|text| write_stdout(&text.unwrap_or_default()));
             // Whatever a command found to be wrong in this repository, a copy of it is kept here.
-            result.map_err(|e| match GitRepo::open(None) {
-                _ if words.iter().any(|word| word == "--read-only") => keep_nothing(e),
-                Ok(mut repo) if !e.objects().is_empty() => keep_objects_of(&mut repo, e),
-                _ => e,
+            // Check `--read-only` only before `--` and avoid spawning `GitRepo::open` when there are no objects to keep.
+            result.map_err(|e| {
+                if e.objects().is_empty() {
+                    return e;
+                }
+                let read_only = words.iter().take_while(|w| *w != "--").any(|word| word == "--read-only");
+                if read_only {
+                    return keep_nothing(e);
+                }
+                match GitRepo::open(None) {
+                    Ok(mut repo) => keep_objects_of(&mut repo, e),
+                    Err(_) => e,
+                }
             })
         }
     }
 }
 
 fn main() -> ExitCode {
+    blake3_servil_core::initialize();
     let Err(e) = run() else { return ExitCode::SUCCESS };
     // Names, paths and what Git says can have any characters in them.
     let report: Vec<String> = e.report().lines().map(sanitize_for_tty).collect();

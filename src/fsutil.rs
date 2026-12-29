@@ -39,19 +39,56 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
 #[cfg(unix)]
 mod unix_open {
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    pub(super) const NOFOLLOW: Option<i32> = Some(0x0100);
+    pub(super) const NOFOLLOW: i32 = 0x0100;
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    pub(super) const NONBLOCK: Option<i32> = Some(0x0004);
+    pub(super) const NONBLOCK: i32 = 0x0004;
 
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "s390x")
     ))]
-    pub(super) const NOFOLLOW: Option<i32> = Some(0o0040_0000);
+    pub(super) const NOFOLLOW: i32 = 0o0040_0000;
     #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
-    pub(super) const NOFOLLOW: Option<i32> = Some(0o0010_0000);
-    #[cfg(target_os = "linux")]
-    pub(super) const NONBLOCK: Option<i32> = Some(0o0000_4000);
+    pub(super) const NOFOLLOW: i32 = 0o0010_0000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    pub(super) const NONBLOCK: i32 = 0o0000_4000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    pub(super) const NOFOLLOW_ERRNO: i32 = 40; // ELOOP
+
+    #[cfg(any(target_os = "macos", target_os = "openbsd"))]
+    pub(super) const NOFOLLOW_ERRNO: i32 = 62; // ELOOP
+    #[cfg(target_os = "freebsd")]
+    pub(super) const NOFOLLOW_ERRNO: i32 = 31; // EMLINK
+    #[cfg(target_os = "netbsd")]
+    pub(super) const NOFOLLOW_ERRNO: i32 = 79; // EFTYPE
 
     #[cfg(not(any(
         target_os = "macos",
@@ -74,21 +111,11 @@ mod unix_open {
             )
         )
     )))]
-    pub(super) const NOFOLLOW: Option<i32> = None;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
-    pub(super) const NONBLOCK: Option<i32> = None;
-
-    #[cfg(target_os = "linux")]
-    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(40); // ELOOP
-    #[cfg(any(target_os = "macos", target_os = "openbsd"))]
-    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(62); // ELOOP
-    #[cfg(target_os = "freebsd")]
-    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(31); // EMLINK
-    #[cfg(target_os = "netbsd")]
-    pub(super) const NOFOLLOW_ERRNO: Option<i32> = Some(79); // EFTYPE
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "openbsd", target_os = "freebsd", target_os = "netbsd")))]
-    pub(super) const NOFOLLOW_ERRNO: Option<i32> = None;
+    compile_error!("unsupported Unix target: git-bolt requires known O_NOFOLLOW, O_NONBLOCK, and ELOOP values");
 }
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("unsupported target platform: git-bolt supports Unix and Windows only");
 
 /// Opens a regular file without following symlinks or blocking on a FIFO, then verifies the opened
 /// descriptor refers to a regular file (and on Windows, not a reparse point).
@@ -97,14 +124,8 @@ fn open_regular_with(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
-        if let (Some(nofollow), Some(nonblock)) = (unix_open::NOFOLLOW, unix_open::NONBLOCK) {
-            opts.custom_flags(nofollow | nonblock);
-        } else if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.is_file()
-        {
-            return Err(not_regular());
-        }
-        opts.open(path).map_err(|e| if unix_open::NOFOLLOW_ERRNO.is_some_and(|code| e.raw_os_error() == Some(code)) { not_regular() } else { e })?
+        opts.custom_flags(unix_open::NOFOLLOW | unix_open::NONBLOCK);
+        opts.open(path).map_err(|e| if e.raw_os_error() == Some(unix_open::NOFOLLOW_ERRNO) { not_regular() } else { e })?
     };
     #[cfg(windows)]
     let file = {
@@ -119,15 +140,6 @@ fn open_regular_with(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
             return Err(not_regular());
         }
         file
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.is_file()
-        {
-            return Err(not_regular());
-        }
-        opts.open(path)?
     };
     if !file.metadata()?.is_file() {
         return Err(not_regular());
@@ -383,11 +395,14 @@ pub(crate) fn lock_beside(path: &Path, like: &Path) -> Result<File, BoltError> {
     const TRIES: usize = if cfg!(test) { 4 } else { 200 };
     let lock = path.with_file_name(format!(".{}.lock", path.file_name().unwrap_or_default().display()));
     let failed = |e: io::Error| BoltError::own_files(format!("lock {}: {e}", lock.display()));
-    let is_new = fs::symlink_metadata(&lock).is_err();
-    let file = open_regular_write_io(&lock).map_err(failed)?;
-    if is_new {
-        share_file_like(&file, like);
-    }
+    let file = match open_regular_with(&lock, OpenOptions::new().read(true).write(true).create_new(true)) {
+        Ok(file) => {
+            share_file_like(&file, like);
+            file
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => open_regular_write_io(&lock).map_err(failed)?,
+        Err(e) => return Err(failed(e)),
+    };
     for _ in 0..TRIES {
         match file.try_lock() {
             Ok(()) => return Ok(file),
