@@ -234,7 +234,10 @@ fn unique() -> String {
 }
 
 /// A directory for temporary files, which only this user can enter. It is deleted in the end.
-pub(crate) struct TempDir(PathBuf);
+pub(crate) struct TempDir {
+    path: PathBuf,
+    keep: bool,
+}
 
 impl TempDir {
     pub(crate) fn create(what_for: &str) -> Result<Self, String> {
@@ -242,22 +245,31 @@ impl TempDir {
     }
 
     pub(crate) fn create_in(parent: &Path, what_for: &str) -> Result<Self, String> {
-        let dir = parent.join(format!("git-bolt-{what_for}-{}", unique()));
+        let path = parent.join(format!("git-bolt-{what_for}-{}", unique()));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(false).create(&dir).map_err(|e| format!("create directory {}: {e}", dir.display()))?;
-        Ok(Self(dir))
+        builder.recursive(false).create(&path).map_err(|e| format!("create directory {}: {e}", path.display()))?;
+        Ok(Self { path, keep: false })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    /// Leaves this directory on disk when dropped (used when rolling back failed and its contents
+    /// are still needed for recovery).
+    pub(crate) fn keep(&mut self) -> &Path {
+        self.keep = true;
+        &self.path
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 

@@ -612,3 +612,142 @@ fn fetch_cli_commit_graph_and_maintenance_flags_do_not_break_quarantine() {
         pair.down.try_git(&["fsck", "--strict"]).ok();
     }
 }
+
+/// Issue #269: refusing `--deepen`, `--unshallow`, or `--depth` restores `<common_dir>/shallow`
+/// (and rolls back any earlier-transaction refs if shallow changed), keeping `git log` and
+/// `git fsck --strict` clean and leaving zero rejected objects in `.git/objects`.
+#[test]
+fn refused_shallow_fetch_restores_shallow_file_and_keeps_clone_intact() {
+    let sandbox = Sandbox::new();
+    let git = git_program();
+    fs::create_dir_all(sandbox.root.join("tmp")).unwrap();
+
+    let src = sandbox.repo("shallow-src");
+    let c_a = src.commit("f", "A\n");
+    let c_b = src.commit("f", "B\n");
+    let c_c = src.commit("f", "C\n");
+    let c_d = src.commit("f", "D\n");
+    let good_digest = src.digest(&c_d).text();
+    let good_tag = format!("v1.0+b3-{good_digest}");
+    let bad_tag = format!("v1.0+b3-{}", wrong_digest().strip_prefix("b3:").unwrap());
+
+    let make_shallow_clone = |name: &str, remote: &Repo<'_>| -> Repo<'_> {
+        let dir = sandbox.root.join(name);
+        let url = format!("file://{}", remote.dir.display());
+        sandbox.git(&sandbox.root, &["clone", "-q", "--depth=1", "--no-tags", &url, dir.to_str().unwrap()]).ok();
+        Repo { sandbox: &sandbox, dir }
+    };
+
+    let assert_shallow_intact = |down: &Repo<'_>, shallow_path: &Path, label: &str| {
+        assert_eq!(fs::read_to_string(shallow_path).unwrap().trim(), c_d, "{label}: .git/shallow mutated");
+        assert_eq!(down.try_git(&["log", "--oneline"]).code, Some(0), "{label}: git log broken");
+        down.try_git(&["fsck", "--strict"]).ok();
+        assert_object_absent(down, &c_c, &format!("{label}: parent C leaked"));
+        assert_object_absent(down, &c_b, &format!("{label}: ancestor B leaked"));
+        assert_object_absent(down, &c_a, &format!("{label}: ancestor A leaked"));
+        assert_no_quarantine_dirs(down, label);
+    };
+
+    // Case 1: correct +b3- tag on tip with `--deepen=1` -> exit 1 (still shallow), clone stays intact.
+    let remote_good = sandbox.clone_of("shallow-src", "shallow-remote-good");
+    remote_good.git(&["tag", &good_tag, &c_d]);
+    let down1 = make_shallow_clone("shallow-case1", &remote_good);
+    let pair1 = Pair { git: git.clone(), up: remote_good, down: down1 };
+    pair1.bolt(&["fetch", "--deepen=1", "--tags", "origin"]).fails(1);
+    assert_shallow_intact(&pair1.down, &pair1.down.join(".git/shallow"), "case1 correct tag --deepen=1");
+    // Positive follow-up: full `--unshallow` succeeds immediately on the intact clone.
+    pair1.bolt(&["fetch", "--unshallow", "--tags", "origin"]).ok();
+    assert!(!pair1.down.join(".git/shallow").exists(), "valid --unshallow must remove .git/shallow");
+    assert_eq!(pair1.down.git(&["rev-list", "--count", "HEAD"]), "4");
+    pair1.down.try_git(&["fsck", "--strict"]).ok();
+
+    // Cases 2–5: wrong digest tag on remote (`--deepen=1` -> 1, `--unshallow` -> 2),
+    // both when the tag is new and when the tag is already in the clone.
+    let remote_bad = sandbox.clone_of("shallow-src", "shallow-remote-bad");
+    remote_bad.git(&["tag", &bad_tag, &c_d]);
+    for (name, pre_tag, args, expected_code) in [
+        ("shallow-case2", false, &["fetch", "--deepen=1", "--tags", "origin"][..], 1),
+        ("shallow-case3", false, &["fetch", "--unshallow", "--tags", "origin"][..], 2),
+        ("shallow-case4", true, &["fetch", "--deepen=1", "--tags", "origin"][..], 1),
+        ("shallow-case5", true, &["fetch", "--unshallow", "--tags", "origin"][..], 2),
+    ] {
+        let down = make_shallow_clone(name, &remote_bad);
+        if pre_tag {
+            down.git(&["tag", &bad_tag, &c_d]);
+        }
+        let pair = Pair { git: git.clone(), up: sandbox.at("shallow-remote-bad"), down };
+        pair.bolt(args).fails(expected_code);
+        assert_shallow_intact(&pair.down, &pair.down.join(".git/shallow"), name);
+    }
+
+    // Case 6: linked worktree of a shallow clone (`git_dir != common_dir`, `shallow` lives in `common_dir`).
+    let wt_base = make_shallow_clone("shallow-wt-base", &remote_bad);
+    let wt_dir = sandbox.root.join("shallow-wt-linked");
+    sandbox.git(&wt_base.dir, &["worktree", "add", "-q", "-b", "wt", wt_dir.to_str().unwrap()]).ok();
+    let wt_pair = Pair { git: git.clone(), up: sandbox.at("shallow-remote-bad"), down: Repo { sandbox: &sandbox, dir: wt_dir } };
+    wt_pair.bolt(&["fetch", "--unshallow", "--tags", "origin"]).fails(2);
+    assert_shallow_intact(&wt_pair.down, &wt_base.join(".git/shallow"), "case6 linked worktree --unshallow");
+
+    // Case 7: non-shallow clone refusing `--depth=1` removes the newly created `.git/shallow`.
+    let non_shallow_up = sandbox.repo("non-shallow-up");
+    non_shallow_up.commit("f", "base\n");
+    let non_shallow_down = sandbox.clone_of("non-shallow-up", "non-shallow-down");
+    non_shallow_up.commit("f", "mid\n");
+    let bad_tip = non_shallow_up.commit("f", "tip\n");
+    non_shallow_up.git(&["tag", &bad_tag, &bad_tip]);
+    let url = format!("file://{}", non_shallow_up.dir.display());
+    non_shallow_down.git(&["remote", "set-url", "origin", &url]);
+    let pair7 = Pair { git: git.clone(), up: non_shallow_up, down: non_shallow_down };
+    assert!(!pair7.down.join(".git/shallow").exists());
+    pair7.bolt(&["fetch", "--depth=1", "--tags", "origin"]).fails(1);
+    assert!(!pair7.down.join(".git/shallow").exists(), "case7 refused --depth=1 left .git/shallow behind");
+    pair7.down.try_git(&["fsck", "--strict"]).ok();
+
+    // Case 8: remote advances `main` AND carries a forged tag while `--deepen=1` / `--unshallow` runs
+    // across every available Git version (single-tx on Git >= 2.51, multi-tx on older Git < 2.51):
+    // both `origin/main` and `.git/shallow` stay at their pre-fetch state, with zero leaked objects.
+    for (n, each_git) in gits().iter().enumerate() {
+        for (flag, expected_code) in [("--deepen=1", 1), ("--unshallow", 2)] {
+            let up = sandbox.clone_of("shallow-src", &format!("adv-up-{flag}-{n}"));
+            let down = make_shallow_clone(&format!("adv-down-{flag}-{n}"), &up);
+            let before_origin_main = down.git(&["rev-parse", "refs/remotes/origin/main"]);
+            let before_shallow = fs::read_to_string(down.join(".git/shallow")).unwrap();
+            assert_eq!(before_shallow.trim(), c_d);
+
+            let new_tip = up.commit("f", "E-advanced\n");
+            up.git(&["tag", &bad_tag, &new_tip]);
+            let pair = Pair { git: each_git.clone(), up, down };
+            pair.bolt(&["fetch", "--tags", flag, "origin"]).fails(expected_code);
+            assert_eq!(fs::read_to_string(pair.down.join(".git/shallow")).unwrap(), before_shallow, "adv {flag} ({n}): .git/shallow mutated");
+            assert_eq!(pair.at("origin/main"), Some(before_origin_main), "adv {flag} ({n}): origin/main not rolled back");
+            assert_object_absent(&pair.down, &new_tip, &format!("adv {flag} ({n}): new_tip leaked"));
+            assert_object_absent(&pair.down, &c_c, &format!("adv {flag} ({n}): parent C leaked"));
+            assert_eq!(pair.down.try_git(&["log", "--oneline"]).code, Some(0), "adv {flag} ({n}): git log broken");
+            pair.down.try_git(&["fsck", "--strict"]).ok();
+            assert_no_quarantine_dirs(&pair.down, &format!("adv {flag} ({n})"));
+        }
+    }
+
+    // Case 9: `-n` means `--no-tags`, NOT `--dry-run`, so `git bolt fetch -n --refmap= origin main`
+    // must still verify `FETCH_HEAD` and remove it on refusal, while `--dry-run` and `-n --no-write-fetch-head`
+    // preserve an existing `FETCH_HEAD`.
+    let up_n = sandbox.repo("dash-n-up");
+    up_n.commit("f", "one\n");
+    let down_n = sandbox.clone_of("dash-n-up", "dash-n-down");
+    let bad_n = up_n.commit("f", "two-bad\n");
+    down_n.record(ObjKind::Commit, &bad_n, [8; 32]);
+    let pair_n = Pair { git: git.clone(), up: up_n, down: down_n };
+    let fh = pair_n.fetch_head();
+    pair_n.bolt(&["fetch", "-n", "--refmap=", "origin", "main"]).fails(2);
+    assert!(!fh.exists(), "refused `fetch -n` must remove newly written FETCH_HEAD");
+    assert_object_absent(&pair_n.down, &bad_n, "refused `fetch -n` must not leak objects");
+    fs::write(&fh, "prior-fetch-head\n").unwrap();
+    pair_n.bolt(&["fetch", "--dry-run", "origin", "main"]).ok();
+    assert_eq!(fs::read_to_string(&fh).unwrap(), "prior-fetch-head\n", "--dry-run must preserve FETCH_HEAD");
+    pair_n.bolt(&["fetch", "-n", "--no-write-fetch-head", "origin", "main"]).fails(2);
+    assert_eq!(fs::read_to_string(&fh).unwrap(), "prior-fetch-head\n", "-n --no-write-fetch-head must preserve FETCH_HEAD");
+    // Early Git failure before modifying FETCH_HEAD preserves an untouched prior FETCH_HEAD even if
+    // its contents would not parse as a current fetch result.
+    pair_n.bolt(&["fetch", "--no-such-flag"]).fails(1);
+    assert_eq!(fs::read_to_string(&fh).unwrap(), "prior-fetch-head\n", "early git fetch failure must preserve untouched FETCH_HEAD");
+}
