@@ -165,7 +165,7 @@ const HOOKS_IGNORED: Finding = finding(
 const SHALLOW: Finding = finding(
     "repository.shallow",
     Warn,
-    "A part of the history is missing in this shallow clone, so it cannot be verified",
+    "A part of the history is missing in this shallow clone, so commit digests cannot be verified (files and tree digests still can)",
     Some("Run `git fetch --unshallow`"),
 );
 const PARTIAL_CLONE: Finding = finding(
@@ -246,9 +246,9 @@ pub fn doctor_report() -> DoctorReport {
         report.add(&OTHER_GIT, format_args!("{}, {}", other.display(), git_version(other)));
     }
     examine_hooks(&mut report, &git, is_new);
-    examine_settings(&mut report, &git);
+    let ignore_paths = examine_settings(&mut report, &git);
     match GitRepo::open(None) {
-        Ok(mut repo) => examine_repository(&mut report, &mut repo),
+        Ok(mut repo) => examine_repository(&mut report, &mut repo, ignore_paths.as_ref()),
         Err(why) => report.add(&NO_REPOSITORY, why),
     }
     report
@@ -289,7 +289,7 @@ fn scopes(hooks: &[super::setup::Hook]) -> String {
     format!("{} configuration", scopes.into_iter().collect::<Vec<_>>().join(" and "))
 }
 
-fn examine_settings(report: &mut DoctorReport, git: &Path) {
+fn examine_settings(report: &mut DoctorReport, git: &Path) -> Option<ignore::IgnorePaths> {
     let read = |options: &[&str], key| read_setting(scrubbed_git_cmd(git, None), options, key);
     match read(&[], "bolt.missing").and_then(MissingPolicy::from_setting) {
         Ok(value) => report.add(&MISSING_VALID, value.as_str()),
@@ -299,27 +299,33 @@ fn examine_settings(report: &mut DoctorReport, git: &Path) {
         Ok(value) => report.add(&RESIGN_VALID, value.as_deref().unwrap_or("true")),
         Err(e) => report.add(&RESIGN_INVALID, e),
     }
-    match ignore::load(git, None) {
+    let loaded = match ignore::load(git, None) {
         Ok(paths) => {
-            for (what, entries) in [(&IGNORE_PATHS, paths.active), (&IGNORE_PATHS_INVALID, paths.invalid), (&IGNORE_PATHS_LOCAL, paths.of_repositories)] {
+            let active: Vec<String> = paths.active.iter().map(|(e, _)| e.clone()).collect();
+            for (what, entries) in [(&IGNORE_PATHS, &active), (&IGNORE_PATHS_INVALID, &paths.invalid), (&IGNORE_PATHS_LOCAL, &paths.of_repositories)] {
                 if !entries.is_empty() {
                     report.add(what, entries.join(", "));
                 }
             }
+            Some(paths)
         }
-        Err(e) => report.add(&IGNORE_PATHS_UNREADABLE, e),
-    }
+        Err(e) => {
+            report.add(&IGNORE_PATHS_UNREADABLE, e);
+            None
+        }
+    };
     if let Some(old) = v5::default_path().filter(|path| v5::exists_at(path)) {
         report.add(&NOTEBOOK_V5, old.display());
     }
+    loaded
 }
 
-fn examine_repository(report: &mut DoctorReport, repo: &mut GitRepo) {
+fn examine_repository(report: &mut DoctorReport, repo: &mut GitRepo, ignore_paths: Option<&ignore::IgnorePaths>) {
     report.add(&REPOSITORY, repo.object_format.as_str());
-    match ignore::entry_for(repo) {
-        Ok(Some(entry)) => report.add(&HOOKS_IGNORED, entry),
-        Ok(None) => {}
-        Err(e) => report.add(&IGNORE_PATHS_UNREADABLE, e),
+    if let Some(paths) = ignore_paths
+        && let Some(entry) = ignore::matching(&repo.common_dir, &paths.active)
+    {
+        report.add(&HOOKS_IGNORED, entry);
     }
     if repo.has_shallow_grafts() {
         report.add(&SHALLOW, "");

@@ -516,21 +516,14 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
     if let Err(e) = verify_fetched(&mut repo, &updates, verify_sig) {
         if !before_writing && !changed.is_empty() {
             repo.set_quarantine(None);
-            // Git ignored the hook and already updated refs; keep the repository readable while reporting the failure.
-            let mig = migrate_quarantine(quarantine.path(), &real_objects);
+            // Git ignored the hook and already updated refs; never import rejected objects into
+            // `.git/objects`. Keep the quarantine directory isolated for manual recovery.
+            shallow.commit();
+            let kept = quarantine.keep();
             let forgot = forget(&repo);
-            let mut out = match mig {
-                Ok(()) => {
-                    shallow.commit();
-                    e.with_note(already_written(&changed))
-                }
-                Err(mig_err) => {
-                    shallow.commit();
-                    let kept = quarantine.keep();
-                    e.with_note(already_written(&changed))
-                        .with_note(format!("could not move fetched objects out of {}; kept quarantine directory: {mig_err}", kept.display()))
-                }
-            };
+            let mut out = e
+                .with_note(already_written(&changed))
+                .with_note(format!("rejected objects were not imported into .git/objects; kept fetch quarantine at {} for recovery", kept.display()));
             if let Err(fe) = forgot {
                 out = out.with_note(fe);
             }

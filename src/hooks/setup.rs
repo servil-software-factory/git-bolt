@@ -132,12 +132,29 @@ pub(super) fn configured(git: &Path) -> Result<Vec<Hook>, String> {
         hooks.retain(|hook| hook.event != event);
         hooks.push(Hook { event, scope: pair[0].to_owned(), program: program_of(command, event), runs: false, off_here: false });
     }
+    if hooks.is_empty() {
+        return Ok(hooks);
+    }
+    // Read all `hook.bolt-*.enabled` settings in one Git call; Git emits entries in precedence
+    // order, so overwriting per event preserves last-setting-wins semantics.
+    let enabled_out = run(&["config", "--null", "--show-scope", "--type=bool", "--get-regexp", r"^hook\.bolt-.*\.enabled$"])?;
+    let mut off_here_by_event: std::collections::HashMap<&'static str, bool> = std::collections::HashMap::new();
+    if enabled_out.status.success() {
+        let enabled_text = String::from_utf8_lossy(&enabled_out.stdout);
+        let enabled_fields: Vec<&str> = enabled_text.split_terminator('\0').collect();
+        for pair in enabled_fields.chunks_exact(2) {
+            let scope = pair[0];
+            let (key, val) = pair[1].split_once('\n').unwrap_or((pair[1], ""));
+            if let Some(event) = EVENTS.into_iter().find(|event| key == format!("hook.bolt-{event}.enabled")) {
+                off_here_by_event.insert(event, matches!((scope, val), ("local" | "worktree", "false")));
+            }
+        }
+    }
     for hook in &mut hooks {
         // Git puts a word in front of the name of a hook that it does not run.
         let name = format!("bolt-{}", hook.event);
         hook.runs = String::from_utf8_lossy(&run(&["hook", "list", hook.event])?.stdout).lines().any(|line| line == name);
-        let setting = run(&["config", "--show-scope", "--type=bool", "--get", &format!("hook.{name}.enabled")])?;
-        hook.off_here = matches!(String::from_utf8_lossy(&setting.stdout).trim_end(), "local\tfalse" | "worktree\tfalse");
+        hook.off_here = off_here_by_event.get(hook.event).copied().unwrap_or(false);
     }
     Ok(hooks)
 }
@@ -210,10 +227,14 @@ fn configure(global: bool, events: &[&str]) -> Result<HookState, String> {
     let mut hooks = configured(&git)?;
     if !global {
         // Only these run in this repository, whatever is configured for all.
+        let mut disabled_any = false;
         for hook in hooks.iter().filter(|hook| !events.contains(&hook.event)) {
             set(&git, global, &[&format!("hook.bolt-{}.enabled", hook.event), "false"], 0)?;
+            disabled_any = true;
         }
-        hooks = configured(&git)?;
+        if disabled_any {
+            hooks = configured(&git)?;
+        }
     }
     Ok(HookState::of(&hooks))
 }

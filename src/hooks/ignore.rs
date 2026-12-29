@@ -3,7 +3,7 @@
 //! turn off its own hooks.
 
 use crate::fsutil::home_dir;
-use crate::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
+use crate::git::{GitRepo, scrubbed_git_cmd};
 use crate::text::stderr_line;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 /// The entries of the setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct IgnorePaths {
-    pub(super) active: Vec<String>,
+    /// `(raw_entry, resolved_dir)` pairs validated once during [`parse`].
+    pub(super) active: Vec<(String, PathBuf)>,
     pub(super) invalid: Vec<String>,
     /// Those in the configuration of a repository, which do not count.
     pub(super) of_repositories: Vec<String>,
@@ -55,12 +56,13 @@ fn parse(raw: &[u8]) -> IgnorePaths {
     let mut found = IgnorePaths::default();
     for pair in String::from_utf8_lossy(raw).split_terminator('\0').collect::<Vec<_>>().chunks_exact(2) {
         let entry = pair[1].trim();
-        let entries = match pair[0] {
-            "global" | "system" if named_dir(entry).is_some() => &mut found.active,
-            "global" | "system" => &mut found.invalid,
-            _ => &mut found.of_repositories,
-        };
-        entries.push(entry.to_owned());
+        match pair[0] {
+            "global" | "system" => match named_dir(entry) {
+                Some(dir) => found.active.push((entry.to_owned(), dir)),
+                None => found.invalid.push(entry.to_owned()),
+            },
+            _ => found.of_repositories.push(entry.to_owned()),
+        }
     }
     found
 }
@@ -78,16 +80,15 @@ pub(super) fn load(real_git: &Path, git_dir: Option<&Path>) -> Result<IgnorePath
 }
 
 /// The first of the entries that a Git directory is under.
-fn matching(git_dir: &Path, entries: &[String]) -> Option<String> {
+pub(super) fn matching(git_dir: &Path, entries: &[(String, PathBuf)]) -> Option<String> {
     let git_dir = fs::canonicalize(git_dir).ok()?;
-    entries.iter().find(|entry| named_dir(entry).is_some_and(|dir| git_dir.starts_with(dir))).cloned()
+    entries.iter().find(|(_, dir)| git_dir.starts_with(dir)).map(|(entry, _)| entry.clone())
 }
 
 /// The entry that a repository is under, if any. This is about where its objects and refs are, and not
 /// about where the files are checked out.
 pub(super) fn entry_for(repo: &GitRepo) -> Result<Option<String>, String> {
-    let real_git = resolve_real_git()?;
-    let cfg = load(&real_git, Some(&repo.git_dir))?;
+    let cfg = load(&repo.real_git, Some(&repo.git_dir))?;
     // A linked worktree writes its commits and branches into the repository that it belongs to.
     Ok(matching(&repo.common_dir, &cfg.active))
 }
@@ -103,7 +104,8 @@ mod tests {
             if cfg!(windows) { (r"C:\Temp", r"C:\Scratch", r"C:\Users\x", r"C:\") } else { ("/srv/scratch", "/dev/shm", "/home/x", "/") };
         let raw = format!("global\0{one}\0system\0 {two} \0local\0{three}\0global\0relative/dir\0global\0\0global\0{root}\0global\0~//\0");
         let found = parse(raw.as_bytes());
-        assert_eq!(found.active, [one, two]);
+        let active_names: Vec<&str> = found.active.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(active_names, [one, two]);
         assert_eq!(found.of_repositories, [three]);
         assert_eq!(found.invalid, ["relative/dir", "", root, "~//"]);
     }
@@ -138,8 +140,9 @@ mod tests {
         for path in [&inside, &beside, &outside] {
             fs::create_dir_all(path).unwrap();
         }
-        let entries = [format!("{}/", dir.path().join("scratch").display())];
-        assert_eq!(matching(&inside, &entries).as_ref(), Some(&entries[0]));
+        let raw_entry = format!("{}/", dir.path().join("scratch").display());
+        let entries = parse(format!("global\0{raw_entry}\0").as_bytes()).active;
+        assert_eq!(matching(&inside, &entries).as_ref(), Some(&raw_entry));
         assert_eq!([&beside, &outside].map(|path| matching(path, &entries)), [None, None]);
         #[cfg(unix)]
         {
@@ -151,7 +154,8 @@ mod tests {
             let link = dir.path().join("link");
             symlink(dir.path().join("three"), &link).unwrap();
             if fs::symlink_metadata(&link).unwrap().uid() != 0 {
-                assert_eq!(matching(&outside, &[link.to_str().unwrap().to_owned()]), None);
+                let link_entries = parse(format!("global\0{}\0", link.to_str().unwrap()).as_bytes()).active;
+                assert_eq!(matching(&outside, &link_entries), None);
             }
         }
     }

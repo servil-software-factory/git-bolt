@@ -218,10 +218,12 @@ fn a_git_that_does_not_run_the_hook_is_noticed() {
     let said = pair.bolt(&["fetch"]);
     assert!(!said.err.contains("warning"), "nothing was written: {}", said.err);
     said.ok();
-    pair.up.commit("file", "three");
+    let bad_three = pair.up.commit("file", "three");
     pair.tag("v-forged", &wrong_digest());
     assert_has(&pair.bolt(&["fetch"]).fails(2), &[STATED, "These refs have changed: refs/remotes/origin/HEAD, refs/remotes/origin/main, refs/tags/v-forged"]);
     assert!(!pair.fetch_head().exists());
+    // Even when Git bypassed the hook before writing refs, rejected objects must NEVER be imported into `.git/objects`.
+    assert_object_absent(&pair.down, &bad_three, "hook-bypassed rejected commit must never enter .git/objects");
 }
 
 /// `bolt.missing` is about what comes from elsewhere, and with `git bolt fetch` that is all of it,
