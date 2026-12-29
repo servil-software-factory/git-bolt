@@ -186,12 +186,15 @@ fn check_layer(path: &Path, format: ObjectFormat, by_name: &HashMap<OsString, &P
         let oid = GitOid::from_bytes(oid_bytes, format).expect("width matches format");
         let pack_id = u32::from_be_bytes(ooff[i * 8..i * 8 + 4].try_into().unwrap()) as usize;
         let off32 = u32::from_be_bytes(ooff[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-        let offset = if off32 & 0x8000_0000 != 0 {
-            let loff = loff.ok_or_else(|| bad("64-bit offset without LOFF chunk"))?;
+        let offset = if off32 & 0x8000_0000 != 0
+            && let Some(loff) = loff
+        {
             let at = ((off32 & 0x7fff_ffff) as usize).checked_mul(8).ok_or_else(|| bad("LOFF index overflow"))?;
             let end = at.checked_add(8).ok_or_else(|| bad("LOFF index overflow"))?;
             u64::from_be_bytes(loff.get(at..end).ok_or_else(|| bad("LOFF index out of bounds"))?.try_into().unwrap())
         } else {
+            // Without a LOFF chunk, OOFF holds raw 32-bit offsets as in IDX v1, including those
+            // at or above 2 GiB (which have the high bit set).
             u64::from(off32)
         };
         let pack_name = layer_packs.get(pack_id).ok_or_else(|| bad("pack ID out of range"))?;
@@ -264,6 +267,81 @@ mod tests {
         }
         out.extend_from_slice(&vec![0u8; format.oid_len()]); // trailing checksum
         out
+    }
+
+    #[test]
+    fn midx_offsets_above_2gib_without_loff_chunk() {
+        let dir = unique_temp_dir("high-offset");
+        let format = ObjectFormat::Sha1;
+        let width = format.oid_len();
+        let oid = GitOid::from_bytes(&[0x11; 20], format).unwrap();
+        let offset = 0xab9e_2c25u32; // >= 2 GiB, so the high bit is set in OOFF
+        let pack_name = "pack-high.idx";
+        let idx_path = dir.join(pack_name);
+        let checksum = [0x55u8; 20];
+        fs::write(dir.join("pack-high.pack"), checksum).unwrap();
+        // v2 .idx with one object stored through the 64-bit offset table.
+        let mut idx = b"\xfftOc\0\0\0\x02".to_vec();
+        for first in 0..=255u8 {
+            idx.extend_from_slice(&u32::from(first >= 0x11).to_be_bytes());
+        }
+        idx.extend_from_slice(oid.as_bytes());
+        idx.extend_from_slice(&[0; 4]);
+        idx.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+        idx.extend_from_slice(&u64::from(offset).to_be_bytes());
+        idx.extend_from_slice(&checksum);
+        idx.extend_from_slice(&checksum);
+        fs::write(&idx_path, &idx).unwrap();
+        let pack_idx = PackIndex::read(&idx_path, format).unwrap();
+
+        let build_midx = |loff: Option<u64>, ooff: u32| {
+            let mut pnam = [pack_name.as_bytes(), &[0]].concat();
+            while !pnam.len().is_multiple_of(4) {
+                pnam.push(0);
+            }
+            let mut oidf = Vec::with_capacity(1024);
+            for first in 0..=255u8 {
+                oidf.extend_from_slice(&u32::from(first >= 0x11).to_be_bytes());
+            }
+            let mut ooff_chunk = 0u32.to_be_bytes().to_vec();
+            ooff_chunk.extend_from_slice(&ooff.to_be_bytes());
+            let mut chunks: Vec<([u8; 4], Vec<u8>)> = vec![(*b"PNAM", pnam), (*b"OIDF", oidf), (*b"OIDL", oid.as_bytes().to_vec()), (*b"OOFF", ooff_chunk)];
+            if let Some(large) = loff {
+                chunks.push((*b"LOFF", large.to_be_bytes().to_vec()));
+            }
+            let mut out = b"MIDX".to_vec();
+            out.push(1); // version
+            out.push(1); // SHA-1
+            out.push(chunks.len() as u8);
+            out.push(0); // base layers
+            out.extend_from_slice(&1u32.to_be_bytes());
+            let mut at = 12 + (chunks.len() + 1) * 12;
+            for (id, data) in &chunks {
+                out.extend_from_slice(id);
+                out.extend_from_slice(&(at as u64).to_be_bytes());
+                at += data.len();
+            }
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(at as u64).to_be_bytes());
+            for (_, data) in &chunks {
+                out.extend_from_slice(data);
+            }
+            out.extend_from_slice(&vec![0; width]);
+            out
+        };
+
+        let packs = [(idx_path, &pack_idx)];
+        // No LOFF chunk: offsets are raw 32-bit values, including ones with the high bit set.
+        fs::write(dir.join("multi-pack-index"), build_midx(None, offset)).unwrap();
+        verify_midx(&dir, &packs, format).unwrap();
+        // With LOFF present, a high-bit OOFF value indexes into it instead.
+        fs::write(dir.join("multi-pack-index"), build_midx(Some(u64::from(offset)), 0x8000_0000)).unwrap();
+        verify_midx(&dir, &packs, format).unwrap();
+        // A raw offset that disagrees with the .idx still fails.
+        fs::write(dir.join("multi-pack-index"), build_midx(None, offset - 1)).unwrap();
+        let err = verify_midx(&dir, &packs, format).unwrap_err();
+        assert!(err.contains("disagrees with"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
