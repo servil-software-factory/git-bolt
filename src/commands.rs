@@ -4,7 +4,7 @@ use crate::cli::Args;
 use crate::write_stdout;
 use git_bolt::chain::Stamp;
 use git_bolt::checkout::{CheckoutOptions, SubmoduleState, verify_checkout as run_verify_checkout};
-use git_bolt::digest::{Digest, Format, Scope};
+use git_bolt::digest::{Digest, Format, Scope, VerifyScope};
 use git_bolt::error::BoltError;
 use git_bolt::evidence::{Evidence, keep_objects_of};
 use git_bolt::git::GitRepo;
@@ -195,8 +195,8 @@ fn objects(report: &Report) -> String {
 
 pub fn verify_tag(args: &Args) -> Done {
     args.at_most_one(&["--tree-only", "--strict"])?;
-    let scope = if args.has("--tree-only") { Scope::Tree } else { Scope::Commit };
-    let rules = TagRules { signature: !args.has("--no-verify-sig"), scope, stamp: args.has("--strict") };
+    let scope = if args.has("--tree-only") { VerifyScope::TreeOnly } else { VerifyScope::Commit { require_stamp: args.has("--strict") } };
+    let rules = TagRules { signature: !args.has("--no-verify-sig"), scope };
     let tag = tag::verify_tag_named(&mut open()?, args.operand(0).unwrap_or_default(), rules, !args.has("--no-shallow"))?;
     println!("OK: {tag}");
     Ok(())
@@ -206,13 +206,8 @@ pub fn verify_checkout(args: &Args) -> Done {
     args.at_most_one(&["--tree-only", "--strict"])?;
     let expected: Vec<Digest> = args.values("--expect").map(stated_digest).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--expect: {why}")))?;
     let rev = args.operand(0).unwrap_or("HEAD");
-    let opts = CheckoutOptions {
-        expected: &expected,
-        scope: if args.has("--tree-only") { Scope::Tree } else { Scope::Commit },
-        strict: args.has("--strict"),
-        allow_shallow: !args.has("--no-shallow"),
-        skip_submodules: args.has("--skip-submodules"),
-    };
+    let scope = if args.has("--tree-only") { VerifyScope::TreeOnly } else { VerifyScope::Commit { require_stamp: args.has("--strict") } };
+    let opts = CheckoutOptions { expected: &expected, scope, allow_shallow: !args.has("--no-shallow"), skip_submodules: args.has("--skip-submodules") };
     let mut repo = open()?;
     let report = run_verify_checkout(&mut repo, rev, &opts).map_err(|e| keep_objects_of(&mut repo, e))?;
     for sub in &report.submodules {
@@ -241,18 +236,26 @@ pub fn verify_checkout(args: &Args) -> Done {
     Ok(())
 }
 
-/// The top of the checkout, or the current directory outside a repository.
-fn checkout() -> PathBuf {
-    open().ok().and_then(|repo| repo.work_tree()).unwrap_or_else(|| PathBuf::from("."))
+/// Opens the current repository once (if any), returning its checkout root and evidence handle.
+fn checkout_and_evidence() -> (PathBuf, Option<Evidence>) {
+    match open() {
+        Ok(repo) => {
+            let root = repo.work_tree().unwrap_or_else(|| PathBuf::from("."));
+            let evidence = Evidence::of(&repo);
+            (root, Some(evidence))
+        }
+        Err(_) => (PathBuf::from("."), None),
+    }
 }
 
 pub fn verify_pins(args: &Args) -> Done {
-    let files = PinFiles::read(checkout(), Some(args))?;
+    let (root, evidence) = checkout_and_evidence();
+    let files = PinFiles::read(root, Some(args))?;
     let has_lockfile = files.lockfile.is_some();
     if args.has("--lockfile") && !has_lockfile {
         return Err(BoltError::policy(format!("there is no lockfile {}", files.lockfile_path.display())));
     }
-    let report = files.verify(open().ok().map(|repo| Evidence::of(&repo)).as_ref())?;
+    let report = files.verify(evidence.as_ref())?;
     if report.files == 0 && !has_lockfile {
         return Err(BoltError::policy(format!("there are no workflows here, and no {LOCKFILE_PATH}")));
     }
@@ -262,11 +265,11 @@ pub fn verify_pins(args: &Args) -> Done {
 }
 
 pub fn lock(args: &Args) -> Done {
-    let PinFiles { checkout, policy, lockfile, lockfile_is_current, lockfile_path, remotes } = PinFiles::read(checkout(), Some(args))?;
+    let (root, evidence) = checkout_and_evidence();
+    let PinFiles { checkout, policy, lockfile, lockfile_is_current, lockfile_path, remotes } = PinFiles::read(root, Some(args))?;
     let extra: Vec<_> = args.values("--pin").map(pins::parse_pin_spec).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--pin: {why}")))?;
     let is_legacy_header = lockfile.is_some() && !lockfile_is_current;
     let (is_new, old, policy) = (lockfile.is_none(), lockfile.unwrap_or_default(), policy.unwrap_or_default());
-    let evidence = open().ok().map(|repo| Evidence::of(&repo));
     let options = pins::LockOptions { whole_history: args.has("--full-history"), prune: args.has("--prune"), extra };
     let rows = pins::lock_pins(&checkout, &policy, &old, &options, &remotes, evidence.as_ref())?;
     let written = rows.iter().filter(|(key, row)| old.get(*key) != Some(*row)).count();
@@ -274,6 +277,9 @@ pub fn lock(args: &Args) -> Done {
     let (path, is_same) = (lockfile_path.display(), written + removed == 0 && !is_new && !is_legacy_header);
     if args.has("--check") {
         if !is_same {
+            if written == 0 && removed == 0 && is_legacy_header {
+                return Err(BoltError::policy(format!("{path} uses a legacy lockfile header; run `git bolt lock` to upgrade it")));
+            }
             return Err(BoltError::policy(format!("{path} is out of date (missing or older: {written}, not needed: {removed}); run `git bolt lock`")));
         }
         println!("git-bolt lock --check: OK, {path} has what is pinned: {}", count(rows.len(), "pin"));

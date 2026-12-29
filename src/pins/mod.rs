@@ -323,14 +323,23 @@ pub fn verify_pins(checkout: &Path, policy: &Policy, lockfile: &Lockfile, remote
     );
 
     // Verify any remaining lockfile rows not reached by workflow actions (e.g., Cargo Git deps,
-    // submodules, or unreferenced lockfile entries) without scanning them for `action.yml`.
+    // submodules, or unreferenced lockfile entries) without scanning them for `action.yml`,
+    // still enforcing any `.bolt/policy` `signed-tag` or `pin <repo> commit` rule (SPEC.md §7.2).
     let mut extra_rows = Pins::new();
     for ((repo, oid), row) in lockfile {
         let key = (repo.clone(), *oid);
         if attempted_pins.contains(&key) {
             continue;
         }
-        extra_rows.insert(key, Pin { row: Some(*row), places: vec![LOCKFILE_PATH.to_owned()], ..Pin::new(remotes, repo, *oid) });
+        let asked = policy.asks(repo, lockfile);
+        if asked.row.is_some_and(|scope| row.scope < scope) {
+            errors.push(BoltError::policy(format!(
+                "{LOCKFILE_PATH}: MISSING PIN: {LOCKFILE_PATH} has only the digest of the files of `{repo}@{}`, and a rule asks for that of its history; run `git bolt lock`",
+                oid.to_hex()
+            )));
+            continue;
+        }
+        extra_rows.insert(key, Pin { row: Some(*row), signed_tag: asked.signed_tag, places: vec![LOCKFILE_PATH.to_owned()], ..Pin::new(remotes, repo, *oid) });
     }
     for (pin, result) in verify_all(&extra_rows, evidence) {
         match result {
@@ -453,8 +462,9 @@ pub fn lock_pins(
     };
 
     queue_actions(used.actions, 0, &mut problems, &mut wave, &mut managed_repos);
+    // `--pin repo@oid` adds explicit rows without clobbering existing rows of the same repository
+    // (unless `--prune` was requested).
     for (repo, oid) in &options.extra {
-        managed_repos.insert(repo.clone());
         let asked = policy.asks(repo, old);
         schedule_pin(&mut wave, repo, *oid, asked.row.unwrap_or(Scope::Tree), "--pin".to_owned(), PinTarget::Repository);
     }
@@ -538,18 +548,25 @@ impl Remote<'_> {
     fn get(&self, oid: &GitOid, tags: bool) -> Result<(), String> {
         self.git(&["init", "--bare", "--quiet", &format!("--object-format={}", oid.format().as_str())], 1 << 20)?;
         let id = oid.to_hex();
+        let mut cached_tags = None;
         if tags {
-            let refspecs: Vec<String> = self.tags_on(&id)?.iter().map(|tag| format!("+{tag}:{tag}")).collect();
+            let found = self.tags_on(&id)?;
+            let refspecs: Vec<String> = found.iter().map(|tag| format!("+{tag}:{tag}")).collect();
             if !refspecs.is_empty() {
                 self.fetch(&refspecs)?;
             }
+            cached_tags = Some(found);
         }
         if self.git(&["cat-file", "-e", &format!("{id}^{{commit}}")], 1 << 20).is_ok() {
             return Ok(());
         }
         let Err(refused) = self.fetch(std::slice::from_ref(&id)) else { return Ok(()) };
         // Some servers only hand out what a branch or a tag leads to, and do not count a tag object as one.
-        match self.tags_on(&id)?.first() {
+        let fallback_tags = match cached_tags {
+            Some(found) => found,
+            None => self.tags_on(&id)?,
+        };
+        match fallback_tags.first() {
             Some(tag) => self.fetch(&[format!("+{tag}:refs/bolt/pin")]),
             None if self.whole_history => self.fetch(&["+refs/heads/*:refs/bolt/heads/*".to_owned(), "+refs/tags/*:refs/bolt/tags/*".to_owned()]),
             None => Err(refused),

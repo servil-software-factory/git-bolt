@@ -1002,3 +1002,49 @@ fn repo_url_rejects_credential_smuggling_option_injection_and_malformed_authorit
         assert!(git_bolt::pins::repo_url(bad).is_err(), "must reject malformed repo URL: {bad}");
     }
 }
+
+/// Regression tests for `git-bolt` Simplicity Audit PR #2:
+/// 1. Non-workflow lockfile rows enforce `.bolt/policy` `pin <repo> commit` and `signed-tag <repo>` (SPEC.md §7.2).
+/// 2. `git bolt lock --pin repo@oid2` preserves an existing `repo@oid1` row instead of clobbering it.
+/// 3. `git bolt lock --check` on a legacy v4 header explains the header upgrade rather than printing `0, 0`.
+#[test]
+fn non_workflow_policy_rules_and_additive_pin_and_legacy_check_msg() {
+    let sandbox = Sandbox::new();
+    let dep = sandbox.repo("dep");
+    let oid1 = dep.commit("lib.rs", "v1\n");
+    let oid2 = dep.commit("lib.rs", "v2\n");
+    let dep_url = "https://example.com/org/dep";
+    let dep_map = format!("{dep_url}=../dep");
+
+    let repo = sandbox.repo("consumer");
+    // 1. Additive `--pin`: pinning `oid2` preserves existing `oid1` row for the same repo.
+    repo.bolt(&["lock", "--pin", &format!("{dep_url}@{oid1}"), "--map", &dep_map]).ok();
+    repo.bolt(&["lock", "--pin", &format!("{dep_url}@{oid2}"), "--map", &dep_map]).ok();
+    let locked = fs::read_to_string(repo.join(".bolt/pins.lock")).unwrap();
+    assert!(locked.contains(&oid1), "existing row {oid1} must be preserved when adding --pin {oid2}:\n{locked}");
+    assert!(locked.contains(&oid2), "new row {oid2} must be added:\n{locked}");
+
+    // 2. Non-workflow row enforces `pin <repo> commit` policy rule.
+    repo.write(".bolt/policy", &format!("# git-bolt-policy-v3\npin {dep_url} commit\n"));
+    let err_scope = repo.bolt(&["verify", "pins", "--map", &dep_map]).fails(1);
+    assert_has(&err_scope, &["MISSING PIN", "history", &oid1]);
+    // Upgrading lockfile satisfies `pin <repo> commit`.
+    repo.bolt(&["lock", "--map", &dep_map]).ok();
+    repo.bolt(&["verify", "pins", "--map", &dep_map]).ok();
+
+    // 3. Non-workflow row enforces `signed-tag <repo>` policy rule.
+    repo.write(".bolt/policy", &format!("# git-bolt-policy-v3\nsigned-tag {dep_url}\n"));
+    let err_sig = repo.bolt(&["verify", "pins", "--map", &dep_map]).fails(1);
+    assert_has(&err_sig, &["tag", dep_url]);
+
+    // 4. `git bolt lock --check` on a legacy v4 lockfile header explains the header upgrade clearly.
+    let v4_repo = sandbox.repo("legacy-check");
+    let act = sandbox.repo("act");
+    let act_oid = act.commit("action.yml", "name: act\nruns:\n  using: node20\n  main: index.js\n");
+    let act_b3 = act.digest_as(&act_oid, Scope::Tree, Format::B31);
+    v4_repo.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: acme/act@{act_oid}\n"));
+    v4_repo.write(".bolt/pins.lock", &format!("# git-bolt-pins-v4\nacme/act\t{act_oid}\ttree\t{act_b3}\n"));
+    let legacy_err = v4_repo.bolt(&["lock", "--check", "--map", "acme/act=../act"]).fails(1);
+    assert_has(&legacy_err, &["legacy lockfile header"]);
+    assert!(!legacy_err.contains("missing or older: 0, not needed: 0"), "must not emit 0/0 message: {legacy_err}");
+}

@@ -4,7 +4,7 @@
 
 use crate::canonical::{GIT_TAG_SIG_MARKERS, split_header_body};
 use crate::chain::{ChainError, ChainErrorKind, CommitReport, Stamp, Verifier, follow_tags};
-use crate::digest::{B3Digest, Digest, Format, Scope};
+use crate::digest::{B3Digest, Digest, Format, Scope, VerifyScope};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, ObjKind, run_cmd_with_input};
 use crate::text::{first_few, sanitize_for_tty, stderr_line};
@@ -245,10 +245,8 @@ pub fn count_tag_formats(repo: &mut GitRepo) -> Result<TagFormats, BoltError> {
 pub struct TagRules {
     /// Git has to find its signature good.
     pub signature: bool,
-    /// With [`Scope::Tree`], only the files of the commit are looked at, for a clone without history.
-    pub scope: Scope,
-    /// The commit has to have a complete stamp.
-    pub stamp: bool,
+    /// Whether to inspect only files (`TreeOnly`) or full commit history (optionally requiring a complete stamp).
+    pub scope: VerifyScope,
 }
 
 /// A tag of which everything that it states is right.
@@ -310,28 +308,28 @@ pub(crate) fn verify_tag(verifier: &mut Verifier<'_>, full_ref: &str, oid: &GitO
         true => Some(check_signature(verifier.repo, oid).map_err(refuse)?),
         false => None,
     };
-    peeled.check(verifier, rules.scope).map_err(blame)?;
+    peeled.check(verifier, rules.scope.scope()).map_err(blame)?;
     if rules.signature && !peeled.stated.iter().any(|stated| stated.covered) {
         return Err(refuse("its signature covers no digest: only another tag that it is on states one".to_owned()));
     }
     let (files, commit) = (peeled.digest(Scope::Tree, rules.signature), peeled.digest(Scope::Commit, rules.signature));
-    let digest = if rules.scope == Scope::Tree {
-        if rules.stamp {
-            return Err(refuse("a stamp is about the history, which is not looked at".to_owned()));
+    let digest = match rules.scope {
+        VerifyScope::TreeOnly => {
+            // The name is in the tag itself too, so whoever has signed that says that its digest is right.
+            if signer.is_none() && peeled.stated.iter().any(|stated| stated.by == By::Name) {
+                return Err(refuse("the digest in its name is about the history, which is not looked at. So its signature has to be checked".to_owned()));
+            }
+            files.ok_or_else(|| refuse(format!("it has no `{TREE_LINE}` line, so its files cannot be checked without the history")))?
         }
-        // The name is in the tag itself too, so whoever has signed that says that its digest is right.
-        if signer.is_none() && peeled.stated.iter().any(|stated| stated.by == By::Name) {
-            return Err(refuse("the digest in its name is about the history, which is not looked at. So its signature has to be checked".to_owned()));
+        VerifyScope::Commit { require_stamp } => {
+            let stamp = verifier.commit(&peeled.oid).map_err(|e| blame(e.into()))?.stamp;
+            if require_stamp && stamp != Stamp::Verified {
+                return Err(refuse(format!("commit {} has no complete stamp", peeled.oid.to_hex())));
+            }
+            commit.or(files).expect("something is stated")
         }
-        files.ok_or_else(|| refuse(format!("it has no `{TREE_LINE}` line, so its files cannot be checked without the history")))?
-    } else {
-        let stamp = verifier.commit(&peeled.oid).map_err(|e| blame(e.into()))?.stamp;
-        if rules.stamp && stamp != Stamp::Verified {
-            return Err(refuse(format!("commit {} has no complete stamp", peeled.oid.to_hex())));
-        }
-        commit.or(files).expect("something is stated")
     };
-    let scope = if commit.is_none() { Scope::Tree } else { rules.scope };
+    let scope = if commit.is_none() { Scope::Tree } else { rules.scope.scope() };
     Ok(Some(VerifiedTag { name: name.to_owned(), commit: peeled.oid, digest, scope, signer }))
 }
 
@@ -605,7 +603,7 @@ mod tests {
         assert!(why(&two).contains("there is no tag on it"), "{}", why(&two));
     }
 
-    /// Nobody can say that a stamp is complete without looking at the history.
+    /// `VerifyScope::TreeOnly` checks files; `VerifyScope::Commit { require_stamp: true }` enforces a complete stamp.
     #[test]
     fn a_stamp_that_was_not_looked_at_is_not_passed_over() {
         let mut test = TestRepo::new();
@@ -614,10 +612,9 @@ mod tests {
         let tag = format!("object {}\ntype commit\ntag v1\ntagger x <x@example.org> 1 +0000\n\n{TREE_LINE} {}\n", commit.to_hex(), Digest::new(files));
         let tag = test.write(ObjKind::Tag, tag.as_bytes());
         assert!(test.repo.run_output(["update-ref", "refs/tags/v1", &tag.to_hex()]).unwrap().status.success());
-        let mut verified = |scope, stamp| verify_tag_named(&mut test.repo, "v1", TagRules { signature: false, scope, stamp }, false);
-        assert_eq!(verified(Scope::Tree, false).unwrap().digest, Digest::new(files));
-        assert!(verified(Scope::Tree, true).unwrap_err().message().contains("a stamp is about the history"));
-        assert!(verified(Scope::Commit, true).unwrap_err().message().contains("has no complete stamp"));
+        let mut verified = |scope| verify_tag_named(&mut test.repo, "v1", TagRules { signature: false, scope }, false);
+        assert_eq!(verified(VerifyScope::TreeOnly).unwrap().digest, Digest::new(files));
+        assert!(verified(VerifyScope::Commit { require_stamp: true }).unwrap_err().message().contains("has no complete stamp"));
     }
 
     #[test]

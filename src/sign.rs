@@ -118,13 +118,11 @@ impl Signer<'_> {
             }
             return if let [key] = &keys[..] { Ok(key.clone()) } else { Err(format!("{} found {} good signatures", self.program, keys.len())) };
         }
-        let check = |program: &str| {
-            let mut cmd = Command::new(program);
-            cmd.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(&file);
-            run(cmd, Some(commit))
-        };
-        // Some programs, like those of password managers, can only sign.
-        let out = check(&self.program).or_else(|why| check("ssh-keygen").map_err(|_| why))?;
+        // Like Git itself (`git verify-commit`), SSH signature verification always uses `ssh-keygen`,
+        // avoiding double failing spawns on signing-only helpers such as 1Password (`op-ssh-sign`).
+        let mut cmd = Command::new("ssh-keygen");
+        cmd.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(&file);
+        let out = run(cmd, Some(commit))?;
         let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
         let key = said.lines().find_map(|line| line.trim().strip_prefix("Good \"git\" signature with "));
         key.map(str::to_owned).ok_or_else(|| "ssh-keygen named no key".to_owned())

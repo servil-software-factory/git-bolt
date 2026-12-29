@@ -28,6 +28,25 @@ pub enum Scope {
     Commit,
 }
 
+/// Verification scope for tags and checkouts: makes requiring a commit-history stamp without
+/// verifying history (`Tree` + `strict`/`stamp`) unrepresentable at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyScope {
+    /// Verify only the commit's tree (files), without inspecting commit history or stamps.
+    TreeOnly,
+    /// Verify the full commit history, optionally requiring a complete stamp.
+    Commit { require_stamp: bool },
+}
+
+impl VerifyScope {
+    pub const fn scope(self) -> Scope {
+        match self {
+            Self::TreeOnly => Scope::Tree,
+            Self::Commit { .. } => Scope::Commit,
+        }
+    }
+}
+
 impl Scope {
     pub const fn as_str(self) -> &'static str {
         match self {

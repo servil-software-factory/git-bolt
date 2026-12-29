@@ -1,7 +1,7 @@
 //! Verifies what branches, tags and other refs lead to, and compares it with the Notebook of the repository.
 
 use crate::chain::{Stamp, Verified, Verifier};
-use crate::digest::{Format, Scope};
+use crate::digest::{Format, Scope, VerifyScope};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind};
 use crate::index::INDEX_REF;
@@ -143,7 +143,7 @@ pub(crate) fn verify_refs<'a>(
         count.stamped += usize::from(commit.stamp == Stamp::Verified);
         // A tag object can also be somewhere else than under `refs/tags/`. And a branch with a digest in its name is no tag.
         if rules.signatures && stated.iter().any(|stated| stated.by == By::Tag || tag_name(name).is_some()) {
-            let rules = TagRules { signature: true, scope: Scope::Commit, stamp: false };
+            let rules = TagRules { signature: true, scope: VerifyScope::Commit { require_stamp: false } };
             wrong.extend(verify_tag(verifier, name, oid, rules).err());
         }
         let spared = name == INDEX_REF || !rules.from_elsewhere && !verifier.repo.is_bare && is_local(name);

@@ -8,7 +8,7 @@
 
 use crate::canonical::{DirHasher, MAX_TREE_DEPTH, Target, file_hasher, hash_file};
 use crate::chain::{Stamp, Verifier};
-use crate::digest::{B3Digest, Digest, Format, Scope};
+use crate::digest::{B3Digest, Digest, Format, Scope, VerifyScope};
 use crate::error::BoltError;
 use crate::fsutil::{open_regular_file_io, read_regular_file};
 use crate::git::{GitOid, GitRepo, ObjKind, check_git_tree, parse_commit, tree_entry_at};
@@ -29,8 +29,7 @@ const LARGE_FILE_THRESHOLD: u64 = 64 * 1024;
 /// Options for [`verify_checkout`].
 pub struct CheckoutOptions<'a> {
     pub expected: &'a [Digest],
-    pub scope: Scope,
-    pub strict: bool,
+    pub scope: VerifyScope,
     pub allow_shallow: bool,
     pub skip_submodules: bool,
 }
@@ -69,9 +68,6 @@ pub struct CheckoutReport {
 /// Verifies `rev` (and every stated or `--expect` digest), then checks that the working tree on
 /// disk matches `<rev>^{tree}` byte-for-byte with no missing, modified, or unexpected entries.
 pub fn verify_checkout(repo: &mut GitRepo, rev: &str, opts: &CheckoutOptions<'_>) -> Result<CheckoutReport, BoltError> {
-    if opts.scope == Scope::Tree && opts.strict {
-        return Err(BoltError::policy("--tree-only and --strict cannot be used together"));
-    }
     let root = repo.work_tree().ok_or_else(|| BoltError::policy("this repository has no checkout"))?;
     if repo.setting("core.worktree").map_err(BoltError::policy)?.is_some() {
         return Err(BoltError::policy("core.worktree is set; run `git bolt verify checkout` in a standard checkout or worktree"));
@@ -88,14 +84,14 @@ pub fn verify_checkout(repo: &mut GitRepo, rev: &str, opts: &CheckoutOptions<'_>
     let commit_oid = peeled.oid;
 
     let (commit_digest, missing, files_digest) = match opts.scope {
-        Scope::Commit => {
+        VerifyScope::Commit { require_stamp } => {
             let report = check_peeled_commit(&mut verifier, peeled, opts.expected)?.report;
-            if opts.strict && report.verified.stamp != Stamp::Verified {
+            if require_stamp && report.verified.stamp != Stamp::Verified {
                 return Err(BoltError::policy(format!("commit {} has no complete stamp", report.commit.to_hex())));
             }
             (report.verified.digest(), report.verified.missing(), report.files)
         }
-        Scope::Tree => {
+        VerifyScope::TreeOnly => {
             peeled.check(&mut verifier, Scope::Tree)?;
             for &digest in opts.expected {
                 Stated { by: By::User, scope: Scope::Tree, digest, covered: false }.check(&mut verifier, &commit_oid)?;
