@@ -6,11 +6,11 @@ use super::events::{parse_ref_transaction, verify_fetched};
 use super::setup::this_program_for_sh;
 use super::{RefTarget, RefUpdate, open_repo_for_hook};
 use crate::error::BoltError;
-use crate::fsutil::{TempDir, create_dir_like};
-use crate::git::{GitOid, GitRepo, apply_quarantine_env, keep_beginning, scrubbed_git_cmd};
+use crate::fsutil::{Durable, TempDir, create_dir_like, read_regular_file, refuse_symlink, sync_dir, write_whole};
+use crate::git::{GitOid, GitRepo, MAX_SHALLOW_BYTES, apply_quarantine_env, keep_beginning, scrubbed_git_cmd};
 use crate::refs::fetched;
 use crate::text::{first_few, sanitize_for_tty, shell_quote};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -91,12 +91,139 @@ fn all_refs(repo: &GitRepo) -> Result<BTreeMap<String, GitOid>, BoltError> {
     Ok(repo.refs(None).map_err(BoltError::policy)?.into_iter().collect())
 }
 
+/// Atomically restores or removes `<common_dir>/shallow`, refusing symlinks.
+fn write_shallow_bytes(path: &Path, common_dir: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+    refuse_symlink(path)?;
+    match bytes {
+        Some(data) => write_whole(path, Some(common_dir), Durable::Yes, |out| out.write_all(data).map_err(|e| format!("write {}: {e}", path.display()))),
+        None => {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(format!("remove {}: {e}", path.display())),
+            }
+            sync_dir(common_dir).map_err(|e| format!("sync {}: {e}", common_dir.display()))
+        }
+    }
+}
+
+/// Snapshots `<common_dir>/shallow` before `git fetch` runs and restores it unless disarmed once
+/// matching objects have been migrated out of quarantine. Declared after the quarantine `TempDir`
+/// so `Drop` always restores `.git/shallow` before quarantined objects are deleted.
+struct ShallowGuard {
+    common_dir: PathBuf,
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+    before_oids: HashSet<GitOid>,
+    armed: bool,
+}
+
+impl ShallowGuard {
+    fn capture(common_dir: &Path, before_oids: HashSet<GitOid>) -> Result<Self, String> {
+        let path = common_dir.join("shallow");
+        let before = read_regular_file(&path, MAX_SHALLOW_BYTES, "file")?;
+        Ok(Self { common_dir: common_dir.to_path_buf(), path, before, before_oids, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        let current = read_regular_file(&self.path, MAX_SHALLOW_BYTES, "file")?;
+        if current.as_deref() != self.before.as_deref() {
+            write_shallow_bytes(&self.path, &self.common_dir, self.before.as_deref())?;
+        }
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Restores pre-existing shallow boundaries before `migrate_reachable` on a partial refused
+    /// fetch, preserving any newly added boundary reachable from already-accepted `changed` refs
+    /// while preventing `pack-objects` from pulling unverified deepened ancestors of `before_oids`.
+    fn restore_for_partial(&self, repo: &GitRepo, scratch_dir: &Path, changed: &[(String, GitOid)], before: &BTreeMap<String, GitOid>) -> Result<(), String> {
+        let current = read_regular_file(&self.path, MAX_SHALLOW_BYTES, "file")?;
+        if current.as_deref() == self.before.as_deref() {
+            return Ok(());
+        }
+        let added: BTreeSet<GitOid> = repo.shallow.iter().filter(|oid| !self.before_oids.contains(oid)).copied().collect();
+        let kept_new = if added.is_empty() { BTreeSet::new() } else { reachable_added_shallow(repo, scratch_dir, &self.before_oids, &added, changed, before)? };
+        if kept_new.is_empty() {
+            write_shallow_bytes(&self.path, &self.common_dir, self.before.as_deref())
+        } else {
+            let merged: BTreeSet<GitOid> = self.before_oids.iter().copied().chain(kept_new).collect();
+            let mut body = String::new();
+            for oid in merged {
+                body.push_str(&oid.to_hex());
+                body.push('\n');
+            }
+            write_shallow_bytes(&self.path, &self.common_dir, Some(body.as_bytes()))
+        }
+    }
+}
+
+impl Drop for ShallowGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// Finds which newly added shallow boundaries (`added`) are reachable from already-accepted
+/// `changed` refs when stopping at both `before_oids` and `added` (so `^before` stops at
+/// pre-existing shallow boundaries without masking deepened ancestors needed by `changed`).
+fn reachable_added_shallow(
+    repo: &GitRepo,
+    scratch_dir: &Path,
+    before_oids: &HashSet<GitOid>,
+    added: &BTreeSet<GitOid>,
+    changed: &[(String, GitOid)],
+    before: &BTreeMap<String, GitOid>,
+) -> Result<BTreeSet<GitOid>, String> {
+    let probe = scratch_dir.join("shallow-probe");
+    let mut probe_body = String::new();
+    for oid in before_oids.iter().chain(added.iter()) {
+        probe_body.push_str(&oid.to_hex());
+        probe_body.push('\n');
+    }
+    fs::write(&probe, probe_body.as_bytes()).map_err(|e| format!("write {}: {e}", probe.display()))?;
+    let mut revs = String::new();
+    for (_, oid) in changed {
+        revs.push_str(&oid.to_hex());
+        revs.push('\n');
+    }
+    for oid in before.values() {
+        revs.push('^');
+        revs.push_str(&oid.to_hex());
+        revs.push('\n');
+    }
+    let out = repo.run_output_with_input(
+        [std::ffi::OsStr::new("--shallow-file"), probe.as_os_str(), std::ffi::OsStr::new("rev-list"), std::ffi::OsStr::new("--stdin")],
+        revs.as_bytes(),
+    )?;
+    if !out.status.success() {
+        return Err(format!("rev-list shallow boundaries: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let mut kept = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(oid) = GitOid::from_hex(line, repo.object_format)
+            && added.contains(&oid)
+        {
+            kept.insert(oid);
+        }
+    }
+    Ok(kept)
+}
+
 /// Runs `git fetch` with these arguments in the current directory.
 pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let dir = hook_dir(verify_sig)?;
     let results = dir.path().join("results");
     let quarantine = TempDir::create_in(&repo.common_dir, "fetch-quarantine").map_err(BoltError::policy)?;
+    let mut shallow_guard = ShallowGuard::capture(&repo.common_dir, repo.shallow.clone()).map_err(BoltError::policy)?;
     let real_objects = repo.common_dir.join("objects");
     let mut hooks_path = std::ffi::OsString::from("core.hooksPath=");
     hooks_path.push(dir.path());
@@ -136,9 +263,13 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
     // The gravest first, as in one report.
     if let Some(code) = [4, 2, 3].into_iter().find(|code| codes.contains(code)).or_else(|| codes.iter().any(|&code| code != 0).then_some(1)) {
         if !changed.is_empty() {
-            // An earlier transaction already accepted and committed these refs; copy only their
-            // verified reachable objects into `.git/objects`, leaving rejected objects in quarantine.
+            // Restore pre-existing shallow boundaries (keeping any new boundary needed by accepted
+            // refs) before migrating only objects reachable from accepted refs into `.git/objects`.
+            shallow_guard.restore_for_partial(&repo, dir.path(), &changed, &before).map_err(BoltError::policy)?;
             migrate_reachable(&repo, &changed, &before).map_err(BoltError::policy)?;
+            shallow_guard.disarm();
+        } else {
+            shallow_guard.restore().map_err(BoltError::policy)?;
         }
         repo.set_quarantine(None);
         let _ = forget(&repo);
@@ -154,13 +285,18 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
         repo.set_quarantine(None);
         if !before_writing && !changed.is_empty() {
             // Git ignored the hook and already updated refs; keep the repository readable while reporting the failure.
-            let _ = migrate_quarantine(quarantine.path(), &real_objects);
+            if migrate_quarantine(quarantine.path(), &real_objects).is_ok() {
+                shallow_guard.disarm();
+            }
+        } else {
+            shallow_guard.restore().map_err(BoltError::policy)?;
         }
         let _ = forget(&repo);
         return Err(if before_writing { e } else { e.with_note(already_written(&changed)) });
     }
     if !status.success() && changed.is_empty() {
         repo.set_quarantine(None);
+        shallow_guard.restore().map_err(BoltError::policy)?;
         return Err(BoltError::policy(format!("git fetch failed ({status}); what it did fetch was verified")));
     }
     repo.set_quarantine(None);
@@ -168,8 +304,10 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
         if !changed.is_empty() {
             let _ = restore_refs(&repo, &changed, &before);
         }
+        let _ = shallow_guard.restore();
         return Err(BoltError::policy(err));
     }
+    shallow_guard.disarm();
     repo.refresh_state().map_err(BoltError::policy)?;
     if status.success() && !changed.is_empty() {
         // Seal `bolt-frontier` over the migrated `.git/objects` store (reusing Notebook/frontier).

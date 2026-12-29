@@ -474,3 +474,203 @@ fn fetch_quarantine_works_in_linked_worktree_and_colon_path() {
     pair.bolt(&["fetch", "origin"]).ok();
     assert_eq!(pair.at("origin/main"), Some(bad));
 }
+
+/// Refused `--deepen`, `--unshallow`, and `--depth` fetches restore `.git/shallow` so no tip is
+/// left pointing at quarantined parents, while valid `--unshallow` commits `.git/shallow` removal
+/// alongside the migrated history (git-bolt#269).
+#[test]
+fn refused_shallow_fetch_restores_shallow_file_and_keeps_fsck_clean() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.root.join("tmp")).unwrap();
+    let git = git_program();
+    let file_url = |p: &std::path::Path| format!("file://{}", p.display().to_string().replace('\\', "/"));
+
+    // Build a 4-commit upstream repo A -> B -> C -> D with a valid +b3- tag on D.
+    let src = sandbox.repo("shallow-src");
+    let c_a = src.commit("f", "A");
+    let c_b = src.commit("f", "B");
+    let c_c = src.commit("f", "C");
+    let c_d = src.commit("f", "D");
+    let d_digest_raw = src.bolt(&["id", "HEAD"]).ok();
+    let d_digest = d_digest_raw.trim().strip_prefix("b3:").unwrap_or(d_digest_raw.trim());
+    src.git(&["tag", &format!("v1.0+b3-{d_digest}")]);
+
+    let remote_dir = sandbox.root.join("shallow-remote.git");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--bare", src.to_str().unwrap(), remote_dir.to_str().unwrap()]).ok();
+    let remote_url = file_url(&remote_dir);
+
+    // 1. Correct +b3- tag, --deepen=1 (refused with exit 1: history before C is still missing).
+    let l1_dir = sandbox.root.join("l-correct-deepen");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--depth=1", "--no-tags", &remote_url, l1_dir.to_str().unwrap()]).ok();
+    let l1 = Repo { sandbox: &sandbox, dir: l1_dir };
+    let orig_shallow = fs::read(l1.join(".git/shallow")).unwrap();
+    let p1 = Pair { git: git.clone(), up: sandbox.at("shallow-src"), down: l1 };
+    p1.bolt(&["fetch", "--deepen=1", "--tags", "origin"]).fails(1);
+    assert_eq!(fs::read(p1.down.join(".git/shallow")).unwrap(), orig_shallow, "case 1: shallow restored");
+    assert_object_absent(&p1.down, &c_c, "case 1: parent C stays out of .git/objects");
+    p1.down.try_git(&["log", "--oneline"]).ok();
+    p1.down.try_git(&["fsck", "--connectivity-only"]).ok();
+
+    // 2. Valid --unshallow succeeds and removes .git/shallow alongside migrated parents.
+    p1.bolt(&["fetch", "--unshallow", "--tags", "origin"]).ok();
+    assert!(!p1.down.join(".git/shallow").exists(), "valid --unshallow removes .git/shallow");
+    assert_eq!(p1.down.try_git(&["cat-file", "-t", &c_a]).code, Some(0));
+    assert_eq!(p1.down.try_git(&["cat-file", "-t", &c_b]).code, Some(0));
+    assert_eq!(p1.down.try_git(&["cat-file", "-t", &c_c]).code, Some(0));
+    p1.down.try_git(&["fsck", "--strict"]).ok();
+
+    // Build a second remote whose tag carries a wrong +b3- digest.
+    let bad_src = sandbox.repo("shallow-bad-src");
+    let _ = bad_src.commit("f", "A");
+    let _ = bad_src.commit("f", "B");
+    let bad_c = bad_src.commit("f", "C");
+    let bad_d = bad_src.commit("f", "D");
+    let wrong_raw = wrong_digest();
+    let bad_tag = format!("v1.0+b3-{}", wrong_raw.strip_prefix("b3:").unwrap_or(&wrong_raw));
+    bad_src.git(&["tag", &bad_tag]);
+    let bad_remote_dir = sandbox.root.join("shallow-bad-remote.git");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--bare", bad_src.to_str().unwrap(), bad_remote_dir.to_str().unwrap()]).ok();
+    let bad_url = file_url(&bad_remote_dir);
+
+    // 3-6. Wrong digest with --deepen=1 and --unshallow, both without and with the tag already cloned.
+    for (label, clone_extra, fetch_args, expect_code) in [
+        ("wrong-deepen-notags", &["--no-tags"][..], &["fetch", "--deepen=1", "--tags", "origin"][..], 1),
+        ("wrong-unshallow-notags", &["--no-tags"][..], &["fetch", "--unshallow", "--tags", "origin"][..], 2),
+        ("wrong-deepen-hastag", &[][..], &["fetch", "--deepen=1", "--tags", "origin"][..], 1),
+        ("wrong-unshallow-hastag", &[][..], &["fetch", "--unshallow", "--tags", "origin"][..], 2),
+    ] {
+        let dir = sandbox.root.join(label);
+        let mut clone_args = vec!["clone", "-q", "--depth=1"];
+        clone_args.extend_from_slice(clone_extra);
+        clone_args.push(&bad_url);
+        clone_args.push(dir.to_str().unwrap());
+        sandbox.git(&sandbox.root, &clone_args).ok();
+        let down = Repo { sandbox: &sandbox, dir };
+        let before_shallow = fs::read(down.join(".git/shallow")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&before_shallow).trim(), bad_d);
+        let pair = Pair { git: git.clone(), up: sandbox.at("shallow-bad-src"), down };
+        pair.bolt(fetch_args).fails(expect_code);
+        assert_eq!(fs::read(pair.down.join(".git/shallow")).unwrap(), before_shallow, "{label}: .git/shallow restored");
+        assert_object_absent(&pair.down, &bad_c, &format!("{label}: parent C absent"));
+        pair.down.try_git(&["log", "--oneline"]).ok();
+        pair.down.try_git(&["fsck", "--connectivity-only"]).ok();
+        assert_no_quarantine_dirs(&pair.down, label);
+    }
+
+    // 7. Refused `--depth=1` on a non-shallow repo does not leave a newly created `.git/shallow` behind
+    //    (fetch only the bad tag refspec so even older non-atomic Git leaves `changed` empty).
+    let non_shallow_dir = sandbox.root.join("non-shallow");
+    sandbox.git(&sandbox.root, &["init", "-q", non_shallow_dir.to_str().unwrap()]).ok();
+    let non_shallow = Repo { sandbox: &sandbox, dir: non_shallow_dir };
+    non_shallow.git(&["remote", "add", "origin", &bad_url]);
+    let p_ns = Pair { git: git.clone(), up: sandbox.at("shallow-bad-src"), down: non_shallow };
+    let bad_tag_refspec = format!("refs/tags/{bad_tag}:refs/tags/{bad_tag}");
+    p_ns.bolt(&["fetch", "--depth=1", "--no-tags", "origin", &bad_tag_refspec]).fails(1);
+    assert!(!p_ns.down.join(".git/shallow").exists(), "non-shallow refused --depth=1 leaves no .git/shallow");
+    p_ns.down.try_git(&["fsck", "--connectivity-only"]).ok();
+
+    // 8. Linked worktree refused --deepen=1 restores common_dir/shallow cleanly.
+    let wt_main_dir = sandbox.root.join("wt-shallow-main");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--depth=1", "--no-tags", &remote_url, wt_main_dir.to_str().unwrap()]).ok();
+    let wt_linked_dir = sandbox.root.join("wt-shallow-linked");
+    sandbox.git(&wt_main_dir, &["worktree", "add", "-q", "-b", "wt", wt_linked_dir.to_str().unwrap()]).ok();
+    let orig_wt_shallow = fs::read(wt_main_dir.join(".git/shallow")).unwrap();
+    let p_wt = Pair { git: git.clone(), up: sandbox.at("shallow-src"), down: Repo { sandbox: &sandbox, dir: wt_linked_dir } };
+    p_wt.bolt(&["fetch", "--deepen=1", "--tags", "origin"]).fails(1);
+    assert_eq!(fs::read(wt_main_dir.join(".git/shallow")).unwrap(), orig_wt_shallow, "linked worktree restores common_dir/shallow");
+    assert_object_absent(&p_wt.down, &c_c, "linked worktree: parent C absent");
+    p_wt.down.try_git(&["log", "--oneline"]).ok();
+    p_wt.down.try_git(&["fsck", "--connectivity-only"]).ok();
+
+    // 9. Single-remote refused `--depth=1 --tags` when remote has both a valid new branch and a
+    //    forged tag: whether Git commits the branch in an earlier transaction or aborts atomically,
+    //    `.git/shallow` only keeps boundaries reachable from accepted refs, rejected objects stay
+    //    out of `.git/objects`, and `git fsck --connectivity-only` exits 0.
+    let single_ns_dir = sandbox.root.join("shallow-single-ns");
+    sandbox.git(&sandbox.root, &["init", "-q", single_ns_dir.to_str().unwrap()]).ok();
+    let single_ns = Repo { sandbox: &sandbox, dir: single_ns_dir };
+    let mixed_src = sandbox.repo("shallow-mixed-src");
+    let _m1 = mixed_src.commit("m", "m1");
+    let m2 = mixed_src.commit("m", "m2");
+    mixed_src.git(&["checkout", "-q", "--detach"]);
+    let m_bad = mixed_src.commit("m", "m-bad");
+    mixed_src.git(&["tag", &bad_tag]);
+    mixed_src.git(&["checkout", "-q", "main"]);
+    let mixed_url = file_url(&mixed_src.dir);
+    single_ns.git(&["remote", "add", "origin", &mixed_url]);
+    let p_mixed = Pair { git, up: mixed_src, down: single_ns };
+    p_mixed.bolt(&["fetch", "--depth=1", "--tags", "origin"]).fails(1);
+    assert_object_absent(&p_mixed.down, &m_bad, "single-remote depth=1: forged-branch tip absent");
+    if p_mixed.at("origin/main").as_deref() == Some(m2.as_str()) {
+        let kept = fs::read_to_string(p_mixed.down.join(".git/shallow")).unwrap();
+        assert_eq!(kept.lines().collect::<Vec<_>>(), vec![m2.as_str()]);
+    } else {
+        assert!(!p_mixed.down.join(".git/shallow").exists(), "aborted non-shallow depth=1 removes .git/shallow");
+    }
+    p_mixed.down.try_git(&["fsck", "--connectivity-only"]).ok();
+    assert_no_quarantine_dirs(&p_mixed.down, "shallow-single-ns");
+
+    // 10. Two-transaction partial fetch modifying `.git/shallow`: Tx 1 commits an accepted shallow
+    //     branch `good` (`--depth=1`, adding `g_tip` to `.git/shallow`), then Tx 2 deepens `main`
+    //     (`--deepen=1`, replacing `bad_d` with `bad_c`) and is refused on the forged tag.
+    //     `.git/shallow` must keep both `bad_d` (pre-existing boundary) and `g_tip` (accepted
+    //     shallow boundary), drop `bad_c` (rejected deepen boundary), migrate `g_tip`, keep `bad_c`
+    //     absent, and leave `git log` + `git fsck --connectivity-only` clean.
+    let part_src = sandbox.repo("shallow-part-src");
+    let _pa = part_src.commit("f", "A");
+    let _pb = part_src.commit("f", "B");
+    let part_c = part_src.commit("f", "C");
+    let part_d = part_src.commit("f", "D");
+    part_src.git(&["tag", &bad_tag]);
+    part_src.git(&["checkout", "-q", "--orphan", "good"]);
+    let part_g_parent = part_src.commit("g", "G1");
+    let part_g = part_src.commit("g", "G2");
+    part_src.git(&["checkout", "-q", "main"]);
+    let part_url = file_url(&part_src.dir);
+    let part_clone_dir = sandbox.root.join("shallow-part-clone");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--depth=1", "-b", "main", "--no-tags", &part_url, part_clone_dir.to_str().unwrap()]).ok();
+    let real = git_program();
+    // Wrapper runs two transactions inside the same quarantined fetch: accept shallow `good`, then
+    // fail `--deepen=1 --tags` on `origin`. Forward all `-c ...` args before `fetch`.
+    let wrapper_text = format!(
+        "case \"$*\" in\n\
+         *core.hooksPath=*)\n\
+           cfg=\"\"\n\
+           while [ $# -gt 0 ]; do\n\
+             case \"$1\" in\n\
+               fetch) shift; break ;;\n\
+               -c) cfg=\"$cfg -c $2\"; shift 2 ;;\n\
+               *) shift ;;\n\
+             esac\n\
+           done\n\
+           '{real}' $cfg fetch --depth=1 --no-tags origin refs/heads/good:refs/remotes/origin/good || exit $?\n\
+           exec '{real}' $cfg fetch --deepen=1 --tags origin\n\
+           ;;\n\
+         esac\n\
+         exec '{real}' \"$@\"",
+        real = real.display()
+    );
+    let wrapper = script(&sandbox.root.join("two-tx-shallow-git"), &wrapper_text);
+    let p_part = Pair { git: wrapper, up: part_src, down: Repo { sandbox: &sandbox, dir: part_clone_dir } };
+    p_part.bolt(&["fetch", "origin"]).fails(1);
+    let mut kept_lines: Vec<String> = fs::read_to_string(p_part.down.join(".git/shallow")).unwrap().lines().map(str::to_owned).collect();
+    kept_lines.sort();
+    // Pre-existing boundary `part_d` is always preserved and rejected deepen boundary `part_c` is
+    // always dropped; `origin/good`'s kept boundary is `part_g` (Git <= 2.50) or `part_g_parent`
+    // (Git >= 2.53, where `--deepen=1` also deepened `good`).
+    let mut want_g = vec![part_d.clone(), part_g.clone()];
+    want_g.sort();
+    let mut want_g_parent = vec![part_d.clone(), part_g_parent.clone()];
+    want_g_parent.sort();
+    assert!(
+        kept_lines == want_g || kept_lines == want_g_parent,
+        "partial shallow restore must keep pre-existing D and accepted good boundary (dropping rejected C): got {kept_lines:?}"
+    );
+    assert_eq!(p_part.at("origin/good"), Some(part_g.clone()));
+    assert_eq!(p_part.down.try_git(&["cat-file", "-t", &part_g]).code, Some(0));
+    assert_object_absent(&p_part.down, &part_c, "partial shallow restore: rejected deepened parent C absent");
+    p_part.down.try_git(&["log", "--oneline"]).ok();
+    p_part.down.try_git(&["fsck", "--connectivity-only"]).ok();
+    assert_no_quarantine_dirs(&p_part.down, "shallow-part-clone");
+    let _ = c_d;
+}

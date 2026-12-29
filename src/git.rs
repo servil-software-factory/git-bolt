@@ -269,9 +269,10 @@ fn chomp_git_path_eol(b: &[u8]) -> &[u8] {
     }
 }
 
+/// Upper bound on `.git/shallow` size (more than a million commits).
+pub(crate) const MAX_SHALLOW_BYTES: u64 = 64 << 20;
+
 fn read_shallow_file(common_dir: &Path, object_format: ObjectFormat) -> Result<HashSet<GitOid>, String> {
-    // More than a million commits.
-    const MAX_SHALLOW_BYTES: u64 = 64 << 20;
     let raw = crate::fsutil::read_regular_file(&common_dir.join("shallow"), MAX_SHALLOW_BYTES, "file")?.unwrap_or_default();
     let text = std::str::from_utf8(&raw).map_err(|_| ".git/shallow is not UTF-8")?;
     let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
