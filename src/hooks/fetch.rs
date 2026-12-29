@@ -27,6 +27,8 @@ const QUARANTINE_PREFIX: &str = "git-bolt-fetch-quarantine-";
 pub enum Fetched {
     /// Everything that was fetched is right.
     Verified { before_writing: bool },
+    /// `--dry-run`: preview only; no quarantined objects were imported and nothing was verified.
+    DryRun,
     /// The hook refused something and has said why. This is the exit code for it.
     Refused(u8),
 }
@@ -87,6 +89,73 @@ fn hook_dir(verify_sig: bool) -> Result<TempDir, BoltError> {
     Ok(dir)
 }
 
+/// Parsed `git fetch` options relevant to quarantine verification and `FETCH_HEAD` ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FetchFlags {
+    dry_run: bool,
+    writes_fetch_head: bool,
+}
+
+/// Returns `true` if `arg` is an unambiguous Git `parse-options` prefix of `full` (at least `min_prefix`).
+fn is_opt_prefix(arg: &str, min_prefix: &str, full: &str) -> bool {
+    arg.len() >= min_prefix.len() && full.starts_with(arg)
+}
+
+/// Returns `true` if `arg` is a `git fetch` option that consumes the next argv element as its value
+/// (when written without `=`). Skipping these prevents values like `-o --dry-run` from being
+/// misread as fetch flags.
+fn fetch_opt_takes_separate_value(arg: &str) -> bool {
+    // Bundled short options whose last flag takes a value (`-o`, `-j`, `-vo`, `-qj`),
+    // provided no earlier char in the bundle already consumed the remainder as its value.
+    if let Some(short) = arg.strip_prefix('-')
+        && !short.starts_with('-')
+        && let Some((head, tail)) = short.split_at_checked(short.len().saturating_sub(1))
+        && matches!(tail, "o" | "j")
+        && !head.contains(['o', 'j'])
+    {
+        return true;
+    }
+    is_opt_prefix(arg, "--ser", "--server-option")
+        || is_opt_prefix(arg, "--upl", "--upload-pack")
+        || is_opt_prefix(arg, "--refm", "--refmap")
+        || is_opt_prefix(arg, "--fi", "--filter")
+        || is_opt_prefix(arg, "--dep", "--depth")
+        || is_opt_prefix(arg, "--dee", "--deepen")
+        || is_opt_prefix(arg, "--shallow-s", "--shallow-since")
+        || is_opt_prefix(arg, "--shallow-e", "--shallow-exclude")
+        || is_opt_prefix(arg, "--negotiati", "--negotiation-tip")
+        || is_opt_prefix(arg, "--sub", "--submodule-prefix")
+        || is_opt_prefix(arg, "--jo", "--jobs")
+        || is_opt_prefix(arg, "--recurse-submodules-", "--recurse-submodules-default")
+}
+
+/// Parses `--dry-run` and `--[no-]write-fetch-head` (including unambiguous Git
+/// prefixes and last-one-wins negation) while skipping separate option values.
+/// Note: in `git fetch`, `-n` means `--no-tags`, NOT `--dry-run`.
+fn parse_fetch_flags(args: &[String]) -> FetchFlags {
+    let mut dry_run = false;
+    let mut write_fetch_head = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if fetch_opt_takes_separate_value(arg) {
+            i += 2;
+            continue;
+        }
+        if is_opt_prefix(arg, "--dr", "--dry-run") {
+            dry_run = true;
+        } else if is_opt_prefix(arg, "--no-dr", "--no-dry-run") {
+            dry_run = false;
+        } else if is_opt_prefix(arg, "--no-write-f", "--no-write-fetch-head") {
+            write_fetch_head = false;
+        } else if is_opt_prefix(arg, "--write-f", "--write-fetch-head") {
+            write_fetch_head = true;
+        }
+        i += 1;
+    }
+    FetchFlags { dry_run, writes_fetch_head: !dry_run && write_fetch_head }
+}
+
 fn all_refs(repo: &GitRepo) -> Result<BTreeMap<String, GitOid>, BoltError> {
     Ok(repo.refs(None).map_err(BoltError::policy)?.into_iter().collect())
 }
@@ -124,10 +193,9 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
     repo.set_quarantine(Some(quarantine.path().to_path_buf()));
     repo.refresh_state().map_err(BoltError::policy)?;
 
-    // Git takes any beginning of an option that is not one of another too. The last one counts.
-    let is_about_it = |arg: &String| [("--no-write-f", false), ("--write-f", true)].iter().find(|(start, _)| arg.starts_with(start)).map(|(_, writes)| *writes);
-    let is_dry_run = args[..options].iter().any(|arg| arg == "-n" || arg == "--dry-run");
-    let writes_fetch_head = !is_dry_run && args[..options].iter().rev().find_map(is_about_it).unwrap_or(true);
+    let flags = parse_fetch_flags(&args[..options]);
+    let is_dry_run = flags.dry_run;
+    let writes_fetch_head = flags.writes_fetch_head;
     // Otherwise it is from an earlier fetch.
     let forget = |repo: &GitRepo| if writes_fetch_head { fs::remove_file(repo.git_dir.join("FETCH_HEAD")) } else { Ok(()) };
     let codes = fs::read_to_string(&results).unwrap_or_default();
@@ -135,18 +203,56 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
     let changed: Vec<(String, GitOid)> = all_refs(&repo)?.into_iter().filter(|(name, oid)| before.get(name) != Some(oid)).collect();
     // The gravest first, as in one report.
     if let Some(code) = [4, 2, 3].into_iter().find(|code| codes.contains(code)).or_else(|| codes.iter().any(|&code| code != 0).then_some(1)) {
-        if !changed.is_empty() {
+        if !is_dry_run && !changed.is_empty() {
             // An earlier transaction already accepted and committed these refs; copy only their
             // verified reachable objects into `.git/objects`, leaving rejected objects in quarantine.
             migrate_reachable(&repo, &changed, &before).map_err(BoltError::policy)?;
         }
         repo.set_quarantine(None);
+        if is_dry_run && !changed.is_empty() {
+            let _ = restore_refs(&repo, &changed, &before);
+        }
         let _ = forget(&repo);
         return Ok(Fetched::Refused(code));
+    }
+    if is_dry_run {
+        // Dry run must never import quarantined objects into `.git/objects` or claim verification.
+        repo.set_quarantine(None);
+        repo.refresh_state().map_err(BoltError::policy)?;
+        if !changed.is_empty() {
+            // `git fetch --dry-run --tags` can create `refs/remotes/<remote>/HEAD` pointing at
+            // an already-local branch; any ref pointing to an object missing from `.git/objects`
+            // indicates a real ref mutation whose objects were only in quarantine — roll it back.
+            let has_missing_target = changed.iter().any(|(_, oid)| repo.object_info(oid).is_err());
+            if has_missing_target {
+                let _ = restore_refs(&repo, &changed, &before);
+                return Err(BoltError::policy(
+                    "git-bolt fetch: refs changed during --dry-run to quarantined objects; rolled back refs and discarded quarantine",
+                ));
+            }
+        }
+        if !status.success() {
+            return Err(BoltError::policy(format!("git fetch --dry-run failed ({status})")));
+        }
+        return Ok(Fetched::DryRun);
     }
     let in_fetch_head = if writes_fetch_head { fetched(&mut repo)? } else { Vec::new() };
     let update = |(refname, oid)| RefUpdate { refname, old_target: RefTarget::Delete, target: RefTarget::Object(oid) };
     let updates: Vec<RefUpdate> = changed.iter().cloned().chain(in_fetch_head).map(update).collect();
+    if updates.is_empty() {
+        if !status.success() {
+            repo.set_quarantine(None);
+            return Err(BoltError::policy(format!("git fetch failed ({status})")));
+        }
+        let has_quarantined = quarantine_has_objects(quarantine.path()).map_err(BoltError::policy)?;
+        repo.set_quarantine(None);
+        if has_quarantined {
+            return Err(BoltError::policy(
+                "git-bolt fetch: fetched objects cannot be verified because no refs changed and FETCH_HEAD was not written; quarantined objects were discarded (drop --no-write-fetch-head or fetch into a ref)",
+            ));
+        }
+        return Ok(Fetched::Verified { before_writing: true });
+    }
     // The hook has just seen most of this, so it takes no time. What it did not see is only in FETCH_HEAD,
     // unless Git did not run the hook, for whatever reason.
     let before_writing = changed.is_empty() || !codes.is_empty();
@@ -163,12 +269,23 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
         repo.set_quarantine(None);
         return Err(BoltError::policy(format!("git fetch failed ({status}); what it did fetch was verified")));
     }
-    repo.set_quarantine(None);
-    if let Err(err) = migrate_quarantine(quarantine.path(), &real_objects) {
-        if !changed.is_empty() {
-            let _ = restore_refs(&repo, &changed, &before);
+    if writes_fetch_head {
+        repo.set_quarantine(None);
+        if let Err(err) = migrate_quarantine(quarantine.path(), &real_objects) {
+            if !changed.is_empty() {
+                let _ = restore_refs(&repo, &changed, &before);
+            }
+            return Err(BoltError::policy(err));
         }
-        return Err(BoltError::policy(err));
+    } else {
+        // Without FETCH_HEAD, only objects reachable from verified `changed` refs were checked;
+        // migrate only those objects so any unreferenced `<oid>` fetched alongside stays discarded.
+        let migrated = migrate_reachable(&repo, &changed, &before);
+        repo.set_quarantine(None);
+        if let Err(err) = migrated {
+            let _ = restore_refs(&repo, &changed, &before);
+            return Err(BoltError::policy(err));
+        }
     }
     repo.refresh_state().map_err(BoltError::policy)?;
     if status.success() && !changed.is_empty() {
@@ -180,6 +297,39 @@ pub fn fetch(args: &[String], verify_sig: bool) -> Result<Fetched, BoltError> {
         return Err(BoltError::policy(format!("git fetch failed ({status}); what it did fetch was verified")));
     }
     Ok(Fetched::Verified { before_writing })
+}
+
+/// Returns `true` if `quarantine` received any packfiles or loose objects from `git fetch`.
+fn quarantine_has_objects(quarantine: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(quarantine) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("read quarantine {}: {e}", quarantine.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read quarantine {}: {e}", quarantine.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("inspect {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink in fetch quarantine: {}", path.display()));
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(format!("unexpected non-UTF-8 entry in fetch quarantine: {}", path.display()));
+        };
+        if (name == "pack" || (name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))) && meta.file_type().is_dir() {
+            if fs::read_dir(&path).map_err(|e| format!("read {}: {e}", path.display()))?.next().is_some() {
+                return Ok(true);
+            }
+        } else if name == "info" && meta.file_type().is_dir() {
+            if fs::read_dir(&path).map_err(|e| format!("read {}: {e}", path.display()))?.next().is_some() {
+                return Err(format!("unexpected files in fetch quarantine info dir: {}", path.display()));
+            }
+        } else {
+            return Err(format!("unexpected entry in fetch quarantine: {}", path.display()));
+        }
+    }
+    Ok(false)
 }
 
 /// Rolls back refs updated during `git fetch` if moving verified objects out of quarantine fails,

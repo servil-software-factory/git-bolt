@@ -474,3 +474,122 @@ fn fetch_quarantine_works_in_linked_worktree_and_colon_path() {
     pair.bolt(&["fetch", "origin"]).ok();
     assert_eq!(pair.at("origin/main"), Some(bad));
 }
+
+/// Regression tests for git-bolt#271:
+/// 1. `--dry-run` must never import quarantined objects or claim "what was fetched is verified".
+/// 2. `--no-write-fetch-head <oid>` with no changed refs must fail closed and drop quarantined objects.
+/// 3. `--no-write-fetch-head` fetching a valid ref alongside an unreferenced malformed `<oid>` must
+///    import only objects reachable from the verified ref, never the unreferenced `<oid>`.
+/// 4. `-n` means `--no-tags` (not `--dry-run`), so `-n origin <malformed-oid>` still writes and
+///    verifies `FETCH_HEAD` and refuses malformed commits.
+#[test]
+fn dry_run_and_no_write_fetch_head_never_import_unverified_objects_or_claim_verified() {
+    for git in gits() {
+        let sandbox = Sandbox::new();
+        let pair = Pair::new(&sandbox, &git, "issue271");
+        let base = pair.up.commit("base", "base");
+        pair.bolt(&["fetch", "origin"]).ok();
+        assert_eq!(pair.at("origin/main"), Some(base.clone()));
+
+        // Create a side branch pointing at a commit with a malformed `bolt-links` header,
+        // and a tag pointing at a child commit whose digest name disagrees.
+        let side_plain = pair.up.commit("side.txt", "malformed-payload");
+        let malformed = pair.up.raw(&side_plain).replacen("\n\n", "\nbolt-links b31 sha1 bad\n\n", 1);
+        let bad_side = pair.up.write_object("commit", malformed.as_bytes());
+        pair.up.git(&["update-ref", "refs/heads/side", &bad_side]);
+        pair.up.git(&["reset", "--hard", &base]);
+        let forged_child = pair.up.commit("forged.txt", "forged-payload");
+        let forged_tag = format!("bad+b3-{}", "0".repeat(51) + "1");
+        pair.up.git(&["tag", &forged_tag, &forged_child]);
+        pair.up.git(&["reset", "--hard", &base]);
+
+        // 1a. `--dry-run origin side`: exits 0, does NOT claim verified, leaves `bad_side` absent.
+        let dry_side = pair.bolt(&["fetch", "--dry-run", "origin", "side"]).ok();
+        assert!(!dry_side.contains("what was fetched is verified"), "dry-run must never claim verified: {dry_side}");
+        assert!(dry_side.contains("dry run"), "expected dry-run notice: {dry_side}");
+        assert_object_absent(&pair.down, &bad_side, "dry-run side commit");
+        assert_no_quarantine_dirs(&pair.down, "dry-run side");
+
+        // 1b. `--dry-run --tags origin`: exits 0, does NOT claim verified, leaves forged tag object absent.
+        let dry_tags = pair.bolt(&["fetch", "--dry-run", "--tags", "origin"]).ok();
+        assert!(!dry_tags.contains("what was fetched is verified"), "dry-run --tags must never claim verified: {dry_tags}");
+        assert_object_absent(&pair.down, &forged_child, "dry-run forged tag target");
+        assert_no_quarantine_dirs(&pair.down, "dry-run tags");
+
+        // 2. `--no-write-fetch-head origin <oid>`: fails closed, drops quarantined objects.
+        let nfh = pair.bolt(&["fetch", "--no-write-fetch-head", "origin", &bad_side]).fails(1);
+        assert!(!nfh.contains("what was fetched is verified"), "--no-write-fetch-head <oid> must never claim verified: {nfh}");
+        assert_has(&nfh, &["cannot be verified"]);
+        assert_object_absent(&pair.down, &bad_side, "--no-write-fetch-head <oid>");
+        assert_no_quarantine_dirs(&pair.down, "--no-write-fetch-head <oid>");
+
+        // 3. `-n` means `--no-tags` (NOT `--dry-run`): fetching `<bad_side>` with `-n` must verify
+        //    via FETCH_HEAD, refuse the malformed commit, and drop quarantined objects.
+        let dash_n = pair.bolt(&["fetch", "-n", "origin", &bad_side]).fails(1);
+        assert_has(&dash_n, &["bolt-links"]);
+        assert_object_absent(&pair.down, &bad_side, "-n origin <oid>");
+        assert_no_quarantine_dirs(&pair.down, "-n origin <oid>");
+
+        // 4. `--dr` / `--no-dr` unambiguous prefixes and `--dry-run --no-dry-run` (last option wins).
+        let dr_side = pair.bolt(&["fetch", "--dr", "origin", "side"]).ok();
+        assert!(!dr_side.contains("what was fetched is verified"), "--dr must never claim verified: {dr_side}");
+        assert!(dr_side.contains("dry run"), "expected dry-run notice for --dr: {dr_side}");
+        assert_object_absent(&pair.down, &bad_side, "--dr side commit");
+
+        let no_dry = pair.bolt(&["fetch", "--dry-run", "--no-dr", "origin", &bad_side]).fails(1);
+        assert_has(&no_dry, &["bolt-links"]);
+        assert_object_absent(&pair.down, &bad_side, "--dry-run --no-dr <oid>");
+
+        // 5. `--prefetch`, `--no-write-fetch-head`, and `--dr` with a pre-existing valid `FETCH_HEAD`:
+        //    must NEVER validate stale `FETCH_HEAD` to import `<bad_side>`, nor delete prior `FETCH_HEAD`.
+        let good_main = pair.up.commit("good.txt", "good-main");
+        pair.bolt(&["fetch", "--no-tags", "origin", "main"]).ok();
+        let saved_fh = fs::read_to_string(pair.fetch_head()).unwrap();
+        assert!(!saved_fh.is_empty());
+
+        // `--prefetch origin` writes `refs/prefetch/remotes/origin/*` AND `FETCH_HEAD`;
+        // hook must refuse `bad_side`, drop quarantined objects, and remove `FETCH_HEAD` cleanly.
+        let prefetch_refused = pair.bolt(&["fetch", "--prefetch", "origin"]).fails(1);
+        assert_has(&prefetch_refused, &["bolt-links"]);
+        assert_object_absent(&pair.down, &bad_side, "--prefetch refused side commit");
+        assert!(!pair.fetch_head().exists(), "refused --prefetch must not leave refused commit in FETCH_HEAD");
+
+        // Re-create a valid `FETCH_HEAD` before testing `--no-write-fetch-head` and `--dr` with stale `FETCH_HEAD`.
+        pair.bolt(&["fetch", "--no-tags", "origin", "main"]).ok();
+        let saved_fh = fs::read_to_string(pair.fetch_head()).unwrap();
+        assert!(!saved_fh.is_empty());
+
+        // `--no-write-fetch-head origin <bad_side>` with pre-existing valid `FETCH_HEAD` must still fail closed.
+        let nfh_with_fh = pair.bolt(&["fetch", "--no-write-fetch-head", "origin", &bad_side]).fails(1);
+        assert!(!nfh_with_fh.contains("what was fetched is verified"));
+        assert_has(&nfh_with_fh, &["cannot be verified"]);
+        assert_object_absent(&pair.down, &bad_side, "--no-write-fetch-head <oid> with pre-existing FETCH_HEAD");
+        assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "--no-write-fetch-head must leave prior FETCH_HEAD intact");
+
+        // `--dr` with pre-existing valid `FETCH_HEAD` must also never import `<bad_side>`.
+        let dr_with_fh = pair.bolt(&["fetch", "--dr", "origin", "side"]).ok();
+        assert!(!dr_with_fh.contains("what was fetched is verified"));
+        assert_object_absent(&pair.down, &bad_side, "--dr with pre-existing FETCH_HEAD");
+        assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "--dr must leave prior FETCH_HEAD intact");
+
+        // `--recurse-submodules` takes no separate value and must NOT swallow a following
+        // `--no-write-fetch-head` or `--dry-run` flag (even with a pre-existing valid `FETCH_HEAD`).
+        let rs_nfh = pair.bolt(&["fetch", "--recurse-submodules", "--no-write-fetch-head", "origin", &bad_side]).fails(1);
+        assert_has(&rs_nfh, &["cannot be verified"]);
+        assert_object_absent(&pair.down, &bad_side, "--recurse-submodules --no-write-fetch-head <oid>");
+        let rs_dry = pair.bolt(&["fetch", "--recurse-submodules", "--dry-run", "origin", "side"]).ok();
+        assert!(!rs_dry.contains("what was fetched is verified"));
+        assert_object_absent(&pair.down, &bad_side, "--recurse-submodules --dry-run side");
+
+        // 6. `--no-write-fetch-head` fetching a valid ref alongside an unreferenced malformed `<oid>`:
+        //    only objects reachable from verified `main` migrate into `.git/objects`; `<bad_side>` stays absent.
+        let good_main2 = pair.up.commit("good2.txt", "good-main-2");
+        pair.bolt(&["fetch", "--no-write-fetch-head", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main", &bad_side]).ok();
+        assert_eq!(pair.at("origin/main"), Some(good_main2));
+        assert_object_absent(&pair.down, &bad_side, "unreferenced <oid> alongside verified ref under --no-write-fetch-head");
+        assert_no_quarantine_dirs(&pair.down, "mixed --no-write-fetch-head");
+        assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "--no-write-fetch-head must leave prior FETCH_HEAD intact");
+        let _ = good_main;
+        pair.down.try_git(&["fsck", "--strict"]).ok();
+    }
+}

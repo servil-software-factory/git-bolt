@@ -80,6 +80,10 @@ pub fn fetch(args: &Args) -> Done {
             println!("git-bolt fetch: OK, what was fetched is verified");
             Ok(())
         }
+        Fetched::DryRun => {
+            println!("git-bolt fetch: dry run; nothing was imported or verified");
+            Ok(())
+        }
         Fetched::Refused(code) => {
             say("this fetch was refused, for the reason above. Nothing of it is in FETCH_HEAD. No rejected objects were kept in the object store.");
             // The hook has said what is wrong, so there is no error to report here, only its exit code.
