@@ -4,13 +4,12 @@ use crate::cli::Args;
 use crate::write_stdout;
 use git_bolt::chain::Stamp;
 use git_bolt::checkout::{CheckoutOptions, SubmoduleState, verify_checkout as run_verify_checkout};
-use git_bolt::digest::{Digest, Format, Scope, VerifyScope};
+use git_bolt::digest::{Digest, Scope, VerifyScope};
 use git_bolt::error::BoltError;
 use git_bolt::evidence::{Evidence, keep_objects_of};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::to_hex;
 use git_bolt::hooks::{self, Fetched, HookState};
-use git_bolt::notebook::v5;
 use git_bolt::pins::{self, LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Remotes, is_there};
 use git_bolt::refs::{Options, Report, verify_repository};
 use git_bolt::tag::{self, NewTag, TagRules};
@@ -108,7 +107,6 @@ struct PinFiles {
     checkout: PathBuf,
     policy: Option<Policy>,
     lockfile: Option<Lockfile>,
-    lockfile_is_current: bool,
     lockfile_path: PathBuf,
     remotes: Remotes,
 }
@@ -131,13 +129,8 @@ impl PinFiles {
         let lockfile_path = lockfile_path.unwrap_or_else(|| checkout.join(LOCKFILE_PATH));
         let exists = |path: &Path| is_there(path).map_err(BoltError::policy);
         let policy = if is_named || exists(&policy_path)? { Some(pins::parse_policy(&policy_path).map_err(BoltError::policy)?) } else { None };
-        let (lockfile, lockfile_is_current) = if exists(&lockfile_path)? {
-            let (rows, is_current) = pins::parse_lockfile_with_version(&lockfile_path).map_err(BoltError::policy)?;
-            (Some(rows), is_current)
-        } else {
-            (None, false)
-        };
-        Ok(Self { checkout, policy, lockfile, lockfile_is_current, lockfile_path, remotes })
+        let lockfile = if exists(&lockfile_path)? { Some(pins::parse_lockfile(&lockfile_path).map_err(BoltError::policy)?) } else { None };
+        Ok(Self { checkout, policy, lockfile, lockfile_path, remotes })
     }
 
     fn verify(self, evidence: Option<&Evidence>) -> Result<pins::Report, BoltError> {
@@ -265,20 +258,16 @@ pub fn verify_pins(args: &Args) -> Done {
 
 pub fn lock(args: &Args) -> Done {
     let (root, evidence) = checkout_and_evidence();
-    let PinFiles { checkout, policy, lockfile, lockfile_is_current, lockfile_path, remotes } = PinFiles::read(root, Some(args))?;
+    let PinFiles { checkout, policy, lockfile, lockfile_path, remotes } = PinFiles::read(root, Some(args))?;
     let extra: Vec<_> = args.values("--pin").map(pins::parse_pin_spec).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--pin: {why}")))?;
-    let is_legacy_header = lockfile.is_some() && !lockfile_is_current;
     let (is_new, old, policy) = (lockfile.is_none(), lockfile.unwrap_or_default(), policy.unwrap_or_default());
     let options = pins::LockOptions { whole_history: args.has("--full-history"), prune: args.has("--prune"), extra };
     let rows = pins::lock_pins(&checkout, &policy, &old, &options, &remotes, evidence.as_ref())?;
     let written = rows.iter().filter(|(key, row)| old.get(*key) != Some(*row)).count();
     let removed = old.keys().filter(|key| !rows.contains_key(*key)).count();
-    let (path, is_same) = (lockfile_path.display(), written + removed == 0 && !is_new && !is_legacy_header);
+    let (path, is_same) = (lockfile_path.display(), written + removed == 0 && !is_new);
     if args.has("--check") {
         if !is_same {
-            if written == 0 && removed == 0 && is_legacy_header {
-                return Err(BoltError::policy(format!("{path} uses a legacy lockfile header; run `git bolt lock` to upgrade it")));
-            }
             return Err(BoltError::policy(format!("{path} is out of date (missing or older: {written}, not needed: {removed}); run `git bolt lock`")));
         }
         println!("git-bolt lock --check: OK, {path} has what is pinned: {}", count(rows.len(), "pin"));
@@ -367,50 +356,4 @@ pub fn doctor(args: &Args) -> Done {
     let report = hooks::doctor_report();
     println!("{}", if args.has("--json") { report.to_json() } else { report.lines().join("\n") });
     report.result()
-}
-
-pub fn migrate(args: &Args) -> Done {
-    let from = args.value("--from").map(PathBuf::from);
-    if let Some(path) = from.as_ref().filter(|path| !v5::exists_at(path)) {
-        return Err(BoltError::policy(format!("there is no Notebook of git-bolt 5 in {}", path.display())));
-    }
-    let old = from.or_else(v5::default_path).filter(|path| v5::exists_at(path));
-    match &old {
-        Some(path) => println!("The Notebook of git-bolt 5 is {}. It is only read.", path.display()),
-        None => println!("There is no Notebook of git-bolt 5 to compare with."),
-    }
-    let mut repos: Vec<PathBuf> = args.operands.iter().map(PathBuf::from).collect();
-    if repos.is_empty() {
-        repos.push(PathBuf::from("."));
-    }
-    // One repository in which something is wrong does not keep the others from being compared.
-    let failed: Vec<BoltError> = repos.iter().filter_map(|path| migrate_repo(path, old.as_deref()).err().map(|e| e.prefix(path.display()))).collect();
-    BoltError::all(failed)
-}
-
-fn migrate_repo(path: &Path, old: Option<&Path>) -> Done {
-    let mut repo = GitRepo::open(Some(path)).map_err(BoltError::policy)?;
-    let options = Options { allow_shallow: true, old_stamps: true, v5: old, ..Options::default() };
-    let report = verify_repository(&mut repo, options).map_err(|e| keep_objects_of(&mut repo, e))?;
-    let mut lines = vec![
-        format!("objects:  {}", objects(&report)),
-        format!("notebook: as git-bolt 5 recorded them: {}, new in the Notebook of this repository: {}", report.in_v5, report.new),
-    ];
-    let done = migrate_rest(&mut repo, &mut lines).map_err(|e| keep_objects_of(&mut repo, e));
-    println!("{}: {}\n  {}", path.display(), if done.is_ok() { "OK" } else { "NOT DONE" }, lines.join("\n  "));
-    done
-}
-
-/// What there is to say about the tags and the lockfile.
-fn migrate_rest(repo: &mut GitRepo, lines: &mut Vec<String>) -> Done {
-    let tags = tag::count_tag_formats(repo)?;
-    lines.push(format!("tags:     with a digest of this version: {}, only of git-bolt 5: {}, only of an earlier version: {}", tags.b31, tags.v3, tags.h1));
-    let lockfile = repo.work_tree().map(|root| root.join(LOCKFILE_PATH));
-    if let Some(file) = lockfile.filter(|file| is_there(file) != Ok(false)) {
-        let rows = pins::parse_lockfile(&file).map_err(BoltError::policy)?;
-        if rows.values().any(|row| row.digest.format != Format::B31) {
-            lines.push(format!("lockfile: {LOCKFILE_PATH} has digests of an earlier version; `git bolt lock` writes them anew"));
-        }
-    }
-    Ok(())
 }

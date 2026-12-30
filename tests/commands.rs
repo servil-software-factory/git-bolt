@@ -5,12 +5,12 @@ use git_bolt::digest::{Format, Scope};
 use support::*;
 
 #[test]
-fn every_command_has_a_help_text_and_what_is_gone_says_what_to_use() {
+fn every_command_has_a_help_text_and_unknown_commands_fail() {
     let sandbox = Sandbox::new();
     let bolt = |args: &[&str]| sandbox.bolt(&sandbox.root, args);
     let overview = bolt(&[]).ok();
     let names: Vec<String> = overview.lines().filter_map(|line| line.strip_prefix("  git bolt ")?.split("  ").next()).map(str::to_owned).collect();
-    assert!(names.len() > 15 && names.contains(&"verify tag".to_owned()), "{names:?}");
+    assert!(names.len() >= 15 && names.contains(&"verify tag".to_owned()), "{names:?}");
     for name in &names {
         let words: Vec<&str> = name.split(' ').collect();
         let help = bolt(&[&["help"], &words[..]].concat()).ok();
@@ -26,20 +26,17 @@ fn every_command_has_a_help_text_and_what_is_gone_says_what_to_use() {
     for args in [&["version"][..], &["-V"], &["--version"]] {
         assert_eq!(bolt(args).ok(), version);
     }
-    for (args, instead) in [
-        (&["fsck"][..], "`git bolt fsck` is no longer there: `git bolt verify` does all of it"),
-        (&["scan", "--read-only"], "`git bolt verify` does all of it"),
-        (&["coverage"], "says how many branches and tags lead to a stamped commit"),
-        (&["policy", "--missing", "error"], "use `git config bolt.missing ignore|warn|error`"),
-        (&["verify", "history", "HEAD"], "`git bolt verify history` is no longer there: `git bolt check <commit>`"),
-        (&["help", "notebook"], "each repository has its own"),
-    ] {
-        assert_has(&bolt(args).fails(1), &[instead]);
-    }
     // A mistake is never taken for an alarm, which has exit code 2 or more.
-    for args in
-        [&["nothing"][..], &["help", "nothing"], &["check", "--nothing"], &["verify", "HEAD"], &["verify", "tag"], &["id", "a", "b"], &["lock", "--policy"]]
-    {
+    for args in [
+        &["nothing"][..],
+        &["help", "nothing"],
+        &["migrate"],
+        &["check", "--nothing"],
+        &["verify", "HEAD"],
+        &["verify", "tag"],
+        &["id", "a", "b"],
+        &["lock", "--policy"],
+    ] {
         bolt(args).fails(1);
     }
     assert_has(
@@ -150,7 +147,7 @@ fn a_closed_pipe_does_not_change_the_exit_code_and_a_full_disk_is_an_error() {
 fn errors_have_no_control_characters_in_them() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repo("repo");
-    for args in [&["migrate", "no\u{1b}[31m\u{7}such"][..], &["id", "no\u{1b}]0;title\u{7}such"], &["no\u{9b}such"], &["verify", "no\u{1b}such"]] {
+    for args in [&["id", "no\u{1b}]0;title\u{7}such"][..], &["no\u{9b}such"], &["verify", "no\u{1b}such"]] {
         let said = repo.bolt(args).fails(1);
         assert!(said.contains("such") && !said.chars().any(|c| c.is_control() && c != '\n'), "{said:?}");
     }
@@ -178,7 +175,7 @@ fn a_file_that_is_named_has_to_be_there() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repo("repo");
     repo.write(".github/workflows/ci.yml", format!("jobs:\n  a:\n    steps:\n      - uses: a/b@{}\n", "1".repeat(40)));
-    repo.write(".bolt/policy", "# git-bolt-policy-v2\nunlisted = ignore\n");
+    repo.write(".bolt/policy", "# git-bolt-policy-v3\nunlisted = ignore\n");
     repo.bolt(&["verify", "pins"]).ok();
     assert_has(&repo.bolt(&["verify", "pins", "--lockfile", ".bolt/pin.lock"]).fails(1), &["there is no lockfile .bolt/pin.lock"]);
     assert_has(&repo.bolt(&["verify", "pins", "--policy", ".bolt/polcy"]).fails(1), &["polcy"]);

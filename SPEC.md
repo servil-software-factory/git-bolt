@@ -226,11 +226,11 @@ This file records the digests of pinned repositories. Its first line is `# git-b
 - `<ID>` is the full commit (or tag) object ID.
 - `<scope>` says what the digest covers: `tree` is that of the directory of the commit that the ID leads to, and so of its files; `commit` is that of the commit and its full history.
 
-`git bolt lock` writes the rows in ascending order of repository URL and ID, one for each. It updates repositories referenced by `.github/workflows` or `--pin <repo-url>@<ID>` and preserves and verifies existing rows for other repositories (such as Cargo Git dependencies, submodules, or self-hosted repositories) unless `--prune` is passed. A reader skips empty lines and lines that begin with `#`, accepts any order, and refuses the file if another line does not have this form or if two rows for the same repository and ID differ. For backward compatibility, readers also accept legacy `# git-bolt-pins-v4` (`b31`), `# git-bolt-pins-v3`, and `# git-bolt-pins-v2` lockfiles (mapping their bare `owner/name` column to `https://github.com/<owner>/<name>`), and `git bolt lock` upgrades them to `# git-bolt-pins-v5`.
+`git bolt lock` writes the rows in ascending order of repository URL and ID, one for each. It updates repositories referenced by `.github/workflows` or `--pin <repo-url>@<ID>` and preserves and verifies existing rows for other repositories (such as Cargo Git dependencies, submodules, or self-hosted repositories) unless `--prune` is passed. A reader skips empty lines and lines that begin with `#`, accepts any order, and refuses the file if another line does not have this form or if two rows for the same repository and ID differ.
 
 ### 7.2 `.bolt/policy`
 
-People write this file. Its first line is `# git-bolt-policy-v3` (readers also accept legacy `# git-bolt-policy-v2`, mapping bare `owner/name` to `https://github.com/<owner>/<name>`). In the lines after it, any number of blanks (`SP` or `TAB`) can stand between two words, around the `=`, at the start and at the end. Empty lines and lines that begin with `#` are skipped. The others are rules, with `<repo-url>` as in §7.1:
+People write this file. Its first line is `# git-bolt-policy-v3`. In the lines after it, any number of blanks (`SP` or `TAB`) can stand between two words, around the `=`, at the start and at the end. Empty lines and lines that begin with `#` are skipped. The others are rules, with `<repo-url>` as in §7.1:
 
 | Line | Meaning for a pinned repository or workflow action |
 | --- | --- |

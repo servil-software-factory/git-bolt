@@ -8,9 +8,7 @@ pub mod policy;
 pub mod workflow;
 
 pub use crate::fsutil::is_there;
-pub use policy::{
-    LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, github_repo_url, parse_lockfile, parse_lockfile_with_version, parse_policy, repo_url, write_lockfile,
-};
+pub use policy::{LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, github_repo_url, parse_lockfile, parse_policy, repo_url, write_lockfile};
 pub use workflow::{Action, ActionsUsed, actions_used, scan_workflow};
 use workflow::{RemoteUses, scan_checkout_locals, scan_remote_tree};
 

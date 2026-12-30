@@ -2,7 +2,7 @@
 //! `tests/workflows.rs` has what the workflow files may look like.
 
 mod support;
-use git_bolt::digest::{Digest, Format, Scope};
+use git_bolt::digest::{Format, Scope};
 use std::fs;
 use support::*;
 
@@ -355,49 +355,20 @@ fn a_github_url_with_capitals_is_the_same_repository() {
     assert_eq!(pins.lockfile(), commit_row);
 }
 
-/// The files that earlier versions wrote are read, and `lock` writes them anew.
+/// Legacy lockfile (`v2`–`v4`) and policy (`v2`) headers are refused in v7.
 #[test]
-fn older_lockfiles_are_verified_in_their_own_format() {
+fn legacy_lockfile_and_policy_headers_are_refused() {
     let sandbox = Sandbox::new();
     let pins = Pins::new(&sandbox);
-    let (id, other) = (pins.act.id("HEAD"), pins.other.id("HEAD"));
-    pins.uses(&[&format!("acme/act@{id}"), &format!("acme/other@{other}")]);
-    let expected_v5 = format!("# git-bolt-pins-v5\n{}{}", row("act", &pins.act, &id, Scope::Tree), row("other", &pins.other, &other, Scope::Commit));
-    let v4 = format!(
-        "# git-bolt-pins-v4\nacme/act\t{id}\ttree\t{}\nacme/other\t{other}\tcommit\t{}\n",
-        pins.act.digest_as(&id, Scope::Tree, Format::B31),
-        pins.other.digest_as(&other, Scope::Commit, Format::B31)
-    );
-    pins.repo.write(".bolt/pins.lock", &v4);
-    pins.verify().ok();
-    pins.run(&["lock", "--check"]).fails(1);
-    pins.run(&["lock"]).ok();
-    assert_eq!(pins.lockfile(), expected_v5);
-
-    for (header, format) in [("# git-bolt-pins-v3", Format::V3), ("# git-bolt-pins-v2", Format::H1)] {
-        let digests = [pins.act.digest_as(&id, Scope::Tree, format), pins.other.digest_as(&other, Scope::Commit, format)];
-        let write = |digests: [Digest; 2]| {
-            pins.repo.write(
-                ".bolt/pins.lock",
-                format!("{header}\r\n\r\n# a comment\r\nacme/act\t{id}\ttree:{}\r\nacme/other\t{other}\tcommit:{}\r\n", digests[0], digests[1]),
-            );
-        };
-        write(digests);
-        let said = pins.verify().ok();
-        assert_has(&said, &[&format!("(lockfile, tree {})", digests[0]), &format!("(lockfile, commit {})", digests[1])]);
-        assert_has(&pins.run(&["lock", "--check"]).fails(1), &["is out of date (missing or older: 2, "]);
-        for wrong in 0..2 {
-            let mut changed = digests;
-            changed[wrong].bytes[0] ^= 1;
-            write(changed);
-            pins.verify().fails(2);
-            pins.run(&["lock"]).fails(2);
-            assert!(pins.lockfile().starts_with(header));
-        }
-        write(digests);
-        pins.run(&["lock"]).ok();
-        assert_eq!(pins.lockfile(), expected_v5);
+    let id = pins.act.id("HEAD");
+    pins.uses(&[&format!("acme/act@{id}")]);
+    for header in ["# git-bolt-pins-v4", "# git-bolt-pins-v3", "# git-bolt-pins-v2"] {
+        pins.repo.write(".bolt/pins.lock", format!("{header}\n"));
+        assert_has(&pins.verify().fails(1), &["the first line has to be `# git-bolt-pins-v5`"]);
+        assert_has(&pins.run(&["lock"]).fails(1), &["the first line has to be `# git-bolt-pins-v5`"]);
     }
+    pins.repo.write(".bolt/policy", "# git-bolt-policy-v2\nunlisted = ignore\n");
+    assert_has(&pins.verify().fails(1), &["the first line has to be `# git-bolt-policy-v3`"]);
 }
 
 #[test]
@@ -449,8 +420,6 @@ fn a_line_that_is_not_understood_is_an_error() {
         assert_has(&pins.verify().fails(1), &["policy:", why]);
     }
     pins.policy("  # comment\n\n \t\n\tpin   HTTPS://GITHUB.COM/acme/act.git\ttree \nunlisted=ignore\nsigned-tag https://code.example.org/acme/none\n");
-    pins.verify().ok();
-    pins.repo.write(".bolt/policy", "# git-bolt-policy-v2\npin ACME/act tree\nunlisted = ignore\n");
     pins.verify().ok();
     pins.run(&["verify", "pins", "--policy", "nowhere"]).fails(1);
     fs::rename(pins.repo.join(".bolt"), pins.repo.join("elsewhere")).unwrap();
@@ -624,7 +593,7 @@ fn a_backslash_in_a_local_action_or_symlinked_dot_github_is_refused() {
         fs::create_dir_all(outside.join("workflows")).unwrap();
         fs::write(outside.join("workflows/ci.yml"), "jobs:\n  a:\n    steps:\n      - uses: evil/act@main\n").unwrap();
         std::os::unix::fs::symlink(&outside, repo.join(".github")).unwrap();
-        repo.write(".bolt/policy", "# git-bolt-policy-v2\n");
+        repo.write(".bolt/policy", "# git-bolt-policy-v3\n");
         assert_has(&repo.bolt(&["verify", "pins"]).fails(1), &["symbolic link"]);
     }
 }
@@ -1006,9 +975,8 @@ fn repo_url_rejects_credential_smuggling_option_injection_and_malformed_authorit
 /// Regression tests for `git-bolt` Simplicity Audit PR #2:
 /// 1. Non-workflow lockfile rows enforce `.bolt/policy` `pin <repo> commit` and `signed-tag <repo>` (SPEC.md §7.2).
 /// 2. `git bolt lock --pin repo@oid2` preserves an existing `repo@oid1` row instead of clobbering it.
-/// 3. `git bolt lock --check` on a legacy v4 header explains the header upgrade rather than printing `0, 0`.
 #[test]
-fn non_workflow_policy_rules_and_additive_pin_and_legacy_check_msg() {
+fn non_workflow_policy_rules_and_additive_pin() {
     let sandbox = Sandbox::new();
     let dep = sandbox.repo("dep");
     let oid1 = dep.commit("lib.rs", "v1\n");
@@ -1036,15 +1004,4 @@ fn non_workflow_policy_rules_and_additive_pin_and_legacy_check_msg() {
     repo.write(".bolt/policy", &format!("# git-bolt-policy-v3\nsigned-tag {dep_url}\n"));
     let err_sig = repo.bolt(&["verify", "pins", "--map", &dep_map]).fails(1);
     assert_has(&err_sig, &["tag", dep_url]);
-
-    // 4. `git bolt lock --check` on a legacy v4 lockfile header explains the header upgrade clearly.
-    let v4_repo = sandbox.repo("legacy-check");
-    let act = sandbox.repo("act");
-    let act_oid = act.commit("action.yml", "name: act\nruns:\n  using: node20\n  main: index.js\n");
-    let act_b3 = act.digest_as(&act_oid, Scope::Tree, Format::B31);
-    v4_repo.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: acme/act@{act_oid}\n"));
-    v4_repo.write(".bolt/pins.lock", &format!("# git-bolt-pins-v4\nacme/act\t{act_oid}\ttree\t{act_b3}\n"));
-    let legacy_err = v4_repo.bolt(&["lock", "--check", "--map", "acme/act=../act"]).fails(1);
-    assert_has(&legacy_err, &["legacy lockfile header"]);
-    assert!(!legacy_err.contains("missing or older: 0, not needed: 0"), "must not emit 0/0 message: {legacy_err}");
 }

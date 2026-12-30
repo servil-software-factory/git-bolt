@@ -1,6 +1,6 @@
 //! Reads the command line by the table in `help.rs`, and makes the texts of `git bolt help` from it.
 
-use crate::help::{COMMANDS, EXIT_CODES, GONE};
+use crate::help::{COMMANDS, EXIT_CODES};
 use git_bolt::error::BoltError;
 use std::ops::RangeInclusive;
 
@@ -183,10 +183,7 @@ fn help(name: &str) -> Option<String> {
 
 /// Runs a command, or returns the text that was asked for.
 pub fn run(words: &[String]) -> Result<Option<String>, BoltError> {
-    let no_command = |name: &str| match GONE.iter().find(|(gone, _)| *gone == name) {
-        Some((_, instead)) => BoltError::policy(format!("`git bolt {name}` is no longer there: {instead}")),
-        None => BoltError::policy(format!("there is no command {name:?}\n\n{}", overview())),
-    };
+    let no_command = |name: &str| BoltError::policy(format!("there is no command {name:?}\n\n{}", overview()));
     let first = match words.first().map(String::as_str) {
         None | Some("-h" | "--help") => return Ok(Some(overview())),
         Some("help") if words.len() == 1 => return Ok(Some(overview())),
@@ -201,7 +198,6 @@ pub fn run(words: &[String]) -> Result<Option<String>, BoltError> {
     let named = |name: &str| COMMANDS.iter().find(|command| command.name == name);
     let (command, rest) = match (two.as_deref().and_then(named), named(first)) {
         (Some(command), _) => (command, &words[2..]),
-        (None, _) if two.as_deref().is_some_and(|two| GONE.iter().any(|(gone, _)| *gone == two)) => return Err(no_command(two.as_deref().unwrap_or_default())),
         (None, Some(command)) => (command, &words[1..]),
         (None, None) => return Err(no_command(first)),
     };

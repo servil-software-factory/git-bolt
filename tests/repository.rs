@@ -222,7 +222,7 @@ fn verify_looks_at_everything_that_is_in_use() {
     let said = repo.bolt(&["verify"]).ok();
     assert!(said.contains("on a commit with a complete stamp: 0") && !said.contains("note:"), "there is one further back: {said}");
     repo.git(&["branch", "-D", "stamped"]);
-    repo.write(".bolt/pins.lock", "# git-bolt-pins-v4\n");
+    repo.write(".bolt/pins.lock", "# git-bolt-pins-v5\n");
     assert!(!repo.bolt(&["verify"]).ok().contains("note:"), "there is a lockfile");
     fs::remove_dir_all(repo.join(".bolt")).unwrap();
 

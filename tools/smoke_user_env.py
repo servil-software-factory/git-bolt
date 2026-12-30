@@ -205,7 +205,7 @@ def without_stamps(s):
     s.git("mine", "bolt", "lock", *remote)
     s.git("mine", "bolt", "verify", "pins", *remote)
     if shutil.which("ssh-keygen"):
-        (s.top / "mine/.bolt/policy").write_text("# git-bolt-policy-v2\nsigned-tag acme/project\n", encoding="utf-8")
+        (s.top / "mine/.bolt/policy").write_text("# git-bolt-policy-v3\nsigned-tag https://github.com/acme/project\n", encoding="utf-8")
         s.git("mine", "bolt", "verify", "pins", *remote)
     print("  actions: a lockfile and a policy")
 

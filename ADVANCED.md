@@ -9,7 +9,6 @@ You do not need anything on this page to use `git-bolt`. The [README](README.md)
 - [Shallow and partial clones](#shallow-and-partial-clones)
 - [Settings](#settings)
 - [For scripts](#for-scripts)
-- [From version 5](#from-version-5)
 
 ## Stamps
 
@@ -81,7 +80,7 @@ This applies to Git dependencies (`git = "...", tag = "..."`), not crates.io tar
 
 ## Rules for actions
 
-Without a policy, every action that your workflows use has to be in `.bolt/pins.lock`. In `.bolt/policy`, you can set host-neutral rules for any Git repository URL (with no implicit default host; legacy `# git-bolt-policy-v2` files using `owner/name` are still accepted on read):
+Without a policy, every action that your workflows use has to be in `.bolt/pins.lock`. In `.bolt/policy`, you can set host-neutral rules for any Git repository URL (with no implicit default host):
 
 ```text
 # git-bolt-policy-v3
@@ -147,7 +146,6 @@ And these are environment variables:
 | `GIT_BOLT_NO_CACHE=1` | The hooks verify everything again. |
 | `GIT_BOLT_SINGLE_THREAD=1` | Use one Git process at a time to read a large history. |
 | `GIT_BOLT_REAL_GIT=<path>` | Use this Git, and not the first one in `PATH`. |
-| `GIT_BOLT_NOTEBOOK=<path>` | Where `git bolt migrate` finds the version 5 Notebook. |
 
 ## For scripts
 
@@ -180,14 +178,4 @@ Please ignore fields and codes that you do not know, and look at the exit code a
 
 ## From version 5
 
-**Upgrade on all machines before you make the first tag or lockfile with version 6.** Version 5 does not recognize version 6 digests and refuses them. With version 5 hooks, `git fetch` fails as soon as there is such a tag. In commits that version 6 has stamped, version 5 sees no stamp. So it refuses them if `bolt.missing` is `error`.
-
-1. `cargo install git-bolt --locked`
-2. Run `git bolt enable` again, with the same options as before. `--stamp-commits` now also needs `--local` or `--global`.
-3. In each repository, run `git bolt migrate`. It compares the repository with the version 5 Notebook, which all repositories shared, and makes a new Notebook for this repository. It also says which tags and locked actions still have older digests.
-4. Where there is a lockfile, run `git bolt lock`. It verifies each old digest before it writes the new one.
-5. When all repositories are done, delete the old Notebook. It is in `~/.local/share/git-bolt/notebook`, or in `%LOCALAPPDATA%\git-bolt\notebook` on Windows. Version 7 will no longer recognize it.
-
-You do not have to make old tags again: `git-bolt` will verify the digests of all earlier versions forever.
-
-Version 6 digests end in `1` or `h`. Version 5 digests end in `0` or `g`. Some commands are gone. [The changelog](CHANGELOG.md) says what to use instead. So does `git-bolt` if you type one of the old commands.
+Migration from version 5 (`migrate`, the shared version 5 Notebook, and legacy lockfile/policy headers `# git-bolt-pins-v2..v4` / `# git-bolt-policy-v2`) was retired in version 7.0.0. Tags written by all earlier versions remain verifiable forever.

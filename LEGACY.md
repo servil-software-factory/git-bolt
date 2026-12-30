@@ -1,6 +1,6 @@
 # The formats before `git-bolt` 6
 
-`git-bolt` 6 can verify the digests that its earlier versions gave, by the rules that held then. It will always be able to: they are in the names of tags that were published, and nobody can change these any more. It writes none of this, and only looks at it where a tag, a lockfile or `--expect` states such a digest, and in `git bolt migrate`. Other programs can leave all of it out.
+`git-bolt` verifies the digests that its earlier versions gave to tags and commits, by the rules that held then. It will always be able to: they are in the names of tags that were published, and nobody can change these any more. It writes none of this, and only looks at it where a tag or `--expect` states such a digest. Other programs can leave all of it out.
 
 This document only says what is different from [SPEC.md](SPEC.md), and uses its terms. The complete old documents are in [version 5.1.0](https://github.com/servil-software-factory/git-bolt/tree/v5.1.0%2Bb3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40): `SPEC.md` for `blake3`, and `SPEC-v3.md` for `blake3-v3`. The programs that made the test vectors are there too, in `tools/`.
 
@@ -45,8 +45,6 @@ The commit has no digest in either of the two formats if one of these fields has
 - If `bolt-tree` has the ID of the directory of the commit, the `bolt-gitlink` fields are `G`. For a `blake3` digest, the digests in `bolt-tree` and in each `bolt-parent` also have to be right, in this commit and in all of its history. If one is not, this is exit code 2.
 - If it has another ID, someone changed the commit after it was stamped. The fields then say nothing, and `G` is empty.
 
-`git bolt migrate` verifies all stamps of this kind once, by computing the `blake3` digest of everything that a ref leads to. Nothing else in version 6 looks at them unasked.
-
 ### 2.2 `bolt-links blake3-v3`
 
 Versions 3 to 5 wrote a line like the one in SPEC.md §4, with `blake3-v3` in place of `b31`, with digests of 64 hexadecimal digits, and after the parents with parts `g=<ID>:<digest>` for submodules.
@@ -63,25 +61,6 @@ What SPEC.md §5 says also holds for these digests:
 - `Bolt-Tree:` and `Bolt-Commit:` can state a digest in each of the formats.
 - A digest is always compared with the one that is computed by the rules of its own format. The name of a ref and the tag object that it leads to can state digests in different formats; each is checked.
 
-## 4. Lockfiles
+## 4. Retired in v7
 
-The first line shows the version. In both older ones a row has three columns:
-
-```text
-# git-bolt-pins-v3
-<repository> TAB <ID> TAB <scope>:b3:<52 characters>
-
-# git-bolt-pins-v2
-<repository> TAB <ID> TAB <scope>:blake3:<64 hexadecimal digits>
-```
-
-A row for a URL in place of `owner/name` is refused, as in SPEC.md §7.1. `git bolt lock` checks each row that it still needs by its own format, and then writes the whole file anew in the current one.
-
-## 5. The Notebook
-
-Up to version 5, `git-bolt` had one Notebook for all repositories of a user. It is a directory in one of these places:
-
-- `$GIT_BOLT_NOTEBOOK`
-- `git-bolt/notebook` in `$XDG_DATA_HOME`, in `%LOCALAPPDATA%` on Windows, or in `~/.local/share`
-
-`git bolt migrate` compares a repository with it. It reads `<00..ff>.nb`, `<00..ff>.tsv` and `wal.nb`, and never changes them. Nothing else in version 6 uses that directory, and version 7 will not know it any more.
+Legacy lockfile headers (`# git-bolt-pins-v2`, `# git-bolt-pins-v3`, `# git-bolt-pins-v4`), the legacy policy header (`# git-bolt-policy-v2`), the shared git-bolt 5 Notebook, and the `migrate` subcommand were retired in `git-bolt` 7.0.0.

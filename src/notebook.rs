@@ -10,8 +10,6 @@
 //! `base.follows` if power failed after `base` was replaced and before `log` was removed). Anything
 //! else that does not fit is damage.
 
-pub mod v5;
-
 use crate::canonical::hash_with_context;
 use crate::digest::{B3Digest, Digest};
 use crate::error::BoltError;

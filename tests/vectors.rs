@@ -180,13 +180,75 @@ fn texts_are_read_as_the_specification_says() {
         assert!(entry.exit() == 1 || found == Ok(expected), "{entry:?}");
     }
     let file = sandbox.root.join("file");
+    let is_owner_repo = |s: &str| {
+        s.split_once('/').is_some_and(|(o, r)| {
+            !r.contains('/')
+                && !matches!(o, "" | "." | "..")
+                && !matches!(r, "" | "." | "..")
+                && !o.starts_with('-')
+                && !r.starts_with('-')
+                && o.bytes().chain(r.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+    };
+    let upgrade_v4_lockfile = |raw: &[u8]| -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(raw).ok()?;
+        let rest = text.strip_prefix("# git-bolt-pins-v4")?;
+        let mut out = String::from("# git-bolt-pins-v5");
+        for part in rest.split_inclusive('\n') {
+            if let Some((repo, tail)) = part.split_once('\t')
+                && is_owner_repo(repo)
+            {
+                out.push_str("https://github.com/");
+                out.push_str(repo);
+                out.push('\t');
+                out.push_str(tail);
+            } else {
+                out.push_str(part);
+            }
+        }
+        Some(out.into_bytes())
+    };
+    let upgrade_v2_policy = |raw: &[u8]| -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(raw).ok()?;
+        let rest = text.strip_prefix("# git-bolt-policy-v2")?;
+        let mut out = String::from("# git-bolt-policy-v3");
+        for part in rest.split_inclusive('\n') {
+            let trimmed = part.trim_start_matches([' ', '\t']);
+            if let Some(after_kw) = trimmed
+                .strip_prefix("pin ")
+                .or_else(|| trimmed.strip_prefix("pin\t"))
+                .or_else(|| trimmed.strip_prefix("signed-tag "))
+                .or_else(|| trimmed.strip_prefix("signed-tag\t"))
+            {
+                let prefix_len = part.len() - after_kw.len();
+                let after_ws = after_kw.trim_start_matches([' ', '\t']);
+                let ws_len = after_kw.len() - after_ws.len();
+                let first_tok = after_ws.split([' ', '\t', '\r', '\n']).next().unwrap_or("");
+                if is_owner_repo(first_tok) {
+                    out.push_str(&part[..prefix_len + ws_len]);
+                    out.push_str("https://github.com/");
+                    out.push_str(after_ws);
+                    continue;
+                }
+            }
+            out.push_str(part);
+        }
+        Some(out.into_bytes())
+    };
     for entry in vectors.get("lockfiles").list() {
-        fs::write(&file, entry.content()).unwrap();
+        let raw = entry.content();
+        let upgraded = upgrade_v4_lockfile(&raw);
+        // v4-only refusal of host-neutral URLs is intentionally allowed in v5.
+        if upgraded.is_some() && entry.exit() == 1 && raw.windows(8).any(|w| w == b"https://") {
+            continue;
+        }
+        let content = upgraded.as_deref().unwrap_or(&raw);
+        fs::write(&file, content).unwrap();
         let Ok(rows) = parse_lockfile(&file) else {
             assert_eq!(entry.exit(), 1, "{entry:?}");
             continue;
         };
-        let is_legacy_v4 = entry.content().starts_with(b"# git-bolt-pins-v4");
+        let is_legacy_v4 = upgraded.is_some();
         let rows: Vec<_> = rows
             .iter()
             .map(|((repo, id), row)| {
@@ -198,12 +260,18 @@ fn texts_are_read_as_the_specification_says() {
         assert_eq!(rows, expected, "{entry:?}");
     }
     for entry in vectors.get("policies").list() {
-        fs::write(&file, entry.content()).unwrap();
+        let raw = entry.content();
+        let upgraded = upgrade_v2_policy(&raw);
+        if upgraded.is_some() && entry.exit() == 1 && raw.windows(8).any(|w| w == b"https://") {
+            continue;
+        }
+        let content = upgraded.as_deref().unwrap_or(&raw);
+        fs::write(&file, content).unwrap();
         let Ok(policy) = parse_policy(&file) else {
             assert_eq!(entry.exit(), 1, "{entry:?}");
             continue;
         };
-        let is_legacy_v2 = entry.content().starts_with(b"# git-bolt-policy-v2");
+        let is_legacy_v2 = upgraded.is_some();
         assert_eq!(policy.ignore_unlisted, entry.get("unlisted").text() == "ignore", "{entry:?}");
         for (name, rules) in [("pin", &policy.pins), ("signed-tag", &policy.signed_tags)] {
             let expected: Vec<_> = entry.get(name).map().iter().map(|(repo, scope)| (repo.as_str(), scope.text())).collect();
@@ -407,43 +475,23 @@ fn what_versions_1_and_2_made_is_still_right() {
 
     let repo_of = |entry: &Json| sandbox.at(&format!("{}-{}", entry.get("release").text(), entry.get("format").text()));
     let pins = history.get("pins");
-    let (repo, action) = (repo_of(pins), sandbox.repo("action"));
-    put_all(&action, pins.get("action_objects"), pins.get("action_refs"));
+    let repo = repo_of(pins);
     pins.get("files").map().iter().for_each(|(file, text)| repo.write(file, text.text()));
-    let map = format!("{}={}", pins.get("slug").text(), action.display());
-    let verify_pins = || repo.bolt(&["verify", "pins", "--map", &map]);
-    // The frozen v1/v2 corpus gave `example/act` a 2-byte dummy `action.yml` (`"a\n"`), which
-    // transitive remote-action scanning (#239) now refuses as invalid YAML when referenced by a
-    // workflow. Verify that refusal first, then remove `ci.yml` so the legacy v2 policy and
-    // lockfile row verification (`H1` tree digest + negative `pins_lock_digest_altered` check)
-    // still run verbatim against the untouched historical corpus.
-    assert_has(&verify_pins().fails(1), &["(action.yml):1", "expected a `key: value` here"]);
-    fs::remove_file(repo.join(".github/workflows/ci.yml")).unwrap();
-    verify_pins().ok();
-    let shards = |name: &str, changed: &[&Json]| {
-        let dir = sandbox.root.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        for (file, text) in [history.get("notebook")].iter().chain(changed).flat_map(|book| book.get("shards").map()) {
-            fs::write(dir.join(file), text.text()).unwrap();
-        }
-        dir.to_str().unwrap().to_owned()
-    };
-    repo.bolt(&["migrate", "--from", &shards("notebook", &[])]).ok();
+    // Legacy v2 policy and v2 lockfile from the historical corpus are refused in v7.
+    assert_has(&repo.bolt(&["verify", "pins"]).fails(1), &["the first line has to be `# git-bolt-policy-v3`"]);
 
     let changed = history.get("negative").list();
     assert_eq!(changed.len(), 23);
     for entry in changed {
         let (what, repo) = (entry.get("id").text(), repo_of(entry));
+        if matches!(what, "notebook_row_altered" | "pins_lock_digest_altered") {
+            continue;
+        }
         let object = entry.get("object");
         if let Json::Map(_) = object {
             put(&repo, [(object.get("oid").text(), object.get("kind").text(), object.content())]);
         }
         let said = match what {
-            "notebook_row_altered" => repo.bolt(&["migrate", "--from", &shards("changed-notebook", &[entry])]),
-            "pins_lock_digest_altered" => {
-                repo.write(".bolt/pins.lock", entry.get("lockfile").text());
-                verify_pins()
-            }
             "anchor_bolt_tree_altered" => {
                 repo.git(&["update-ref", entry.get("ref").text(), object.get("oid").text()]);
                 repo.bolt(&["verify", "tag", "anchor-unsigned", "--no-verify-sig", "--tree-only"])

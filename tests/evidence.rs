@@ -30,16 +30,14 @@ fn with_wrong_record<'a>(sandbox: &'a Sandbox, name: &str) -> (Repo<'a>, String)
 #[test]
 fn a_copy_is_kept_of_what_is_not_as_recorded() {
     let sandbox = Sandbox::new();
-    for command in ["verify", "migrate"] {
-        let (repo, file) = with_wrong_record(&sandbox, command);
-        let said = repo.bolt(&[command]).fails(2);
-        assert_has(&said, &[RECORDED, &format!("bolt-evidence: blob {file}\n"), NEXT]);
-        let kept = copies(&repo);
-        assert_eq!(kept.iter().map(|copy| (copy.oid.to_hex(), copy.kind)).collect::<Vec<_>>(), [(file, ObjKind::Blob)], "{command}");
-        assert_eq!(fs::read(&kept[0].path).unwrap(), b"the bytes of a file\n");
-        repo.bolt(&[command]).fails(2);
-        assert_eq!(copies(&repo), kept, "another time it is the same copy");
-    }
+    let (repo, file) = with_wrong_record(&sandbox, "verify");
+    let said = repo.bolt(&["verify"]).fails(2);
+    assert_has(&said, &[RECORDED, &format!("bolt-evidence: blob {file}\n"), NEXT]);
+    let kept = copies(&repo);
+    assert_eq!(kept.iter().map(|copy| (copy.oid.to_hex(), copy.kind)).collect::<Vec<_>>(), [(file, ObjKind::Blob)]);
+    assert_eq!(fs::read(&kept[0].path).unwrap(), b"the bytes of a file\n");
+    repo.bolt(&["verify"]).fails(2);
+    assert_eq!(copies(&repo), kept, "another time it is the same copy");
     // And when the object comes with a fetch.
     let (origin, clone) = (sandbox.repo("origin"), sandbox.repo("clone"));
     origin.commit("data.txt", "the bytes of a file\n");
@@ -183,7 +181,7 @@ fn a_copy_is_kept_of_a_commit_and_its_directory_that_are_not_as_stated() {
     // The repository of a pinned action is there only for a moment. The copies are in the one with the workflow.
     let consumer = sandbox.repo("consumer");
     consumer.write(".github/workflows/ci.yml", format!("jobs:\n  build:\n    steps:\n      - uses: acme/act@{commit}\n"));
-    consumer.write(".bolt/pins.lock", format!("# git-bolt-pins-v4\nacme/act\t{commit}\ttree\t{wrong}\n"));
+    consumer.write(".bolt/pins.lock", format!("# git-bolt-pins-v5\nhttps://github.com/acme/act\t{commit}\ttree\t{wrong}\n"));
     // Git runs elsewhere, but the path is meant from here.
     assert_has(&consumer.bolt(&["verify", "pins", "--map", "acme/act=../source"]).fails(2), &[STATED, "consumer/.git/bolt-evidence: ", NEXT]);
     assert_eq!(copied_ids(&consumer), both);

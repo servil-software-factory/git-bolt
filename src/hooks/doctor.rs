@@ -8,7 +8,7 @@ use crate::error::BoltError;
 use crate::evidence::Evidence;
 use crate::fsutil::is_there;
 use crate::git::{COMPAT_FORMAT, GitOid, GitRepo, ObjKind, is_executable_file, parse_commit, read_setting, resolve_real_git, scrubbed_git_cmd};
-use crate::notebook::{Notebook, v5};
+use crate::notebook::Notebook;
 use crate::pins::{LOCKFILE_PATH, POLICY_PATH, parse_lockfile, parse_policy};
 use crate::refs::MissingPolicy;
 use crate::text::{count, json_string, sanitize_for_tty, show_path};
@@ -129,12 +129,6 @@ const NOTEBOOK_DAMAGED: Finding = finding(
     Fail,
     "The Notebook of this repository is damaged, or cannot be read",
     Some("Inspect or remove the damaged bolt-notebook directory, then run `git bolt verify` to rebuild it"),
-);
-const NOTEBOOK_V5: Finding = finding(
-    "notebook.pre_b31",
-    Info,
-    "There is a Notebook of git-bolt 5, which this version does not use",
-    Some("Run `git bolt migrate` in each repository to compare it with that, then delete it"),
 );
 const EVIDENCE_KEPT: Finding = finding(
     "evidence.kept",
@@ -308,9 +302,6 @@ fn examine_settings(report: &mut DoctorReport, git: &Path) -> Option<ignore::Ign
             None
         }
     };
-    if let Some(old) = v5::default_path().filter(|path| v5::exists_at(path)) {
-        report.add(&NOTEBOOK_V5, old.display());
-    }
     loaded
 }
 

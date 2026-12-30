@@ -14,17 +14,7 @@ pub const POLICY_PATH: &str = ".bolt/policy";
 pub const LOCKFILE_PATH: &str = ".bolt/pins.lock";
 
 const POLICY_HEADER: &str = "# git-bolt-policy-v3";
-const POLICY_HEADERS: [(&str, bool); 2] = [(POLICY_HEADER, false), ("# git-bolt-policy-v2", true)];
 const LOCKFILE_HEADER: &str = "# git-bolt-pins-v5";
-/// The first line shows the format of the digests and whether column 1 holds host-neutral URLs
-/// (`legacy_repo = false`, v5+) or legacy GitHub `owner/name` (`legacy_repo = true`, v2..=v4).
-/// Only the current format (`# git-bolt-pins-v5`) is written.
-const LOCKFILE_HEADERS: [(&str, Format, bool); 4] = [
-    (LOCKFILE_HEADER, Format::B31, false),
-    ("# git-bolt-pins-v4", Format::B31, true),
-    ("# git-bolt-pins-v3", Format::V3, true),
-    ("# git-bolt-pins-v2", Format::H1, true),
-];
 
 /// The only white space in a policy. Rust's `trim` would take more, such as a no-break space.
 const BLANK: [char; 2] = [' ', '\t'];
@@ -142,12 +132,6 @@ pub fn repo_url(text: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{canon_auth}/{canon_path}"))
 }
 
-/// Parses a repository target: accepts an explicit host-neutral URL, or (when `legacy_repo` is true)
-/// a legacy GitHub `owner/name` shorthand mapped to `https://github.com/<owner>/<name>`.
-fn parse_repo(text: &str, legacy_repo: bool) -> Result<String, String> {
-    if legacy_repo { github_repo_url(text) } else { repo_url(text) }
-}
-
 /// What `.bolt/policy` asks for. Without that file, every action needs a row in the lockfile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -184,15 +168,17 @@ impl Policy {
     }
 }
 
-/// Reads the first line with `header`, and the others with `line`, without those that are empty or a
-/// comment.
-fn read_lines<H: Copy>(path: &Path, header: impl FnOnce(&str) -> Result<H, String>, mut line: impl FnMut(H, &str) -> Result<(), String>) -> Result<(), String> {
+/// Checks that the first line equals `expected_header`, and parses each remaining non-empty,
+/// non-comment line with `line`.
+fn read_lines(path: &Path, expected_header: &str, mut line: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let text = read_text_file(path)?;
     let blame = |n: usize, why: String| format!("{}:{}: {why}", path.display(), n + 1);
     let mut lines = text.split('\n').map(|text| text.strip_suffix('\r').unwrap_or(text)).enumerate();
-    let first = header(lines.next().map_or("", |(_, text)| text)).map_err(|why| blame(0, why))?;
+    if lines.next().map_or("", |(_, text)| text) != expected_header {
+        return Err(blame(0, format!("the first line has to be `{expected_header}`")));
+    }
     for (n, text) in lines.filter(|(_, text)| !text.is_empty() && !text.starts_with('#')) {
-        line(first, text).map_err(|why| blame(n, why))?;
+        line(text).map_err(|why| blame(n, why))?;
     }
     Ok(())
 }
@@ -200,10 +186,7 @@ fn read_lines<H: Copy>(path: &Path, header: impl FnOnce(&str) -> Result<H, Strin
 pub fn parse_policy(path: &Path) -> Result<Policy, String> {
     let mut policy = Policy::default();
     let mut unlisted = false;
-    let header = |line: &str| {
-        POLICY_HEADERS.iter().find(|(h, _)| *h == line).map(|(_, legacy)| *legacy).ok_or_else(|| format!("the first line has to be `{POLICY_HEADER}`"))
-    };
-    read_lines(path, header, |legacy_repo, line| {
+    read_lines(path, POLICY_HEADER, |line| {
         let line = line.trim_matches(BLANK);
         if line.is_empty() || line.starts_with('#') {
             return Ok(());
@@ -225,50 +208,33 @@ pub fn parse_policy(path: &Path) -> Result<Policy, String> {
             }
         };
         let rules = if kind == "pin" { &mut policy.pins } else { &mut policy.signed_tags };
-        if rules.insert(parse_repo(repo, legacy_repo)?, scope).is_some() { Err(format!("a second `{kind}` rule for {repo}")) } else { Ok(()) }
+        if rules.insert(repo_url(repo)?, scope).is_some() { Err(format!("a second `{kind}` rule for {repo}")) } else { Ok(()) }
     })?;
     Ok(policy)
 }
 
-/// Parses a lockfile and also reports whether its header is already the current version (`# git-bolt-pins-v5`).
-pub fn parse_lockfile_with_version(path: &Path) -> Result<(Lockfile, bool), String> {
+pub fn parse_lockfile(path: &Path) -> Result<Lockfile, String> {
     let mut rows = Lockfile::new();
-    let mut is_current = false;
-    let header = |line: &str| {
-        let known = LOCKFILE_HEADERS.iter().find(|(header, _, _)| *header == line);
-        is_current = line == LOCKFILE_HEADER;
-        known.map(|(_, format, legacy)| (*format, *legacy)).ok_or_else(|| format!("the first line has to be `{LOCKFILE_HEADER}`"))
-    };
-    read_lines(path, header, |(format, legacy_repo), line| {
-        let (key, row) = parse_row(line, format, legacy_repo)?;
+    read_lines(path, LOCKFILE_HEADER, |line| {
+        let (key, row) = parse_row(line)?;
         match rows.insert(key, row) {
             Some(other) if other != row => Err("another row says something else about the same pin".to_owned()),
             _ => Ok(()),
         }
     })?;
-    Ok((rows, is_current))
+    Ok(rows)
 }
 
-pub fn parse_lockfile(path: &Path) -> Result<Lockfile, String> {
-    parse_lockfile_with_version(path).map(|(rows, _)| rows)
-}
-
-fn parse_row(line: &str, format: Format, legacy_repo: bool) -> Result<((String, GitOid), Row), String> {
+fn parse_row(line: &str) -> Result<((String, GitOid), Row), String> {
     let columns: Vec<&str> = line.split('\t').collect();
-    let (repo, id, scope, digest) = match (&columns[..], format) {
-        ([repo, id, scope, digest], Format::B31) => (repo, id, *scope, *digest),
-        // Before version 6, the last two were one.
-        ([repo, id, last], Format::V3 | Format::H1) => {
-            let (scope, digest) = last.split_once(':').ok_or("expected `tree:` or `commit:` before the digest")?;
-            (repo, id, scope, digest)
-        }
-        _ => return Err("expected <repo-url>, an ID, `tree` or `commit`, and a digest, with one tab between them".to_owned()),
+    let [repo, id, scope, digest] = columns[..] else {
+        return Err("expected <repo-url>, an ID, `tree` or `commit`, and a digest, with one tab between them".to_owned());
     };
     let digest: Digest = digest.parse()?;
-    if digest.format != format {
+    if digest.format != Format::B31 {
         return Err(format!("{digest} is a digest of another version than the first line says"));
     }
-    Ok(((parse_repo(repo, legacy_repo)?, GitOid::from_hex_auto(id)?), Row { scope: scope.parse()?, digest }))
+    Ok(((repo_url(repo)?, GitOid::from_hex_auto(id)?), Row { scope: scope.parse()?, digest }))
 }
 
 pub fn write_lockfile(path: &Path, rows: &Lockfile) -> Result<(), String> {
