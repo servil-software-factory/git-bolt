@@ -184,7 +184,7 @@ fn what_the_program_prints_and_writes_is_described() {
     repo.bolt(&["verify"]).fails(2);
     let written = fs::read_dir(repo.git_dir()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| name.contains("bolt"));
     let written: Vec<String> = written.collect();
-    assert_eq!(written.len(), 4, "{written:?}");
+    assert_eq!(written.len(), 5, "{written:?}");
     for name in written {
         assert!(security.contains(&format!("| `{name}/` |")) || security.contains(&format!("| `{name}` |")), "{name} is not in SECURITY.md");
     }

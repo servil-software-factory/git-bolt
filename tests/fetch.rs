@@ -94,21 +94,21 @@ fn what_is_fetched_is_verified_and_recorded() {
 fn a_ref_to_something_wrong_is_never_written() {
     let sandbox = Sandbox::new();
     for (n, git) in gits().iter().enumerate() {
-        // A tag that states another digest. The branch may come through: nothing is wrong with it.
+        // A tag that states another digest: under `--atomic`, neither the tag nor the branch is written.
         let pair = Pair::new(&sandbox, git, &format!("tag-{n}"));
         let two = pair.up.commit("file", "two");
         pair.tag("v-forged", &wrong_digest());
         let said = pair.bolt(&["fetch", "origin", "--tags"]).fails(2);
         assert_has(&said, &["v-forged", "this fetch was refused"]);
         assert_eq!(said.matches(STATED).count(), 1, "{said}");
-        assert!(pair.at("refs/tags/v-forged").is_none() && !pair.fetch_head().exists());
-        assert_eq!(pair.is_recorded(&two), pair.at("origin/main") == Some(two), "recorded only if it was accepted");
+        assert!(pair.at("refs/tags/v-forged").is_none() && pair.at("origin/main") != Some(two.clone()) && !pair.fetch_head().exists());
+        assert!(!pair.is_recorded(&two), "atomic rejection must not commit or record sibling refs");
 
         // Something else was recorded for the commit, so no ref to it is written, whichever is asked for.
         let pair = Pair::new(&sandbox, git, &format!("record-{n}"));
         pair.down.record(ObjKind::Commit, &pair.up.commit("file", "two"), [7; 32]);
         let before = pair.down.refs();
-        for args in [&["fetch"][..], &["fetch", "origin", "main:refs/heads/fetched"], &["fetch", "--all"], &["fetch", "--force", "origin", "main:copy"]] {
+        for args in [&["fetch"][..], &["fetch", "origin", "main:refs/heads/fetched"], &["fetch", "--force", "origin", "main:copy"]] {
             assert_eq!(pair.bolt(args).fails(2).matches(RECORDED).count(), 1, "{args:?}");
             assert_eq!(pair.down.refs(), before, "{args:?}");
             assert!(!pair.fetch_head().exists());
@@ -307,20 +307,41 @@ fn what_is_in_fetch_head_is_no_local_work() {
     assert_has(&pair.bolt(&["verify"]).fails(1), &["git-bolt: warning: the commit of ref FETCH_HEAD has no stamp\n", "malformed digest in the name"]);
 }
 
-/// Then `FETCH_HEAD` is from an earlier fetch, and that is no reason to delete it.
+/// Unsupported non-atomic / dry-run / multi-remote / no-FETCH_HEAD flags are refused up front
+/// without touching `FETCH_HEAD`, refs, or `.git/objects`.
 #[test]
-fn a_fetch_that_leaves_fetch_head_alone_leaves_it_alone() {
+fn unsupported_fetch_flags_fail_closed_and_leave_fetch_head_alone() {
     let sandbox = Sandbox::new();
     for (n, git) in gits().iter().enumerate() {
         let pair = Pair::new(&sandbox, git, &n.to_string());
         pair.bolt(&["fetch", "-q", "origin", "main"]).ok();
         let before = fs::read(pair.fetch_head()).unwrap();
-        pair.up.commit("file", "two");
+        let before_refs = pair.down.refs();
+        let two = pair.up.commit("file", "two");
         pair.tag("v-forged", &wrong_digest());
-        for option in ["--no-write-fetch-head", "--no-write-f"] {
-            assert_has(&pair.bolt(&["fetch", option, "origin", "--tags"]).fails(2), &["v-forged", "Nothing of it is in FETCH_HEAD."]);
-            assert_eq!(fs::read(pair.fetch_head()).unwrap(), before, "{option}");
+        for (args, expected) in [
+            (&["fetch", "--dry-run", "origin", "--tags"][..], "--dry-run"),
+            (&["fetch", "--dr", "origin"], "--dry-run"),
+            (&["fetch", "--no-write-fetch-head", "origin", "--tags"], "--no-write-fetch-head"),
+            (&["fetch", "--no-write-f", "origin", "--tags"], "--no-write-fetch-head"),
+            (&["fetch", "--no-atomic", "origin", "--tags"], "--no-atomic"),
+            (&["fetch", "--all"], "--all or --multiple"),
+            (&["fetch", "--multiple", "origin"], "--all or --multiple"),
+            (&["fetch", "--m", "origin"], "--all or --multiple"),
+            (&["fetch", "-m", "origin"], "--all or --multiple"),
+            (&["fetch", "-fm", "origin"], "--all or --multiple"),
+            (&["fetch", "--append", "origin"], "--append"),
+            (&["fetch", "-a", "origin"], "--append"),
+            (&["fetch", "--negotiate-only", "origin"], "--negotiate-only"),
+            (&["fetch", "origin", "-o"], "requires a value"),
+            (&["fetch", "origin", "--su"], "requires a value"),
+        ] {
+            assert_has(&pair.bolt(args).fails(1), &[expected]);
+            assert_eq!(fs::read(pair.fetch_head()).unwrap(), before, "{args:?}");
+            assert_eq!(pair.down.refs(), before_refs, "{args:?}");
+            assert_object_absent(&pair.down, &two, &format!("{args:?}"));
         }
+        // Last-one-wins negation still verifies and removes FETCH_HEAD on refusal.
         pair.bolt(&["fetch", "--no-write-fetch-head", "--write-fetch-head", "origin", "--tags"]).fails(2);
         assert!(!pair.fetch_head().exists());
     }
@@ -370,11 +391,8 @@ fn rejected_fetch_leaves_no_objects_in_store() {
             let said = pair.bolt(&["fetch", "origin", "--tags"]).fails(2);
             assert_has(&said, &["v-forged", "No rejected objects were kept in the object store."]);
             assert_object_absent(&pair.down, &bad_tag, &format!("{mode} forged tag"));
-            assert_eq!(
-                pair.down.try_git(&["cat-file", "-t", &commit_two]).code == Some(0),
-                pair.at("origin/main") == Some(commit_two.clone()),
-                "{mode}: commit present iff its ref was accepted"
-            );
+            assert_object_absent(&pair.down, &commit_two, &format!("{mode} atomic sibling commit"));
+            assert_ne!(pair.at("origin/main"), Some(commit_two.clone()), "{mode}: atomic reject leaves origin/main unchanged");
             assert_evidence_non_empty(&pair.down, mode);
             assert_no_quarantine_dirs(&pair.down, mode);
             pair.down.try_git(&["fsck", "--strict"]).ok();
@@ -438,18 +456,40 @@ fn honest_fetch_succeeds_after_malicious_fetch_is_quarantined() {
     assert_eq!(pair.at(&format!("refs/tags/{tag_name}")), Some(good_two.clone()));
     assert!(pair.down.try_git(&["cat-file", "-t", &good_two]).code == Some(0));
 
-    // Multi-remote `fetch --all`: `origin` advances cleanly while `evil` is refused via Notebook mismatch.
+    // `fetch.all = true` in user config is overridden (`-c fetch.all=false`) so plain `git bolt fetch`
+    // (with no remote argument) fetches only `origin`, never silently pulling `evil`.
     let good_three = good.commit("file", "honest-three");
     let evil_three = pair.up.commit("file", "malicious-three");
     let evil_three_blob = pair.up.git(&["rev-parse", "HEAD:file"]);
+    pair.down.git(&["config", "fetch.all", "true"]);
     pair.down.record(ObjKind::Commit, &evil_three, [5; 32]);
-    pair.bolt(&["fetch", "--all"]).fails(2);
+    assert_has(&pair.bolt(&["fetch", "--all"]).fails(1), &["--all or --multiple"]);
+    pair.bolt(&["fetch"]).ok();
     assert_eq!(pair.at("origin/main"), Some(good_three.clone()));
     assert_eq!(pair.down.try_git(&["cat-file", "-t", &good_three]).code, Some(0));
-    assert_object_absent(&pair.down, &evil_three, "multi-remote rejected commit");
-    assert_object_absent(&pair.down, &evil_three_blob, "multi-remote rejected blob");
-    assert_no_quarantine_dirs(&pair.down, "multi-remote");
+    assert_object_absent(&pair.down, &evil_three, "fetch.all=true must not silently pull evil remote");
+    assert_object_absent(&pair.down, &evil_three_blob, "fetch.all=true must not silently pull evil blob");
+    // `[remotes] <group> = origin evil` multi-remote config group is also refused fail-closed.
+    pair.down.git(&["config", "remotes.both", "origin evil"]);
+    assert_has(&pair.bolt(&["fetch", "both"]).fails(1), &["remotes.both"]);
+    assert_object_absent(&pair.down, &evil_three, "remote group must not pull evil commit");
+    pair.down.git(&["config", "--unset", "remotes.both"]);
+
+    pair.bolt(&["fetch", "evil"]).fails(2);
+    assert_object_absent(&pair.down, &evil_three, "refused evil remote commit");
+    assert_object_absent(&pair.down, &evil_three_blob, "refused evil remote blob");
+    assert_no_quarantine_dirs(&pair.down, "single-remote atomic");
     pair.down.try_git(&["fsck", "--strict"]).ok();
+
+    // Verify `git bolt fetch` always passes `--atomic` and `--write-fetch-head` to Git (even on Git >= 2.51).
+    let seen_args = sandbox.root.join("git-fetch-args");
+    let real = git_program();
+    let probe = format!("printf '%s\\n' \"$@\" >> '{}'\nexec '{}' \"$@\"", seen_args.display(), real.display());
+    let probe_pair = Pair { git: script(&sandbox.root.join("probe-git"), &probe), up: good, down: pair.down };
+    probe_pair.bolt(&["fetch", "origin"]).ok();
+    let logged = fs::read_to_string(&seen_args).unwrap();
+    assert!(logged.lines().any(|l| l == "--atomic"), "git bolt fetch must pass --atomic: {logged}");
+    assert!(logged.lines().any(|l| l == "--write-fetch-head"), "git bolt fetch must pass --write-fetch-head: {logged}");
 }
 
 /// Quarantine works inside linked worktrees (`git_dir != common_dir`) and paths containing `:` (Unix).
@@ -477,15 +517,14 @@ fn fetch_quarantine_works_in_linked_worktree_and_colon_path() {
     assert_eq!(pair.at("origin/main"), Some(bad));
 }
 
-/// Regression tests for git-bolt#271:
-/// 1. `--dry-run` must never import quarantined objects or claim "what was fetched is verified".
-/// 2. `--no-write-fetch-head <oid>` with no changed refs must fail closed and drop quarantined objects.
-/// 3. `--no-write-fetch-head` fetching a valid ref alongside an unreferenced malformed `<oid>` must
-///    import only objects reachable from the verified ref, never the unreferenced `<oid>`.
-/// 4. `-n` means `--no-tags` (not `--dry-run`), so `-n origin <malformed-oid>` still writes and
+/// Regression tests for git-bolt#271 under atomic v7 `git bolt fetch`:
+/// 1. `--dry-run` / `--dr` / `--no-write-fetch-head` / `--no-atomic` / `--all` / `--multiple` fail closed
+///    before spawning Git, leaving prior `FETCH_HEAD` intact and zero objects imported.
+/// 2. `-n` means `--no-tags` (not `--dry-run`), so `-n origin <malformed-oid>` still writes and
 ///    verifies `FETCH_HEAD` and refuses malformed commits.
+/// 3. `--prefetch` verifies and refuses malformed commits without leaking objects or `FETCH_HEAD`.
 #[test]
-fn dry_run_and_no_write_fetch_head_never_import_unverified_objects_or_claim_verified() {
+fn unsupported_flags_and_dash_n_and_prefetch_fail_closed() {
     for git in gits() {
         let sandbox = Sandbox::new();
         let pair = Pair::new(&sandbox, &git, "issue271");
@@ -493,105 +532,46 @@ fn dry_run_and_no_write_fetch_head_never_import_unverified_objects_or_claim_veri
         pair.bolt(&["fetch", "origin"]).ok();
         assert_eq!(pair.at("origin/main"), Some(base.clone()));
 
-        // Create a side branch pointing at a commit with a malformed `bolt-links` header,
-        // and a tag pointing at a child commit whose digest name disagrees.
         let side_plain = pair.up.commit("side.txt", "malformed-payload");
         let malformed = pair.up.raw(&side_plain).replacen("\n\n", "\nbolt-links b31 sha1 bad\n\n", 1);
         let bad_side = pair.up.write_object("commit", malformed.as_bytes());
         pair.up.git(&["update-ref", "refs/heads/side", &bad_side]);
         pair.up.git(&["reset", "--hard", &base]);
-        let forged_child = pair.up.commit("forged.txt", "forged-payload");
-        let forged_tag = format!("bad+b3-{}", "0".repeat(51) + "1");
-        pair.up.git(&["tag", &forged_tag, &forged_child]);
-        pair.up.git(&["reset", "--hard", &base]);
 
-        // 1a. `--dry-run origin side`: exits 0, does NOT claim verified, leaves `bad_side` absent.
-        let dry_side = pair.bolt(&["fetch", "--dry-run", "origin", "side"]).ok();
-        assert!(!dry_side.contains("what was fetched is verified"), "dry-run must never claim verified: {dry_side}");
-        assert!(dry_side.contains("dry run"), "expected dry-run notice: {dry_side}");
-        assert_object_absent(&pair.down, &bad_side, "dry-run side commit");
-        assert_no_quarantine_dirs(&pair.down, "dry-run side");
-
-        // 1b. `--dry-run --tags origin`: exits 0, does NOT claim verified, leaves forged tag object absent.
-        let dry_tags = pair.bolt(&["fetch", "--dry-run", "--tags", "origin"]).ok();
-        assert!(!dry_tags.contains("what was fetched is verified"), "dry-run --tags must never claim verified: {dry_tags}");
-        assert_object_absent(&pair.down, &forged_child, "dry-run forged tag target");
-        assert_no_quarantine_dirs(&pair.down, "dry-run tags");
-
-        // 2. `--no-write-fetch-head origin <oid>`: fails closed, drops quarantined objects.
-        let nfh = pair.bolt(&["fetch", "--no-write-fetch-head", "origin", &bad_side]).fails(1);
-        assert!(!nfh.contains("what was fetched is verified"), "--no-write-fetch-head <oid> must never claim verified: {nfh}");
-        assert_has(&nfh, &["cannot be verified"]);
-        assert_object_absent(&pair.down, &bad_side, "--no-write-fetch-head <oid>");
-        assert_no_quarantine_dirs(&pair.down, "--no-write-fetch-head <oid>");
-
-        // 3. `-n` means `--no-tags` (NOT `--dry-run`): fetching `<bad_side>` with `-n` must verify
-        //    via FETCH_HEAD, refuse the malformed commit, and drop quarantined objects.
-        let dash_n = pair.bolt(&["fetch", "-n", "origin", &bad_side]).fails(1);
-        assert_has(&dash_n, &["bolt-links"]);
-        assert_object_absent(&pair.down, &bad_side, "-n origin <oid>");
-        assert_no_quarantine_dirs(&pair.down, "-n origin <oid>");
-
-        // 4. `--dr` / `--no-dr` unambiguous prefixes and `--dry-run --no-dry-run` (last option wins).
-        let dr_side = pair.bolt(&["fetch", "--dr", "origin", "side"]).ok();
-        assert!(!dr_side.contains("what was fetched is verified"), "--dr must never claim verified: {dr_side}");
-        assert!(dr_side.contains("dry run"), "expected dry-run notice for --dr: {dr_side}");
-        assert_object_absent(&pair.down, &bad_side, "--dr side commit");
-
-        let no_dry = pair.bolt(&["fetch", "--dry-run", "--no-dr", "origin", &bad_side]).fails(1);
-        assert_has(&no_dry, &["bolt-links"]);
-        assert_object_absent(&pair.down, &bad_side, "--dry-run --no-dr <oid>");
-
-        // 5. `--prefetch`, `--no-write-fetch-head`, and `--dr` with a pre-existing valid `FETCH_HEAD`:
-        //    must NEVER validate stale `FETCH_HEAD` to import `<bad_side>`, nor delete prior `FETCH_HEAD`.
-        let good_main = pair.up.commit("good.txt", "good-main");
+        // Seed a prior valid FETCH_HEAD to prove refused flags never touch it or validate it.
+        pair.up.commit("good.txt", "good-main");
         pair.bolt(&["fetch", "--no-tags", "origin", "main"]).ok();
         let saved_fh = fs::read_to_string(pair.fetch_head()).unwrap();
         assert!(!saved_fh.is_empty());
 
-        // `--prefetch origin` writes `refs/prefetch/remotes/origin/*` AND `FETCH_HEAD`;
-        // hook must refuse `bad_side`, drop quarantined objects, and remove `FETCH_HEAD` cleanly.
+        for bad_args in [
+            &["fetch", "--dry-run", "origin", "side"][..],
+            &["fetch", "--dr", "origin", "side"],
+            &["fetch", "--no-write-fetch-head", "origin", &bad_side],
+            &["fetch", "--recurse-submodules", "--no-write-fetch-head", "origin", &bad_side],
+            &["fetch", "--recurse-submodules", "--dry-run", "origin", "side"],
+            &["fetch", "--no-atomic", "origin", "side"],
+        ] {
+            let err = pair.bolt(bad_args).fails(1);
+            assert!(!err.contains("what was fetched is verified"), "{bad_args:?}: {err}");
+            assert_object_absent(&pair.down, &bad_side, &format!("{bad_args:?}"));
+            assert_no_quarantine_dirs(&pair.down, &format!("{bad_args:?}"));
+            assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "{bad_args:?} altered prior FETCH_HEAD");
+        }
+
+        // `-n` means `--no-tags` (NOT `--dry-run`) and `--dry-run --no-dr` cancels `--dry-run`.
+        for verify_args in [&["fetch", "-n", "origin", &bad_side][..], &["fetch", "--dry-run", "--no-dr", "origin", &bad_side]] {
+            let err = pair.bolt(verify_args).fails(1);
+            assert_has(&err, &["bolt-links"]);
+            assert_object_absent(&pair.down, &bad_side, &format!("{verify_args:?}"));
+            assert_no_quarantine_dirs(&pair.down, &format!("{verify_args:?}"));
+        }
+
+        // `--prefetch origin` refuses `bad_side`, drops quarantined objects, and removes `FETCH_HEAD`.
         let prefetch_refused = pair.bolt(&["fetch", "--prefetch", "origin"]).fails(1);
         assert_has(&prefetch_refused, &["bolt-links"]);
         assert_object_absent(&pair.down, &bad_side, "--prefetch refused side commit");
         assert!(!pair.fetch_head().exists(), "refused --prefetch must not leave refused commit in FETCH_HEAD");
-
-        // Re-create a valid `FETCH_HEAD` before testing `--no-write-fetch-head` and `--dr` with stale `FETCH_HEAD`.
-        pair.bolt(&["fetch", "--no-tags", "origin", "main"]).ok();
-        let saved_fh = fs::read_to_string(pair.fetch_head()).unwrap();
-        assert!(!saved_fh.is_empty());
-
-        // `--no-write-fetch-head origin <bad_side>` with pre-existing valid `FETCH_HEAD` must still fail closed.
-        let nfh_with_fh = pair.bolt(&["fetch", "--no-write-fetch-head", "origin", &bad_side]).fails(1);
-        assert!(!nfh_with_fh.contains("what was fetched is verified"));
-        assert_has(&nfh_with_fh, &["cannot be verified"]);
-        assert_object_absent(&pair.down, &bad_side, "--no-write-fetch-head <oid> with pre-existing FETCH_HEAD");
-        assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "--no-write-fetch-head must leave prior FETCH_HEAD intact");
-
-        // `--dr` with pre-existing valid `FETCH_HEAD` must also never import `<bad_side>`.
-        let dr_with_fh = pair.bolt(&["fetch", "--dr", "origin", "side"]).ok();
-        assert!(!dr_with_fh.contains("what was fetched is verified"));
-        assert_object_absent(&pair.down, &bad_side, "--dr with pre-existing FETCH_HEAD");
-        assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "--dr must leave prior FETCH_HEAD intact");
-
-        // `--recurse-submodules` takes no separate value and must NOT swallow a following
-        // `--no-write-fetch-head` or `--dry-run` flag (even with a pre-existing valid `FETCH_HEAD`).
-        let rs_nfh = pair.bolt(&["fetch", "--recurse-submodules", "--no-write-fetch-head", "origin", &bad_side]).fails(1);
-        assert_has(&rs_nfh, &["cannot be verified"]);
-        assert_object_absent(&pair.down, &bad_side, "--recurse-submodules --no-write-fetch-head <oid>");
-        let rs_dry = pair.bolt(&["fetch", "--recurse-submodules", "--dry-run", "origin", "side"]).ok();
-        assert!(!rs_dry.contains("what was fetched is verified"));
-        assert_object_absent(&pair.down, &bad_side, "--recurse-submodules --dry-run side");
-
-        // 6. `--no-write-fetch-head` fetching a valid ref alongside an unreferenced malformed `<oid>`:
-        //    only objects reachable from verified `main` migrate into `.git/objects`; `<bad_side>` stays absent.
-        let good_main2 = pair.up.commit("good2.txt", "good-main-2");
-        pair.bolt(&["fetch", "--no-write-fetch-head", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main", &bad_side]).ok();
-        assert_eq!(pair.at("origin/main"), Some(good_main2));
-        assert_object_absent(&pair.down, &bad_side, "unreferenced <oid> alongside verified ref under --no-write-fetch-head");
-        assert_no_quarantine_dirs(&pair.down, "mixed --no-write-fetch-head");
-        assert_eq!(fs::read_to_string(pair.fetch_head()).unwrap(), saved_fh, "--no-write-fetch-head must leave prior FETCH_HEAD intact");
-        let _ = good_main;
         pair.down.try_git(&["fsck", "--strict"]).ok();
     }
 }
@@ -731,8 +711,8 @@ fn refused_shallow_fetch_restores_shallow_file_and_keeps_clone_intact() {
     }
 
     // Case 9: `-n` means `--no-tags`, NOT `--dry-run`, so `git bolt fetch -n --refmap= origin main`
-    // must still verify `FETCH_HEAD` and remove it on refusal, while `--dry-run` and `-n --no-write-fetch-head`
-    // preserve an existing `FETCH_HEAD`.
+    // must still verify `FETCH_HEAD` and remove it on refusal, while early Git failure before
+    // modifying `FETCH_HEAD` preserves an untouched prior `FETCH_HEAD`.
     let up_n = sandbox.repo("dash-n-up");
     up_n.commit("f", "one\n");
     let down_n = sandbox.clone_of("dash-n-up", "dash-n-down");
@@ -743,13 +723,16 @@ fn refused_shallow_fetch_restores_shallow_file_and_keeps_clone_intact() {
     pair_n.bolt(&["fetch", "-n", "--refmap=", "origin", "main"]).fails(2);
     assert!(!fh.exists(), "refused `fetch -n` must remove newly written FETCH_HEAD");
     assert_object_absent(&pair_n.down, &bad_n, "refused `fetch -n` must not leak objects");
-    fs::write(&fh, "prior-fetch-head\n").unwrap();
-    pair_n.bolt(&["fetch", "--dry-run", "origin", "main"]).ok();
-    assert_eq!(fs::read_to_string(&fh).unwrap(), "prior-fetch-head\n", "--dry-run must preserve FETCH_HEAD");
-    pair_n.bolt(&["fetch", "-n", "--no-write-fetch-head", "origin", "main"]).fails(2);
-    assert_eq!(fs::read_to_string(&fh).unwrap(), "prior-fetch-head\n", "-n --no-write-fetch-head must preserve FETCH_HEAD");
-    // Early Git failure before modifying FETCH_HEAD preserves an untouched prior FETCH_HEAD even if
-    // its contents would not parse as a current fetch result.
-    pair_n.bolt(&["fetch", "--no-such-flag"]).fails(1);
-    assert_eq!(fs::read_to_string(&fh).unwrap(), "prior-fetch-head\n", "early git fetch failure must preserve untouched FETCH_HEAD");
+    // Seed a valid FETCH_HEAD entry so an early Git failure must NOT verify it or claim
+    // "what it did fetch was verified", and must preserve it byte-for-byte.
+    let valid_fh = format!("{}\t\tbranch 'main' of .\n", pair_n.down.id("HEAD"));
+    fs::write(&fh, &valid_fh).unwrap();
+    pair_n.bolt(&["fetch", "--dry-run", "origin", "main"]).fails(1);
+    assert_eq!(fs::read_to_string(&fh).unwrap(), valid_fh, "refused --dry-run must preserve FETCH_HEAD");
+    pair_n.bolt(&["fetch", "-n", "--no-write-fetch-head", "origin", "main"]).fails(1);
+    assert_eq!(fs::read_to_string(&fh).unwrap(), valid_fh, "refused --no-write-fetch-head must preserve FETCH_HEAD");
+    let early_err = pair_n.bolt(&["fetch", "--no-such-flag"]).fails(1);
+    assert_has(&early_err, &["git fetch failed ("]);
+    assert!(!early_err.contains("what it did fetch was verified"), "must not misattribute stale FETCH_HEAD: {early_err}");
+    assert_eq!(fs::read_to_string(&fh).unwrap(), valid_fh, "early git fetch failure must preserve untouched FETCH_HEAD");
 }

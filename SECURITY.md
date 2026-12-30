@@ -267,3 +267,4 @@ Everything is in the Git directory. This is `.git` or, in a worktree or submodul
 | `bolt-frontier/` | What the hooks have already verified | Yes. The next check takes longer. |
 | `bolt-evidence/` | Copies of objects that were wrong | When you know what happened. `git-bolt` never deletes them. |
 | `.bolt-notebook.lock` | Keeps two programs from writing to the Notebook at the same time | Yes, if no Git command is running |
+| `.bolt-fetch.lock` | Serializes concurrent `git bolt fetch` commands in the same repository | Yes, if no `git bolt fetch` is running |
