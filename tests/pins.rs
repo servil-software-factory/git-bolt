@@ -107,7 +107,7 @@ fn the_lockfile_says_what_the_workflows_use_and_nothing_else() {
 
     // Something else has come under one of the IDs. It is never written over.
     let wrong = pins.lock_file(&rows(&two).replace(&pins.act.digest_as(&two, Scope::Tree, Format::B31).to_string(), &wrong_digest()));
-    for args in [&["verify", "pins"][..], &["lock"], &["lock", "--check"], &["lock", "--full-history"]] {
+    for args in [&["verify", "pins"][..], &["lock"], &["lock", "--check"], &["lock", "--commit"]] {
         let said = pins.run(args).fails(2);
         assert_has(&said, &[STATED, &format!("`https://github.com/acme/act@{two}`: the files of commit {two} should have {}", wrong_digest())]);
         assert_eq!(pins.lockfile(), wrong);
@@ -165,7 +165,7 @@ fn the_history_of_an_action_is_covered_where_that_is_asked_for() {
     pins.run(&["lock"]).ok();
     let other = |scope| row("other", &pins.other, &pins.other.id("HEAD"), scope);
     assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}{}", row("act", &pins.act, &two, Scope::Commit), other(Scope::Tree)));
-    pins.run(&["lock", "--full-history"]).ok();
+    pins.run(&["lock", "--commit"]).ok();
     assert_has(&pins.lockfile(), &[&other(Scope::Commit)]);
     pins.verify().ok();
 }
@@ -472,14 +472,67 @@ fn verify_includes_the_actions() {
     let id = pins.act.id("HEAD");
     assert_has(&pins.repo.bolt(&["verify", "pins"]).fails(1), &["there are no workflows here, and no .bolt/pins.lock"]);
     assert_has(&pins.repo.bolt(&["lock"]).fails(1), &["there are no workflows in "]);
-    // The actions can be on another server. And Git can have been told to go there for those of GitHub.
+    // The actions can be on another server via host-neutral prefix `--map` (longest prefix wins),
+    // and Git can also be told via `url.<base>.insteadOf`.
     let server = sandbox.root.join("server");
     fs::create_dir_all(server.join("acme")).unwrap();
     fs::rename(&pins.act.dir, server.join("acme/act.git")).unwrap();
     pins.uses(&[&format!("acme/act@{id}")]);
+    let prefix_map = format!("https://github.com/={}", server.display());
     for args in [&["lock"][..], &["verify", "pins"]] {
-        pins.repo.bolt(&[args, &["--github-base", server.to_str().unwrap()]].concat()).ok();
+        pins.repo.bolt(&[args, &["--map", &prefix_map]].concat()).ok();
     }
+    // Longest prefix wins regardless of CLI order, exact `--map` overrides any prefix,
+    // uppercase prefixes canonicalize, `file:///` targets preserve `file:///`, and prefix mapping is host-neutral.
+    let more_specific = format!("https://github.com/acme/={}/acme/", server.display());
+    // Longer prefix FIRST, shorter prefix SECOND (proves max-length wins, not last-arg order).
+    pins.repo.bolt(&["verify", "pins", "--map", &more_specific, "--map", "https://github.com/=/nonexistent-mirror"]).ok();
+    // Exact `--map` FIRST, prefix `--map` SECOND (proves exact beats prefix regardless of order).
+    pins.repo
+        .bolt(&[
+            "verify",
+            "pins",
+            "--map",
+            &format!("https://github.com/acme/act={}/acme/act.git", server.display()),
+            "--map",
+            "https://github.com/=/nonexistent-mirror",
+        ])
+        .ok();
+    // Uppercase scheme/host canonicalizes and matches `https://github.com/acme/act`; boundary `/ac/` does NOT match `/acme/`.
+    pins.repo
+        .bolt(&["verify", "pins", "--map", &format!("HTTPS://GITHUB.COM/={}", server.display()), "--map", "https://github.com/ac/=/nonexistent-mirror"])
+        .ok();
+    // `file:///` target preserves `file:///` (never stripped into SCP-like `file:/...`).
+    let server_root_url = format!("file:///{}", server.display().to_string().trim_start_matches('/').replace('\\', "/"));
+    pins.repo.bolt(&["verify", "pins", "--map", &format!("https://github.com/={server_root_url}")]).ok();
+    // Non-GitHub host prefix mapping works identically, and `https://codeberg.org.evil/` never matches `https://codeberg.org/`.
+    let other_host = sandbox.repo("other-host");
+    other_host.bolt(&["lock", "--pin", &format!("https://codeberg.org/acme/act@{id}"), "--map", &format!("https://codeberg.org/={}", server.display())]).ok();
+    other_host
+        .bolt(&["verify", "pins", "--map", &format!("https://codeberg.org/={}", server.display()), "--map", "https://codeberg.org.evil/=/nonexistent"])
+        .ok();
+    // Invalid prefix mappings and bare-scheme targets fail closed without leaking internal sentinels.
+    for bad in [
+        "https://github.com//=/tmp",
+        "ftp://github.com/=/tmp",
+        "https://github.com/?q/=/tmp",
+        "https://github.com/#frag/=/tmp",
+        "https://=/tmp",
+        "https:///=/tmp",
+        "file://=/tmp",
+        "https://github.com/./=/tmp",
+        "https://github.com/../=/tmp",
+        "https://github.com/=https://",
+        "https://github.com/=file://",
+    ] {
+        let err = pins.repo.bolt(&["verify", "pins", "--map", bad]).fails(1);
+        assert_has(&err, &["--map:"]);
+        assert!(!err.contains("__probe"), "error leaked internal sentinel: {err}");
+    }
+    // Retired v6 CLI flags are rejected.
+    assert_has(&pins.repo.bolt(&["verify", "pins", "--github-base", server.to_str().unwrap()]).fails(1), &["--github-base"]);
+    assert_has(&pins.repo.bolt(&["lock", "--full-history"]).fails(1), &["--full-history"]);
+    assert_has(&pins.repo.bolt(&["verify", "checkout", "--tree-only"]).fails(1), &["--tree-only"]);
     fs::remove_dir_all(pins.repo.join(".bolt")).unwrap();
     pins.repo.git(&["config", "--global", &format!("url.{}/.insteadOf", server.display()), "https://github.com/"]);
     pins.uses(&["acme/act@v1"]);
@@ -543,7 +596,7 @@ fn an_action_is_fetched_from_servers_of_every_kind() {
     pins.repo.git(&["config", "--global", "protocol.version", "0"]);
     lock(&tip, &pins.act, &[]).ok();
     assert_has(&lock(&old, &pins.act, &[]).fails(1), &["git fetch from file://", " failed: "]);
-    lock(&old, &pins.act, &["--full-history"]).ok();
+    lock(&old, &pins.act, &["--commit"]).ok();
     // For such a server, a tag object leads only to itself.
     pins.act.git(&["checkout", "-q", "--detach"]);
     let tagged = pins.act.commit("action.yml", "name: tagged\n");
@@ -640,7 +693,7 @@ fn self_hosted_repo_pins_work_with_zero_github() {
         &[&format!("  OK {custom_url}@{commit} (lockfile, commit "), "OK, 1 pinned action in 0 files"],
     );
 
-    // Also lock and verify a direct `file://` URL with zero `--map` and zero `--github-base`.
+    // Also lock and verify a direct `file://` URL with zero `--map`.
     let consumer2 = sandbox.repo("consumer-file-url");
     consumer2.bolt(&["lock", "--pin", &format!("{file_url}@{commit}")]).ok();
     assert_has(&consumer2.bolt(&["verify", "pins"]).ok(), &[&format!("  OK {file_url}@{commit} (lockfile, tree ")]);

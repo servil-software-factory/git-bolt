@@ -120,9 +120,6 @@ impl PinFiles {
             policy_path = args.value("--policy").map(PathBuf::from);
             lockfile_path = args.value("--lockfile").map(PathBuf::from);
             args.values("--map").try_for_each(|text| remotes.add(text)).map_err(|why| args.wrong(&format!("--map: {why}")))?;
-            if let Some(url) = args.value("--github-base") {
-                remotes.github_base = url.to_owned();
-            }
         }
         let is_named = policy_path.is_some();
         let policy_path = policy_path.unwrap_or_else(|| checkout.join(POLICY_PATH));
@@ -186,8 +183,8 @@ fn objects(report: &Report) -> String {
 }
 
 pub fn verify_tag(args: &Args) -> Done {
-    args.at_most_one(&["--tree-only", "--strict"])?;
-    let scope = if args.has("--tree-only") { VerifyScope::TreeOnly } else { VerifyScope::Commit { require_stamp: args.has("--strict") } };
+    args.at_most_one(&["--tree", "--strict"])?;
+    let scope = if args.has("--tree") { VerifyScope::TreeOnly } else { VerifyScope::Commit { require_stamp: args.has("--strict") } };
     let rules = TagRules { signature: !args.has("--no-verify-sig"), scope };
     let tag = tag::verify_tag_named(&mut open()?, args.operand(0).unwrap_or_default(), rules, !args.has("--no-shallow"))?;
     println!("OK: {tag}");
@@ -195,10 +192,10 @@ pub fn verify_tag(args: &Args) -> Done {
 }
 
 pub fn verify_checkout(args: &Args) -> Done {
-    args.at_most_one(&["--tree-only", "--strict"])?;
+    args.at_most_one(&["--tree", "--strict"])?;
     let expected: Vec<Digest> = args.values("--expect").map(stated_digest).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--expect: {why}")))?;
     let rev = args.operand(0).unwrap_or("HEAD");
-    let scope = if args.has("--tree-only") { VerifyScope::TreeOnly } else { VerifyScope::Commit { require_stamp: args.has("--strict") } };
+    let scope = if args.has("--tree") { VerifyScope::TreeOnly } else { VerifyScope::Commit { require_stamp: args.has("--strict") } };
     let opts = CheckoutOptions { expected: &expected, scope, allow_shallow: !args.has("--no-shallow"), skip_submodules: args.has("--skip-submodules") };
     let mut repo = open()?;
     let report = run_verify_checkout(&mut repo, rev, &opts).map_err(|e| keep_objects_of(&mut repo, e))?;
@@ -221,7 +218,7 @@ pub fn verify_checkout(args: &Args) -> Done {
         println!("  files:    {}", Digest::new(report.files_digest));
         match report.missing {
             Some(at) => println!("  history:  incomplete (shallow clone; parents of {} are missing)", at.to_hex()),
-            None => println!("  history:  not checked (--tree-only)"),
+            None => println!("  history:  not checked (--tree)"),
         }
     }
     println!("  checked:  {}", parts.join(", "));
@@ -261,7 +258,7 @@ pub fn lock(args: &Args) -> Done {
     let PinFiles { checkout, policy, lockfile, lockfile_path, remotes } = PinFiles::read(root, Some(args))?;
     let extra: Vec<_> = args.values("--pin").map(pins::parse_pin_spec).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--pin: {why}")))?;
     let (is_new, old, policy) = (lockfile.is_none(), lockfile.unwrap_or_default(), policy.unwrap_or_default());
-    let options = pins::LockOptions { whole_history: args.has("--full-history"), prune: args.has("--prune"), extra };
+    let options = pins::LockOptions { whole_history: args.has("--commit"), prune: args.has("--prune"), extra };
     let rows = pins::lock_pins(&checkout, &policy, &old, &options, &remotes, evidence.as_ref())?;
     let written = rows.iter().filter(|(key, row)| old.get(*key) != Some(*row)).count();
     let removed = old.keys().filter(|key| !rows.contains_key(*key)).count();

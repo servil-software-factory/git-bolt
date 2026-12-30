@@ -132,6 +132,16 @@ pub fn repo_url(text: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{canon_auth}/{canon_path}"))
 }
 
+/// Validates and canonicalizes a host-neutral repository URL prefix ending in `/` (for `--map <prefix>=<url>`).
+pub fn repo_prefix(text: &str) -> Result<String, String> {
+    let bad = || format!("expected a repository URL prefix ending in `/`, not {:?}", sanitize_for_tty(text));
+    if !text.ends_with('/') || text.contains(['?', '#']) {
+        return Err(bad());
+    }
+    let probed = repo_url(&format!("{text}__probe")).map_err(|_| bad())?;
+    Ok(probed.strip_suffix("__probe").expect("probe suffix").to_owned())
+}
+
 /// What `.bolt/policy` asks for. Without that file, every action needs a row in the lockfile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
