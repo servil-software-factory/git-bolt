@@ -190,11 +190,11 @@ fn doctor_finds_what_is_wrong_and_says_what_to_do() {
     repo.git(&["update-ref", "HEAD", &repo.stamped("HEAD")]);
     assert_has(&repo.bolt(&["doctor"]).ok(), &["PASS HEAD has a stamp"]);
     assert_has(&repo.bolt(&["status"]).ok(), &["HEAD is ", ", with a stamp", "notebook:   0 objects", "policy:     none", "lockfile:   none"]);
-    repo.write(".bolt/policy", "# git-bolt-policy-v2\npin a/a\npin a/b\nsigned-tag a/a\n");
-    repo.write(".bolt/pins.lock", "# git-bolt-pins-v4\n");
+    repo.write(".bolt/policy", "# git-bolt-policy-v3\npin https://github.com/a/a\npin https://github.com/a/b\nsigned-tag https://github.com/a/a\n");
+    repo.write(".bolt/pins.lock", "# git-bolt-pins-v5\n");
     let files = "policy:     .bolt/policy (2 `pin` and 1 `signed-tag` rules, others are refused)\nlockfile:   .bolt/pins.lock (0 actions)";
     assert_has(&repo.bolt(&["status"]).ok(), &[files]);
-    repo.write(".bolt/policy", "# git-bolt-policy-v2\nunlisted = ignore\n");
+    repo.write(".bolt/policy", "# git-bolt-policy-v3\nunlisted = ignore\n");
     repo.write(".bolt/pins.lock", "");
     let files = ["(0 `pin` and 0 `signed-tag` rules, others are ignored)\n", "lockfile:   .bolt/pins.lock cannot be used: "];
     assert_has(&repo.bolt(&["status"]).ok(), &files);

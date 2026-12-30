@@ -87,7 +87,7 @@ fn a_pack_can_have_two_objects_with_one_id() {
         assert!(before != after || !in_front, "this is what makes it dangerous");
 
         let pack = index.with_extension("pack");
-        for args in [&["verify"][..], &["check", "--expect", &digest], &["id"], &["id", "--tree"], &["tag", "v1", "--unsigned"], &["migrate"]] {
+        for args in [&["verify"][..], &["check", "--expect", &digest], &["id"], &["id", "--tree"], &["tag", "v1", "--unsigned"]] {
             let said = is_refused(repo.bolt(args), &good, &[&pack, &pack]);
             // What is real is kept. The other one does not have this ID, as anyone can compute.
             assert_has(&said, &[&format!("kept no copy of {good}: the bytes stored under that ID have the ID {evil}; `git fsck` shows what is damaged\n")]);

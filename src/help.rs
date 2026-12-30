@@ -12,16 +12,6 @@ Exit codes:
   4  proof of a hash collision: two different objects that Git hashes to one ID
 ";
 
-/// Commands of earlier versions, and what does the same.
-pub const GONE: &[(&str, &str)] = &[
-    ("fsck", "`git bolt verify` does all of it"),
-    ("scan", "`git bolt verify` does all of it"),
-    ("coverage", "`git bolt verify` says how many branches and tags lead to a stamped commit"),
-    ("verify history", "`git bolt check <commit>` verifies a commit with its history, and `git bolt verify` all of them"),
-    ("policy", "use `git config bolt.missing ignore|warn|error` and `git config --global --add bolt.ignorePaths <directory>`"),
-    ("notebook", "each repository has its own; `git bolt verify` compares everything with it, and `git bolt doctor` checks it"),
-];
-
 /// What a command has that says nothing else.
 const PLAIN: Command = Command { name: "", summary: "", usage: &[""], about: "", options: &[], more: "", operands: 0..=0, run: version };
 
@@ -251,20 +241,6 @@ hashes them. Two different objects with one ID are PROOF OF A HASH COLLISION (ex
         about: "Looks for problems with Git, the hooks, the settings and this repository, and says what to do about them.",
         options: &[Opt::flag("--json", "Print it as JSON, without anything that is particular to this machine.")],
         run: commands::doctor,
-        ..PLAIN
-    },
-    Command {
-        name: "migrate",
-        summary: "compare a repository with the Notebook of git-bolt 5",
-        usage: &["[--from <directory>] [<repository>...]"],
-        about: "For a repository that was used with an earlier version, this one if none is named. Verifies the stamps of
-versions 1 and 2, compares everything with the Notebook that git-bolt 5 kept for all repositories, records it
-in the one that this repository has for itself, and says what is still to do. The old Notebook is only read.
-When all your repositories are done, delete it: git-bolt 7 will not know it any more.",
-        options: &[Opt::one("--from", "<directory>", "Where the Notebook of git-bolt 5 is, if it is not in its usual place.")],
-        more: "For a repository whose path is not UTF-8, change into it and run `git bolt migrate` without arguments.",
-        operands: 0..=usize::MAX,
-        run: commands::migrate,
         ..PLAIN
     },
     Command { name: "version", summary: "print the version", ..PLAIN },

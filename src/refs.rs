@@ -1,14 +1,13 @@
 //! Verifies what branches, tags and other refs lead to, and compares it with the Notebook of the repository.
 
 use crate::chain::{Stamp, Verified, Verifier};
-use crate::digest::{Format, Scope, VerifyScope};
+use crate::digest::{Scope, VerifyScope};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind};
-use crate::notebook::{Notebook, Recorded, Writer, seen, v5};
+use crate::notebook::{Notebook, Recorded, Writer, seen};
 use crate::tag::{By, FETCHED, Stated, TagRules, peel, show_ref, tag_name, verify_tag};
 use crate::text::say;
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
 use std::str::FromStr;
 
 /// What to do about a ref that leads to a commit without a complete stamp: the setting `bolt.missing`.
@@ -204,16 +203,12 @@ pub(crate) fn fetched(repo: &mut GitRepo) -> Result<Vec<(String, GitOid)>, BoltE
 
 /// How to verify a whole repository.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Options<'a> {
+pub struct Options {
     /// Only compare with the Notebook, and record nothing.
     pub read_only: bool,
     pub signatures: bool,
     /// A part of the history may be missing.
     pub allow_shallow: bool,
-    /// Also verify the stamps that `git-bolt` 1 and 2 wrote.
-    pub old_stamps: bool,
-    /// Also compare with the Notebook of `git-bolt` 5 at this path.
-    pub v5: Option<&'a Path>,
 }
 
 /// A repository in which everything is right.
@@ -227,13 +222,11 @@ pub struct Report {
     pub new: usize,
     /// How many commits have a complete stamp, wherever they are in the history.
     pub stamped: usize,
-    /// How many of these objects the Notebook of `git-bolt` 5 has.
-    pub in_v5: usize,
 }
 
 /// Verifies everything that a ref, `HEAD` or `FETCH_HEAD` leads to, and compares it with the Notebook.
 /// If something is wrong, the rest is still compared, but nothing is recorded.
-pub fn verify_repository(repo: &mut GitRepo, options: Options<'_>) -> Result<Report, BoltError> {
+pub fn verify_repository(repo: &mut GitRepo, options: Options) -> Result<Report, BoltError> {
     let (mut refs, unreadable) = repo.refs_with_detached_head().map_err(BoltError::policy)?;
     refs.extend(fetched(repo)?);
     let rules = Rules { missing: MissingPolicy::of(repo)?, from_elsewhere: false, signatures: options.signatures };
@@ -244,25 +237,8 @@ pub fn verify_repository(repo: &mut GitRepo, options: Options<'_>) -> Result<Rep
         wrong.push(e);
         RefCount::default()
     });
-    if options.old_stamps {
-        let tips = refs.iter().filter_map(|(name, oid)| Some((name, peel(&mut verifier, name, oid).ok().filter(|peeled| peeled.kind == ObjKind::Commit)?.oid)));
-        for (name, tip) in tips.collect::<Vec<_>>() {
-            // The digest of a commit in this format is only given if all of these are right.
-            match verifier.digest(&tip, Scope::Commit, Format::H1) {
-                Err(e) if !e.is_incomplete() => wrong.push(BoltError::from(e).prefix(show_ref(name))),
-                Err(_) => {
-                    warnings.add(format!("{}: stamps of git-bolt 1 and 2 were not all verified, because a part of the history is missing", show_ref(name)))
-                }
-                Ok(_) => {}
-            }
-        }
-    }
     warnings.print();
     let seen = seen(verifier.computed())?;
-    let in_v5 = options.v5.map_or(Ok(0), |path| v5::compare(path, &seen, &mut verifier)).unwrap_or_else(|e| {
-        wrong.push(e);
-        0
-    });
     let stamped = verifier.stamped();
     drop(verifier);
     if !options.allow_shallow && repo.has_shallow_grafts() && wrong.is_empty() {
@@ -286,5 +262,5 @@ pub fn verify_repository(repo: &mut GitRepo, options: Options<'_>) -> Result<Rep
         }
     }
     let of = |kind| seen.iter().filter(|record| record.kind == kind).count();
-    Ok(Report { count, commits: of(ObjKind::Commit), trees: of(ObjKind::Tree), files: of(ObjKind::Blob), new, stamped, in_v5 })
+    Ok(Report { count, commits: of(ObjKind::Commit), trees: of(ObjKind::Tree), files: of(ObjKind::Blob), new, stamped })
 }

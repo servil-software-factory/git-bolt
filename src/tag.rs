@@ -4,7 +4,7 @@
 
 use crate::canonical::{GIT_TAG_SIG_MARKERS, split_header_body};
 use crate::chain::{ChainError, ChainErrorKind, CommitReport, Stamp, Verifier, follow_tags};
-use crate::digest::{B3Digest, Digest, Format, Scope, VerifyScope};
+use crate::digest::{B3Digest, Digest, Scope, VerifyScope};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, ObjKind, run_cmd_with_input};
 use crate::text::{first_few, sanitize_for_tty, stderr_line};
@@ -211,33 +211,6 @@ impl Peeled {
     fn digest(&self, scope: Scope, signed: bool) -> Option<Digest> {
         self.stated.iter().find(|stated| stated.scope == scope && (stated.covered || !signed)).map(|stated| stated.digest)
     }
-}
-
-/// How many tags of a repository state a digest in each format, in their name or in the tag itself.
-/// One that states several counts for the newest.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TagFormats {
-    pub b31: usize,
-    pub v3: usize,
-    pub h1: usize,
-}
-
-pub fn count_tag_formats(repo: &mut GitRepo) -> Result<TagFormats, BoltError> {
-    let mut count = TagFormats::default();
-    let tags = repo.refs(Some("refs/tags")).map_err(BoltError::policy)?;
-    let mut verifier = Verifier::new(repo, true);
-    for (name, oid) in tags {
-        let stated = peel(&mut verifier, &name, &oid)?.stated;
-        let states = |format| stated.iter().any(|stated| stated.digest.format == format);
-        if states(Format::B31) {
-            count.b31 += 1;
-        } else if states(Format::V3) {
-            count.v3 += 1;
-        } else if states(Format::H1) {
-            count.h1 += 1;
-        }
-    }
-    Ok(count)
 }
 
 /// What has to be right about a tag.
@@ -512,6 +485,7 @@ pub fn create(repo: &mut GitRepo, name: &str, rev: &str, opts: &NewTag) -> Resul
 mod tests {
     use super::*;
     use crate::base32::encode;
+    use crate::digest::Format;
     use crate::git::TestRepo;
     use crate::hex::to_hex;
 

@@ -29,7 +29,7 @@ The full contract — exact digest formats, caller obligations, what `git-bolt` 
 
 ## Try it
 
-This changes nothing in your repositories. [Download the program](https://github.com/servil-software-factory/git-bolt/releases/latest) for Linux, macOS or Windows, or, if you have Rust, run `cargo install git-bolt --locked`. (If you use version 5, read [how to upgrade](ADVANCED.md#from-version-5) first.)
+This changes nothing in your repositories. [Download the program](https://github.com/servil-software-factory/git-bolt/releases/latest) for Linux, macOS or Windows, or, if you have Rust, run `cargo install git-bolt --locked`.
 
 Then check a release of `git-bolt` itself, using the digest-bound tag published on the [v6.1.0 release](https://github.com/servil-software-factory/git-bolt/releases/tag/v6.1.0%2Bb3-3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh):
 
@@ -85,7 +85,7 @@ $ cat .bolt/pins.lock
 https://github.com/actions/checkout	3d3c42e5aac5ba805825da76410c181273ba90b1	tree	b3:kd3hy67qs3rzjy8g8387p4dg5r28g10nvy6td1sv3n3zs2dvmvh1
 ```
 
-Each row uses an explicit, host-neutral repository URL (no implicit default host), so the same lockfile works for GitHub Actions, self-hosted Git servers, submodules, and Cargo Git dependencies alike — and switching mirrors changes only the URL column, never the `b3:` digest. `git bolt lock` updates workflow actions and preserves non-workflow rows unless `--prune` is passed; use `git bolt lock --pin <repo-url>@<commit-id>` to pin any repository directly. Legacy `# git-bolt-pins-v4` files remain readable and upgrade cleanly on `git bolt lock`.
+Each row uses an explicit, host-neutral repository URL (no implicit default host), so the same lockfile works for GitHub Actions, self-hosted Git servers, submodules, and Cargo Git dependencies alike — and switching mirrors changes only the URL column, never the `b3:` digest. `git bolt lock` updates workflow actions and preserves non-workflow rows unless `--prune` is passed; use `git bolt lock --pin <repo-url>@<commit-id>` to pin any repository directly.
 
 `git bolt verify pins` fetches each action and compares its files with the recorded digest. Run it before the jobs that use the actions:
 
