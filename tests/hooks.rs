@@ -565,10 +565,9 @@ fn a_notebook_that_cannot_be_locked_is_compared_all_the_same() {
     assert_has(&prepared(&repo, &[("refs/heads/x", &one)]).fails(3), &[DAMAGED]);
 }
 
-/// A new Notebook has nothing in it, so what earlier hooks found does not count any more, and everything is verified
-/// once more. The reason for that is told.
+/// A damaged Notebook file fails the hook closed with exit code 3 and leaves the file untouched.
 #[test]
-fn the_user_is_told_that_the_notebook_was_damaged() {
+fn a_damaged_notebook_fails_the_hook_closed() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repo("repo");
     for file in ["log", "base"] {
@@ -579,11 +578,9 @@ fn the_user_is_told_that_the_notebook_was_damaged() {
         let path = repo.join(".git/bolt-notebook").join(file);
         let mut raw = fs::read(&path).unwrap_or_else(|_| vec![0; 10_000]);
         raw[8] ^= 1;
-        fs::write(&path, raw).unwrap();
-        let said = prepared(&repo, &[("refs/heads/x", &one)]);
-        assert_has(&said.err, &["git-bolt: warning: Notebook ", " and a new one was begun\n"]);
-        assert_eq!(said.err.lines().count(), 1, "{}", said.err);
-        said.ok();
-        assert!(repo.is_recorded(ObjKind::Commit, &one, repo.digest(&one).bytes));
+        fs::write(&path, &raw).unwrap();
+        assert_has(&prepared(&repo, &[("refs/heads/x", &one)]).fails(3), &[DAMAGED]);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        fs::remove_dir_all(repo.join(".git/bolt-notebook")).unwrap();
     }
 }

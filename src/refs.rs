@@ -279,19 +279,10 @@ pub fn verify_repository(repo: &mut GitRepo, options: Options<'_>) -> Result<Rep
         BoltError::all(wrong)?;
     } else {
         let mut writer = Writer::open(&common_dir, format)?;
-        for _ in 0..2 {
-            match writer.record(&seen)? {
-                Recorded::New(count) => {
-                    new = count;
-                    break;
-                }
-                Recorded::Differs(different) => different.into_result(repo)?,
-                Recorded::NotWritten(e) => return Err(e),
-                Recorded::BegunAnew => {}
-            }
-        }
-        if let Some(damage) = writer.damage() {
-            return Err(BoltError::own_files(format!("{damage}. Everything in the repository was verified, and recorded in the new one")));
+        match writer.record(&seen)? {
+            Recorded::New(count) => new = count,
+            Recorded::Differs(different) => different.into_result(repo)?,
+            Recorded::NotWritten(e) => return Err(e),
         }
     }
     let of = |kind| seen.iter().filter(|record| record.kind == kind).count();

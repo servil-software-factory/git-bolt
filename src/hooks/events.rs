@@ -150,18 +150,14 @@ fn verify_and_record(repo: &mut GitRepo, updates: &[RefUpdate], rules: Rules) ->
             RefTarget::Symbolic(_) | RefTarget::Delete => None,
         })
         .collect();
-    let mut damage = None;
     let mut result = Ok(false);
     for reuse in [true, false] {
         let mut warnings = Warnings::default();
-        result = verify_objects(repo, &objects, rules, reuse, &mut warnings, &mut damage);
+        result = verify_objects(repo, &objects, rules, reuse, &mut warnings);
         if result != Ok(false) {
             warnings.print();
             break;
         }
-    }
-    if let Some(damage) = damage {
-        say(&format!("warning: {damage}"));
     }
     match result {
         Ok(true) => {}
@@ -173,15 +169,8 @@ fn verify_and_record(repo: &mut GitRepo, updates: &[RefUpdate], rules: Rules) ->
 
 /// Verifies objects, with `reuse` going on from what an earlier hook found, and compares them with the Notebook.
 /// Returns false if that has to be done again without `reuse`: only a success can rest on something that does not hold
-/// any more, never an error. If the Notebook was put aside, `damage` says so.
-fn verify_objects(
-    repo: &mut GitRepo,
-    objects: &[(&str, &GitOid)],
-    rules: Rules,
-    reuse: bool,
-    warnings: &mut Warnings,
-    damage: &mut Option<String>,
-) -> Result<bool, BoltError> {
+/// any more, never an error.
+fn verify_objects(repo: &mut GitRepo, objects: &[(&str, &GitOid)], rules: Rules, reuse: bool, warnings: &mut Warnings) -> Result<bool, BoltError> {
     let (common_dir, format) = (repo.common_dir.clone(), repo.object_format);
     repo.reset_batch();
     let mut verifier = Verifier::for_hook(repo, reuse);
@@ -190,11 +179,7 @@ fn verify_objects(
     let mut facts = verifier.into_facts();
     let mut writer = Writer::open(&common_dir, format)?;
     let holds = facts.as_mut().is_none_or(|(frontier, _)| frontier.current() && frontier.prior.as_ref().is_none_or(|state| writer.had(state)));
-    let recorded = holds.then(|| writer.record(&seen)).transpose();
-    if let Some(what) = writer.damage() {
-        *damage = Some(what.to_owned());
-    }
-    match recorded? {
+    match holds.then(|| writer.record(&seen)).transpose()? {
         Some(Recorded::New(_)) => {
             if let Some((frontier, facts)) = facts {
                 let _ = frontier.publish(writer.state(), facts);
@@ -207,7 +192,7 @@ fn verify_objects(
             Ok(true)
         }
         Some(Recorded::Differs(different)) => different.into_result(repo).map(|()| true),
-        Some(Recorded::BegunAnew) | None => Ok(false),
+        None => Ok(false),
     }
 }
 
