@@ -111,7 +111,7 @@ Each action that is checked has to be pinned to a full ID, not to a tag like `@v
 
 `github.token` works only for the repository that contains the workflow. If your actions are in other private repositories, use a token that can read them too.
 
-**Other servers.** For GitHub Enterprise, use `--github-base https://github.example.org` with `git bolt lock` and `git bolt verify pins`. `--map owner/name=<address>` fetches one repository from somewhere else.
+**Other servers.** For mirrors or self-hosted servers (such as GitHub Enterprise), pass a host-neutral prefix mapping like `--map https://github.com/=https://github.example.org/` to `git bolt lock` and `git bolt verify pins`. Exact mappings (`--map <repo-url>=<address>`) override prefix mappings.
 
 ## Shallow and partial clones
 
@@ -119,7 +119,7 @@ Each action that is checked has to be pinned to a full ID, not to a tag like `@v
 
 ```sh
 git bolt id --tree
-git bolt verify tag v1.4.0 --tree-only
+git bolt verify tag v1.4.0 --tree
 ```
 
 The second command verifies the files of a release against the digest in the tag message. A server could change that message, so the tag has to be signed.

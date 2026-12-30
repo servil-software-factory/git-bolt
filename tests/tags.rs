@@ -189,7 +189,7 @@ fn verify_tag_compares_everything_that_the_tag_states() {
     assert_has(&verify("nothing", &[]).fails(1), &["tag nothing states no digest, neither in its name nor in its message"]);
     assert_has(&verify("not-there", &[]).fails(1), &["there is no tag \"not-there\""]);
     assert_has(&verify("main", &[]).fails(1), &["there is no tag \"main\""]);
-    assert_has(&verify("only-files", &["--tree-only", "--strict"]).fails(1), &["--tree-only and --strict cannot be used together"]);
+    assert_has(&verify("only-files", &["--tree", "--strict"]).fails(1), &["--tree and --strict cannot be used together"]);
 
     // One release cannot be shown as another, but a tag can have an odd name.
     repo.git(&["update-ref", "refs/tags/v9", "refs/tags/only-files"]);
@@ -216,11 +216,11 @@ fn the_files_of_a_release_are_verified_without_its_history() {
     let clone = sandbox.at("clone");
     clone.git(&["fetch", "-q", "--depth=1", "origin", "refs/tags/*:refs/tags/*"]);
     clone.sign_with(key.to_str().unwrap());
-    let verify = |name: &str| clone.bolt(&["verify", "tag", name, "--no-verify-sig", "--tree-only"]);
-    for said in [verify("v1"), clone.bolt(&["verify", "tag", &named, "--tree-only"])] {
+    let verify = |name: &str| clone.bolt(&["verify", "tag", name, "--no-verify-sig", "--tree"]);
+    for said in [verify("v1"), clone.bolt(&["verify", "tag", &named, "--tree"])] {
         assert_has(&said.ok(), &[&format!("  files of commit: {}\n  digest: {files}, as the tag says", source.id("HEAD"))]);
     }
-    assert_has(&clone.bolt(&["verify", "tag", "v1", "--no-verify-sig", "--tree-only", "--no-shallow"]).fails(1), &["this repository is a shallow clone"]);
+    assert_has(&clone.bolt(&["verify", "tag", "v1", "--no-verify-sig", "--tree", "--no-shallow"]).fails(1), &["this repository is a shallow clone"]);
     // Its history is missing, so nobody can say whether the other digest is right.
     for name in ["v1", &named] {
         assert_has(&clone.bolt(&["verify", "tag", name, "--no-verify-sig"]).fails(1), &["is missing (shallow clone)"]);
@@ -286,7 +286,7 @@ fn a_signature_does_not_cover_what_another_tag_states() {
     repo.bolt(&["tag", "inner", "--unsigned"]).ok();
     repo.git(&["tag", "-s", "outer", "inner", "-m", "Release"]);
     let why = "tag outer: its signature covers no digest: only another tag that it is on states one";
-    for args in [&[][..], &["--tree-only"]] {
+    for args in [&[][..], &["--tree"]] {
         assert_has(&verify("outer", args).fails(1), &[why]);
     }
     assert_has(&repo.bolt(&["verify", "--verify-sig"]).fails(1), &[why]);

@@ -19,8 +19,7 @@ const VERIFY_SIG: &str = "Git also has to find the signature good of each tag th
 const NO_SHALLOW: &str = "Fail if a part of the history is missing here.";
 const POLICY: Opt = Opt::one("--policy", "<file>", "Use this file in place of .bolt/policy.");
 const LOCKFILE: Opt = Opt::one("--lockfile", "<file>", "Use this file in place of .bolt/pins.lock.");
-const MAP: Opt = Opt::many("--map", "<repo-url>=<url>", "Fetch this repo from another URL/path (or <owner>/<name>=<url>). Repeatable.");
-const GITHUB_BASE: Opt = Opt::one("--github-base", "<url>", "Rewrite https://github.com/ URLs to fetch from this server instead.");
+const MAP: Opt = Opt::many("--map", "<from>=<url>", "Fetch a repo or URL prefix (`.../`) from another URL/path. Repeatable.");
 
 pub const COMMANDS: &[Command] = &[
     Command {
@@ -91,11 +90,11 @@ policy or a lockfile in .bolt/, it also verifies the actions, like `git bolt ver
     Command {
         name: "verify tag",
         summary: "verify one tag, and its signature",
-        usage: &["<name> [--no-verify-sig] [--tree-only | --strict] [--no-shallow]"],
+        usage: &["<name> [--no-verify-sig] [--tree | --strict] [--no-shallow]"],
         about: "Verifies the digests in the name and in the message of a tag, and has Git check its signature.",
         options: &[
             Opt::flag("--no-verify-sig", "Do not check the signature."),
-            Opt::flag("--tree-only", "Verify only the files of the release, and not its history. This works in a shallow clone."),
+            Opt::flag("--tree", "Verify only the files of the release, and not its history. This works in a shallow clone."),
             Opt::flag("--strict", "The commit also has to have a complete stamp."),
             Opt::flag("--no-shallow", NO_SHALLOW),
         ],
@@ -106,25 +105,25 @@ policy or a lockfile in .bolt/, it also verifies the actions, like `git bolt ver
     Command {
         name: "verify pins",
         summary: "verify pinned repositories in .bolt/pins.lock and workflow actions",
-        usage: &["[--policy <file>] [--lockfile <file>]", "[--map <repo-url>=<url>] [--github-base <url>]"],
+        usage: &["[--policy <file>] [--lockfile <file>]", "[--map <from>=<url>]"],
         about: "Fetches every pinned repository in .bolt/pins.lock (and every action used in
 .github/workflows or action.yml) and compares it with .bolt/pins.lock and .bolt/policy.",
-        options: &[POLICY, LOCKFILE, MAP, GITHUB_BASE],
+        options: &[POLICY, LOCKFILE, MAP],
         run: commands::verify_pins,
         ..PLAIN
     },
     Command {
         name: "verify checkout",
         summary: "verify that the checked-out files on disk match a commit byte-for-byte",
-        usage: &["[<commit>] [--expect <digest>] [--strict | --tree-only]", "[--no-shallow] [--skip-submodules]"],
+        usage: &["[<commit>] [--expect <digest>] [--strict | --tree]", "[--no-shallow] [--skip-submodules]"],
         about: "Verifies a commit, HEAD if none is named, and compares the checkout directory on disk directly against the
 commit's tree without asking Git to filter bytes and without following symbolic links. Fails on differing
 content, missing entries, unexpected extra files (including gitignored files), mismatched Unix executable
 bits, or mismatched symbolic link targets.",
         options: &[
-            Opt::many("--expect", "<digest>", "The commit (or its files with --tree-only) has to have this digest.\nThis can be given more than once."),
+            Opt::many("--expect", "<digest>", "The commit (or its files with --tree) has to have this digest.\nThis can be given more than once."),
             Opt::flag("--strict", "The commit also has to have a complete stamp."),
-            Opt::flag("--tree-only", "Verify only the files of the commit, and not its history.\nThis works in a shallow clone."),
+            Opt::flag("--tree", "Verify only the files of the commit, and not its history.\nThis works in a shallow clone."),
             Opt::flag("--no-shallow", NO_SHALLOW),
             Opt::flag("--skip-submodules", "Leave out non-empty submodule directories instead of failing on their\nunverified files."),
         ],
@@ -185,23 +184,19 @@ commit is HEAD if none is named. It is verified first, with its whole history.",
     Command {
         name: "lock",
         summary: "write down the digests of pinned repositories and workflow actions",
-        usage: &[
-            "[--check] [--full-history] [--prune] [--pin <repo-url>@<id>]",
-            "[--policy <file>] [--lockfile <file>] [--map <repo-url>=<url>] [--github-base <url>]",
-        ],
+        usage: &["[--check] [--commit] [--prune] [--pin <repo-url>@<id>]", "[--policy <file>] [--lockfile <file>] [--map <from>=<url>]"],
         about: "Writes the digests of pinned repositories (and any actions used in .github/workflows)
 to .bolt/pins.lock using explicit host-neutral repository URLs (# git-bolt-pins-v5).
 Non-workflow rows already in .bolt/pins.lock are verified and preserved unless --prune
 is passed. An existing digest is never silently replaced.",
         options: &[
             Opt::flag("--check", "Write nothing, and fail if the file is not as `git bolt lock` would write it."),
-            Opt::flag("--full-history", "Write digests that cover the history of each pin, and not only its files."),
+            Opt::flag("--commit", "Write digests that cover the commit history of each pin, and not only its files."),
             Opt::flag("--prune", "Remove rows for repositories not referenced by workflows or `--pin`."),
             Opt::many("--pin", "<repo-url>@<id>", "Pin an explicit host-neutral repository URL and full commit ID. Repeatable."),
             POLICY,
             LOCKFILE,
             MAP,
-            GITHUB_BASE,
         ],
         run: commands::lock,
         ..PLAIN

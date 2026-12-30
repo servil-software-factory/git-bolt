@@ -283,26 +283,26 @@ fn commit_checks_strict_shallow_bare_and_exit_codes_are_enforced() {
     repo.git(&["reset", "-q", "--hard", &stamped]);
     repo.bolt(&["verify", "checkout", "--strict"]).ok();
 
-    // `--tree-only` and `--strict` cannot be combined.
-    assert_has(&repo.bolt(&["verify", "checkout", "--tree-only", "--strict"]).fails(1), &["cannot be used together"]);
+    // `--tree` and `--strict` cannot be combined.
+    assert_has(&repo.bolt(&["verify", "checkout", "--tree", "--strict"]).fails(1), &["cannot be used together"]);
 
     // Non-commit revision (a blob) is refused with exit 1.
     let blob = repo.id("HEAD:f.txt");
     assert_has(&repo.bolt(&["verify", "checkout", &blob]).fails(1), &["leads to a blob, not to a commit"]);
 
-    // Shallow clone: `--tree-only` works (and checks `--expect <tree-digest>`), default mode notes incomplete history, `--no-shallow` fails.
+    // Shallow clone: `--tree` works (and checks `--expect <tree-digest>`), default mode notes incomplete history, `--no-shallow` fails.
     let tree_digest = repo.bolt(&["id", "--tree"]).ok();
     let shallow_path = sandbox.root.join("shallow");
     let file_url = format!("file://{}", repo.dir.display().to_string().replace('\\', "/"));
     repo.git(&["clone", "-q", "--depth=1", &file_url, shallow_path.to_str().unwrap()]);
     let shallow = sandbox.at("shallow");
-    let out = shallow.bolt(&["verify", "checkout", "--tree-only", "--expect", &tree_digest]).ok();
-    assert_has(&out, &["git-bolt verify checkout: OK", "checkout:", &tree_digest, "history:  not checked (--tree-only)"]);
+    let out = shallow.bolt(&["verify", "checkout", "--tree", "--expect", &tree_digest]).ok();
+    assert_has(&out, &["git-bolt verify checkout: OK", "checkout:", &tree_digest, "history:  not checked (--tree)"]);
     let default_shallow = shallow.bolt(&["verify", "checkout"]).ok();
     assert_has(&default_shallow, &["git-bolt verify checkout: OK", "history:  incomplete (shallow clone"]);
-    assert_has(&shallow.bolt(&["verify", "checkout", "--tree-only", "--expect", &wrong_digest()]).fails(2), &[STATED]);
+    assert_has(&shallow.bolt(&["verify", "checkout", "--tree", "--expect", &wrong_digest()]).fails(2), &[STATED]);
     assert_has(&shallow.bolt(&["verify", "checkout", "--no-shallow"]).fails(1), &["missing"]);
-    assert_has(&shallow.bolt(&["verify", "checkout", "--tree-only", "--no-shallow"]).fails(1), &["shallow clone"]);
+    assert_has(&shallow.bolt(&["verify", "checkout", "--tree", "--no-shallow"]).fails(1), &["shallow clone"]);
 
     // Bare repository fails cleanly with exit 1 — including one literally named `.git`!
     let bare_path = sandbox.root.join("bare.git");

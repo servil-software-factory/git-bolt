@@ -8,7 +8,7 @@ pub mod policy;
 pub mod workflow;
 
 pub use crate::fsutil::is_there;
-pub use policy::{LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, github_repo_url, parse_lockfile, parse_policy, repo_url, write_lockfile};
+pub use policy::{LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, github_repo_url, parse_lockfile, parse_policy, repo_prefix, repo_url, write_lockfile};
 pub use workflow::{Action, ActionsUsed, actions_used, scan_workflow};
 use workflow::{RemoteUses, scan_checkout_locals, scan_remote_tree};
 
@@ -26,29 +26,29 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where pinned repositories are fetched from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remotes {
-    /// Optional mirror base replacing `https://github.com` for GitHub URLs (primarily for tests/mirrors).
-    pub github_base: String,
-    /// Explicit fetch URL overrides keyed by canonical repository URL.
+    /// Exact fetch URL overrides keyed by canonical repository URL.
     pub map: BTreeMap<String, String>,
-}
-
-impl Default for Remotes {
-    fn default() -> Self {
-        Self { github_base: "https://github.com".to_owned(), map: BTreeMap::new() }
-    }
+    /// Host-neutral prefix overrides keyed by canonical URL prefix ending in `/` (longest prefix wins).
+    pub prefixes: BTreeMap<String, String>,
 }
 
 impl Remotes {
-    /// Adds a repository override from `<repo-url>=<fetch-url>` (or legacy `<owner>/<name>=<fetch-url>`).
+    /// Adds a repository override from `<repo-url>=<fetch-url>`, `<prefix/>=<base-url>`,
+    /// or `<owner>/<name>=<fetch-url>`.
     pub fn add(&mut self, text: &str) -> Result<(), String> {
-        let (repo, url) = text.split_once('=').filter(|(_, url)| !url.is_empty()).ok_or_else(|| format!("expected <repo-url>=<url>, not {text:?}"))?;
+        let (repo, url) =
+            text.split_once('=').filter(|(_, url)| !url.is_empty() && !url.ends_with("://")).ok_or_else(|| format!("expected <from>=<url>, not {text:?}"))?;
         // Git runs in a temporary directory, so a path that is meant from here has to say all of it.
         let path = Path::new(url);
         let url = if path.exists() { std::path::absolute(path).map_err(|e| format!("{url}: {e}"))?.to_string_lossy().into_owned() } else { url.to_owned() };
-        let key = if repo.contains("://") { repo_url(repo)? } else { github_repo_url(repo)? };
-        self.map.insert(key, url);
+        if repo.ends_with('/') && repo.contains("://") {
+            self.prefixes.insert(repo_prefix(repo)?, url);
+        } else {
+            let key = if repo.contains("://") { repo_url(repo)? } else { github_repo_url(repo)? };
+            self.map.insert(key, url);
+        }
         Ok(())
     }
 
@@ -56,10 +56,13 @@ impl Remotes {
         if let Some(mapped) = self.map.get(repo) {
             return mapped.clone();
         }
-        if self.github_base != "https://github.com"
-            && let Some(rest) = repo.strip_prefix("https://github.com/")
+        if let Some((_, target, rest)) = self
+            .prefixes
+            .iter()
+            .filter_map(|(prefix, target)| repo.strip_prefix(prefix.as_str()).map(|rest| (prefix.len(), target, rest)))
+            .max_by_key(|(len, _, _)| *len)
         {
-            return format!("{}/{rest}.git", self.github_base.trim_end_matches('/'));
+            return if target.ends_with('/') { format!("{target}{rest}") } else { format!("{target}/{rest}") };
         }
         repo.to_owned()
     }
@@ -569,5 +572,26 @@ impl Remote<'_> {
             None if self.whole_history => self.fetch(&["+refs/heads/*:refs/bolt/heads/*".to_owned(), "+refs/tags/*:refs/bolt/tags/*".to_owned()]),
             None => Err(refused),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Remotes;
+
+    #[test]
+    fn prefix_map_preserves_file_root_and_enforces_longest_exact_and_boundaries() {
+        let mut r = Remotes::default();
+        r.add("https://github.com/=file:///").unwrap();
+        assert_eq!(r.url("https://github.com/acme/act"), "file:///acme/act");
+        assert_eq!(r.url("https://github.com.evil/acme/act"), "https://github.com.evil/acme/act");
+
+        let mut r2 = Remotes::default();
+        r2.add("https://github.com/acme/=https://mirror.internal/acme/").unwrap();
+        r2.add("https://github.com/=https://wrong.internal").unwrap();
+        r2.add("https://github.com/ac/=https://wrong-boundary.internal").unwrap();
+        assert_eq!(r2.url("https://github.com/acme/act"), "https://mirror.internal/acme/act");
+        r2.add("https://github.com/acme/act=https://exact.internal/act.git").unwrap();
+        assert_eq!(r2.url("https://github.com/acme/act"), "https://exact.internal/act.git");
     }
 }

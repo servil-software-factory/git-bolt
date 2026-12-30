@@ -494,7 +494,7 @@ fn what_versions_1_and_2_made_is_still_right() {
         let said = match what {
             "anchor_bolt_tree_altered" => {
                 repo.git(&["update-ref", entry.get("ref").text(), object.get("oid").text()]);
-                repo.bolt(&["verify", "tag", "anchor-unsigned", "--no-verify-sig", "--tree-only"])
+                repo.bolt(&["verify", "tag", "anchor-unsigned", "--no-verify-sig", "--tree"])
             }
             // A digest of this format is only given if all stamps in the history are right.
             _ => repo.bolt(&["check", object.get("oid").text(), "--expect", &format!("blake3:{}", "0".repeat(64))]),
