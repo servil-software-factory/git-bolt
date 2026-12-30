@@ -205,7 +205,7 @@ If nobody can say what happened, make a new clone. Compare the digest of the com
 
 ### Exit code 3
 
-`ONE OF GIT-BOLT'S OWN FILES IS DAMAGED, OR CANNOT BE READ OR WRITTEN` means that no digest was found to be wrong, but that `git-bolt` could not use a file that only it writes. If the Notebook is damaged, `git bolt verify` puts it aside, and begins a new one with what is there now. If it happens again, check the disk, and whether you may write there. `git bolt doctor` finds other problems.
+`ONE OF GIT-BOLT'S OWN FILES IS DAMAGED, OR CANNOT BE READ OR WRITTEN` means that no digest was found to be wrong, but that `git-bolt` could not use a file that only it writes. `git-bolt` fails closed and leaves the damaged directory untouched for inspection; check the disk and permissions, remove `.git/bolt-notebook`, and run `git bolt verify` to rebuild it. `git bolt doctor` finds other problems.
 
 ## What it protects from
 
@@ -264,7 +264,6 @@ Everything is in the Git directory. This is `.git` or, in a worktree or submodul
 | Path | What it is | Can you delete it? |
 | --- | --- | --- |
 | `bolt-notebook/` | The digest of every object that was verified here | Yes, but then you can no longer compare anything with it. `git bolt verify` records what is there now. |
-| `bolt-notebook.damaged-1/` and so on | A damaged Notebook that was put aside | Yes |
 | `bolt-frontier/` | What the hooks have already verified | Yes. The next check takes longer. |
 | `bolt-evidence/` | Copies of objects that were wrong | When you know what happened. `git-bolt` never deletes them. |
 | `.bolt-notebook.lock` | Keeps two programs from writing to the Notebook at the same time | Yes, if no Git command is running |

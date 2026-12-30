@@ -36,11 +36,11 @@ What a stamp says applies only to the commit it is in. Version 5 also compared i
 
 Up to version 5, all repositories of a user shared one Notebook. It could compare the same object in two clones. But all repositories had to wait for the same file. It kept growing, and a mistake in one repository stopped work in all the others. Now each repository has its own Notebook, which disappears with the repository. To compare two clones, compare the digests of two commits. If the digests differ, `git bolt evidence find` compares the clones object by object and says where they differ.
 
-## What is damaged is put aside, not repaired
+## Crash-only Notebook files
 
-Everything in the Notebook can be computed again from the repository. So there is no command to repair it. If it is damaged, it is renamed as it is, and a new one is started. A hook that finds a damaged Notebook goes on and prints a warning: what Git is about to write can still be verified against every other digest. Version 4 could rescue single records from a damaged file ([#181](https://github.com/servil-software-factory/git-bolt/issues/181), [#184](https://github.com/servil-software-factory/git-bolt/issues/184)). That took more code than the Notebook itself, and after a repair nobody knew how much of the file to trust.
+Everything in the Notebook can be computed again from the repository. So there is no command to repair it, and `git-bolt` never replaces a damaged Notebook automatically. If a Notebook file is damaged, `git-bolt` fails closed with exit code 3 and leaves the directory untouched so you can inspect the cause (for example a disk error), remove `.git/bolt-notebook`, and run `git bolt verify` to rebuild it. Version 4 could rescue single records from a damaged file ([#181](https://github.com/servil-software-factory/git-bolt/issues/181), [#184](https://github.com/servil-software-factory/git-bolt/issues/184)). That took more code than the Notebook itself, and after a repair nobody knew how much of the file to trust.
 
-The files are written so that they are always complete. If the machine stops during a write, the next time `git-bolt` starts it finds either the old state or the new one.
+Both `base` and `log` are written atomically via temp-file + rename so that they are always complete. If the machine stops during a write, the next time `git-bolt` starts it finds either the old complete state or the new complete state.
 
 ## An alarm has to say what to do
 

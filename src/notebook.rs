@@ -1,22 +1,22 @@
 //! The Notebook: what each object of a repository was when `git-bolt` first saw it, so that it is
 //! noticed when the same Git ID has other bytes later. It lies in the repository itself, and all of it
-//! can be made again from there: `git bolt verify` does that. So when it is damaged, it is put aside,
-//! and a new one is begun.
+//! can be made again from there: remove the directory and run `git bolt verify`. If a Notebook file is
+//! damaged, `git-bolt` fails closed with exit code 3 instead of replacing it automatically.
 //!
 //! `<git-common-dir>/bolt-notebook/base` holds the records in the order of their IDs, and `log` those
-//! that came since. Every state of the Notebook has a digest that covers the state before it. The log
-//! counts up to the first entry that was not finished, and only if it starts from the state of `base`.
-//! So a crash does no harm at any moment: half an entry does not count, and once a new `base` is in its
-//! place, neither does the log that went into it. Anything else that does not fit is damage.
+//! that came since. Every state of the Notebook has a digest that covers the state before it. Both
+//! `base` and `log` are written atomically via temp-file + rename (`write_whole`), so a crash leaves
+//! either the previous complete file or the new complete file (or a stale `log` ending in
+//! `base.follows` if power failed after `base` was replaced and before `log` was removed). Anything
+//! else that does not fit is damage.
 
 pub mod v5;
 
 use crate::canonical::hash_with_context;
 use crate::digest::{B3Digest, Digest};
-use crate::error::{BoltError, FailureKind};
-use crate::fsutil::{Durable, Unfinished, create_dir_like, lock_beside, open_regular_file, open_regular_write_io, share_file_like, write_whole};
+use crate::error::BoltError;
+use crate::fsutil::{Durable, Unfinished, create_dir_like, lock_beside, open_regular_file, write_whole};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, parse_commit, tree_entry_at};
-use crate::text::show_path;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -32,9 +32,6 @@ const SECTIONS: usize = 256;
 const HEADER_LEN: usize = 8 + 32 + SECTIONS * (4 + 32) + 32;
 /// The state of a Notebook that has no `base`.
 const NOTHING: B3Digest = [0; 32];
-
-/// What a damaged Notebook is called that was put aside, in front of its number.
-const ASIDE: &str = "bolt-notebook.damaged-";
 
 const HEADER_CONTEXT: &str = "git-bolt notebook base v3";
 const SECTION_CONTEXT: &str = "git-bolt notebook section v3";
@@ -182,7 +179,8 @@ pub struct Notebook {
     format: ObjectFormat,
     base: Option<Base>,
     log: BTreeMap<GitOid, Record>,
-    log_len: u64,
+    /// The verified bytes currently stored in `log`.
+    log_raw: Vec<u8>,
     /// The states that the Notebook went through, as far as that is known.
     states: Vec<B3Digest>,
 }
@@ -212,10 +210,10 @@ impl Notebook {
                 states: base.iter().flat_map(|base| [base.follows, base.state]).collect(),
                 base,
                 log: BTreeMap::new(),
-                log_len: 0,
+                log_raw: Vec::new(),
             };
             let log = book.read_log();
-            if log.is_ok() && book.log_len > 0 || read_base()?.map(|base| base.state) == state {
+            if log.is_ok() && !book.log_raw.is_empty() || read_base()?.map(|base| base.state) == state {
                 return log.map(|()| book).map_err(BoltError::own_files);
             }
         }
@@ -232,26 +230,25 @@ impl Notebook {
             return Err(format!("Notebook log {}: it is larger than {MAX_LOG_BYTES} bytes", path.display()));
         }
         let mut rest = &raw[..];
-        while let Some((entry, state, after)) = split_entry(rest, row_len(self.format)) {
+        while !rest.is_empty() {
+            let damaged = || format!("Notebook log {}: the entry at byte {} is damaged", path.display(), raw.len() - rest.len());
+            let Some((entry, state, after)) = split_entry(rest, row_len(self.format)) else {
+                return Err(damaged());
+            };
             let records = if state_after(&self.state(), entry) == state { Record::decode_all(&entry[4..], self.format) } else { None };
             let Some(records) = records else {
-                // The log that went into `base` starts from the state before `base` and ends in `base.follows`.
-                // Where the end of the last entry was not written before power failed, the remaining bytes can be zeros.
-                let stale_log = rest.len() == raw.len() && self.base.as_ref().is_some_and(|base| raw.ends_with(&base.follows));
-                let zeroed_tail = rest.ends_with(&[0; 4]) && after.iter().all(|&b| b == 0);
-                if stale_log || zeroed_tail {
-                    break;
+                // A log left behind after `base` was replaced and before `log` was removed starts from
+                // the state before `base` and ends in `base.follows`.
+                if rest.len() == raw.len() && self.base.as_ref().is_some_and(|base| base.follows != NOTHING && raw.ends_with(&base.follows)) {
+                    return Ok(());
                 }
-                return Err(format!("Notebook log {}: the entry at byte {} is damaged", path.display(), raw.len() - rest.len()));
+                return Err(damaged());
             };
             self.log.extend(records.into_iter().map(|r| (r.oid, r)));
             self.states.push(state);
             rest = after;
         }
-        if rest.first_chunk::<4>().is_some_and(|bytes| u32::from_le_bytes(*bytes) > MAX_LOG_RECORDS as u32) {
-            return Err(format!("Notebook log {}: the record count at byte {} is damaged", path.display(), raw.len() - rest.len()));
-        }
-        self.log_len = (raw.len() - rest.len()) as u64;
+        self.log_raw = raw;
         Ok(())
     }
 
@@ -300,8 +297,8 @@ impl Notebook {
         added.map_err(BoltError::own_files)
     }
 
-    /// Does not wait until the entry is on the disk. If the power fails first, the next hook sees that
-    /// the state is not the one it knows, and checks everything again.
+    /// Atomically replaces `log` with the previous entries plus `new`. Does not fsync: if power fails
+    /// before the rename hits disk, the next hook sees an older state and re-verifies what was not stored.
     fn append(&mut self, new: &[Record]) -> Result<(), String> {
         let count = u32::try_from(new.len()).map_err(|e| e.to_string())?;
         let mut entry = count.to_le_bytes().to_vec();
@@ -309,19 +306,10 @@ impl Notebook {
         let state = state_after(&self.state(), &entry);
         entry.extend_from_slice(&state);
         let path = self.dir.join("log");
-        let is_new = fs::symlink_metadata(&path).is_err();
-        let written = open_regular_write_io(&path).and_then(|mut file| {
-            // Behind the last entry that counts is only what a crash left there.
-            file.set_len(self.log_len)?;
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(&entry)?;
-            if is_new {
-                share_file_like(&file, &self.like);
-            }
-            Ok(())
-        });
-        written.map_err(|e| format!("write Notebook log {}: {e}", path.display()))?;
-        self.log_len += entry.len() as u64;
+        write_whole(&path, Some(&self.like), Durable::No, |out| {
+            out.write_all(&self.log_raw).and_then(|()| out.write_all(&entry)).map_err(|e| format!("write Notebook log {}: {e}", path.display()))
+        })?;
+        self.log_raw.extend_from_slice(&entry);
         self.log.extend(new.iter().map(|r| (r.oid, *r)));
         self.states.push(state);
         Ok(())
@@ -363,7 +351,7 @@ impl Notebook {
         let _ = fs::remove_file(self.dir.join("log"));
         self.states = self.base.iter().flat_map(|base| [base.follows, base.state]).collect();
         self.log.clear();
-        self.log_len = 0;
+        self.log_raw.clear();
         Ok(())
     }
 
@@ -388,29 +376,11 @@ impl Notebook {
         }
         Ok(())
     }
-
-    /// The damaged Notebooks that were put aside and are still there, by their numbers.
-    pub(crate) fn put_aside_earlier(common_dir: &Path) -> BTreeMap<u32, PathBuf> {
-        let numbered = |file: fs::DirEntry| Some((file.file_name().to_str()?.strip_prefix(ASIDE)?.parse().ok()?, file.path()));
-        fs::read_dir(common_dir).into_iter().flatten().flatten().filter_map(numbered).collect()
-    }
-
-    /// Puts a Notebook aside that is damaged or cannot be read, whole, and returns where it is then.
-    fn put_aside(common_dir: &Path) -> Result<PathBuf, BoltError> {
-        let dir = Self::dir(common_dir);
-        let last = Self::put_aside_earlier(common_dir).last_key_value().map_or(0, |(n, _)| *n);
-        let aside = common_dir.join(format!("{ASIDE}{}", last.saturating_add(1)));
-        fs::rename(&dir, &aside).map_err(|e| BoltError::own_files(format!("rename {} to {}: {e}", dir.display(), aside.display())))?;
-        Ok(aside)
-    }
 }
 
 /// The Notebook, while nobody else can change it. Or, if that cannot be had, only to compare with it.
 pub struct Writer {
     book: Notebook,
-    common_dir: PathBuf,
-    /// What was wrong with the Notebook that was here before, and where that is now.
-    damage: Option<String>,
     lock: Result<File, BoltError>,
 }
 
@@ -423,28 +393,14 @@ pub enum Recorded {
     Differs(Differences),
     /// All of them are as they were recorded before, or new. But those that are new could not be recorded.
     NotWritten(BoltError),
-    /// The Notebook was damaged. The one that was begun in its place has nothing in it yet.
-    BegunAnew,
 }
 
 impl Writer {
-    /// Fails only if nothing can be compared either.
+    /// Fails if the Notebook is damaged or cannot be read.
     pub fn open(common_dir: &Path, format: ObjectFormat) -> Result<Self, BoltError> {
         let lock = lock_beside(&Notebook::dir(common_dir), &common_dir.join("objects"));
-        let (book, damage) = match Notebook::open(common_dir, format) {
-            Ok(book) => (book, None),
-            Err(e) if e.kind() == FailureKind::OwnFiles && lock.is_ok() => {
-                let damage = Self::begin_anew(common_dir, &e)?;
-                (Notebook::open(common_dir, format)?, Some(damage))
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(Self { book, common_dir: common_dir.to_owned(), damage, lock })
-    }
-
-    fn begin_anew(common_dir: &Path, damage: &BoltError) -> Result<String, BoltError> {
-        let aside = Notebook::put_aside(common_dir)?;
-        Ok(format!("{damage}. That Notebook is now {}, and a new one was begun", show_path(&aside)))
+        let book = Notebook::open(common_dir, format)?;
+        Ok(Self { book, lock })
     }
 
     /// Whether everything that was recorded in that state still is.
@@ -457,10 +413,6 @@ impl Writer {
         self.book.state()
     }
 
-    pub(crate) fn damage(&self) -> Option<&str> {
-        self.damage.as_deref()
-    }
-
     pub fn len(&self) -> u64 {
         self.book.len()
     }
@@ -470,31 +422,27 @@ impl Writer {
     }
 
     /// Compares objects, in the order of their IDs, with what is recorded, and records those that are new.
+    /// Fails closed with exit code 3 if the Notebook is damaged.
     pub fn record(&mut self, seen: &[Record]) -> Result<Recorded, BoltError> {
-        let damage = match self.book.compare(seen) {
-            Ok((_, wrong)) if !wrong.is_empty() => return Ok(Recorded::Differs(wrong)),
-            Ok((new, _)) if new.is_empty() => return Ok(Recorded::New(0)),
-            Ok((new, _)) => match self.lock.as_ref().map_err(Clone::clone) {
-                Err(e) => return Ok(Recorded::NotWritten(e)),
-                Ok(_) => match self.book.add(&new) {
-                    Ok(()) => return Ok(Recorded::New(new.len())),
-                    // Whoever writes a new `base` also reads what nobody had asked for.
-                    Err(e) => match self.book.check() {
-                        Ok(()) => return Ok(Recorded::NotWritten(e)),
-                        Err(damage) => damage,
-                    },
-                },
-            },
-            Err(e) => e,
-        };
-        if damage.kind() != FailureKind::OwnFiles || self.lock.is_err() {
-            return Err(damage);
+        let (new, wrong) = self.book.compare(seen)?;
+        if !wrong.is_empty() {
+            return Ok(Recorded::Differs(wrong));
         }
-        // Windows does not rename a directory with an open file in it.
-        self.book.base = None;
-        self.damage = Some(Self::begin_anew(&self.common_dir, &damage)?);
-        self.book = Notebook::open(&self.common_dir, self.book.format)?;
-        Ok(Recorded::BegunAnew)
+        if new.is_empty() {
+            return Ok(Recorded::New(0));
+        }
+        if let Err(e) = &self.lock {
+            return Ok(Recorded::NotWritten(e.clone()));
+        }
+        match self.book.add(&new) {
+            Ok(()) => Ok(Recorded::New(new.len())),
+            // Whoever writes a new `base` also reads sections that were not checked during `compare`.
+            // If an untouched section is damaged, fail closed instead of downgrading to `NotWritten`.
+            Err(e) => match self.book.check() {
+                Ok(()) => Ok(Recorded::NotWritten(e)),
+                Err(damage) => Err(damage),
+            },
+        }
     }
 }
 
@@ -597,6 +545,7 @@ pub(crate) fn seen(digests: impl Iterator<Item = (ObjKind, GitOid, B3Digest)>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::FailureKind;
     use crate::fsutil::TempDir;
     use crate::git::TestRepo;
 
@@ -637,12 +586,10 @@ mod tests {
         let mut writer = Writer::open(dir.path(), ObjectFormat::Sha1)?;
         let recorded = writer.record(seen)?;
         assert_eq!(open(dir).state(), writer.state(), "what was written is what is in memory");
-        assert_eq!(writer.damage(), None);
         match recorded {
             Recorded::New(new) => Ok(new),
             Recorded::Differs(different) => different.into_result(&mut TestRepo::new().repo).map(|()| 0),
             Recorded::NotWritten(e) => Err(e),
-            Recorded::BegunAnew => panic!("it was not damaged"),
         }
     }
 
@@ -695,12 +642,13 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(open(&dir).state(), state);
-        // And whoever cannot compare says so, and leaves the damaged one where it is.
+        // And whoever cannot compare says so, and leaves the damaged one untouched.
         fs::write(Notebook::dir(dir.path()).join("base"), "damaged").unwrap();
         assert_eq!(Writer::open(dir.path(), ObjectFormat::Sha1).err().unwrap().exit_code(), 3);
-        assert!(Notebook::dir(dir.path()).exists());
+        assert_eq!(fs::read(Notebook::dir(dir.path()).join("base")).unwrap(), b"damaged");
         drop(first);
-        assert_eq!(merge_damaged(&dir, &many(11, 1)), 11);
+        assert_eq!(Writer::open(dir.path(), ObjectFormat::Sha1).err().unwrap().exit_code(), 3);
+        assert_eq!(fs::read(Notebook::dir(dir.path()).join("base")).unwrap(), b"damaged");
     }
 
     /// Windows has other rules for a file that someone has open.
@@ -712,22 +660,6 @@ mod tests {
         assert_eq!(merge(&dir, &many(10_000, 1)), Ok(5000));
         assert!(reader.compare(&many(5000, 1)).unwrap().0.is_empty());
         assert_eq!(open(&dir).len(), 10_000);
-    }
-
-    /// The same with a Notebook that is damaged.
-    fn merge_damaged(dir: &TempDir, seen: &[Record]) -> usize {
-        let mut writer = Writer::open(dir.path(), ObjectFormat::Sha1).unwrap();
-        for _ in 0..2 {
-            match writer.record(seen).unwrap() {
-                Recorded::New(new) => {
-                    assert!(writer.damage().is_some());
-                    return new;
-                }
-                Recorded::BegunAnew => {}
-                other => panic!("{other:?}"),
-            }
-        }
-        panic!("it was begun anew twice");
     }
 
     #[test]
@@ -755,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_at_any_moment_leaves_a_notebook_that_works() {
+    fn stale_log_after_base_rewrite_is_ignored_and_truncated_log_fails_closed() {
         let dir = repo_dir("book-crash");
         let all = many(5000, 1);
         let log = Notebook::dir(dir.path()).join("log");
@@ -763,20 +695,19 @@ mod tests {
         let first = fs::read(&log).unwrap();
         merge(&dir, &all[..9]).unwrap();
         let both = fs::read(&log).unwrap();
-        for cut in first.len()..both.len() {
-            // The end of the entry never got to the disk, or something else is there.
-            let mut zeroed = both.clone();
-            zeroed[cut..].fill(0);
-            let zeroed = Some(&zeroed[..]).filter(|_| both.len() - cut >= 4);
-            for torn in std::iter::once(&both[..cut]).chain(zeroed) {
-                fs::write(&log, torn).unwrap();
-                assert_eq!(open(&dir).len(), 3, "cut at {cut}");
-            }
+        // Because `log` is replaced atomically via `write_whole`, any partial/truncated log is damage (exit 3).
+        for cut in [first.len() + 1, first.len() + 4, both.len() - 1] {
+            fs::write(&log, &both[..cut]).unwrap();
+            let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+            assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "cut at {cut}: {e}");
         }
+        // Restoring the complete earlier log works cleanly and accepts new entries.
+        fs::write(&log, &first).unwrap();
+        assert_eq!(open(&dir).len(), 3);
         assert_eq!(merge(&dir, &all[..9]).unwrap(), 6);
-        assert_eq!(fs::read(&log).unwrap(), both, "the next entry takes the place of what was torn");
+        assert_eq!(fs::read(&log).unwrap(), both);
 
-        // A new base is there, but the old log was not deleted yet.
+        // A new base is there, but the old log was not deleted yet (power loss between rename and unlink).
         merge(&dir, &all).unwrap();
         let state = open(&dir).state();
         fs::write(&log, &both).unwrap();
@@ -786,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_notebook_is_put_aside_and_a_new_one_begun() {
+    fn a_damaged_notebook_fails_closed_with_exit_3() {
         let dir = repo_dir("book-damage");
         let all = many(5000, 1);
         merge(&dir, &all).unwrap();
@@ -805,30 +736,23 @@ mod tests {
             let e = Notebook::open(dir.path(), ObjectFormat::Sha1).and_then(|mut book| book.check()).unwrap_err();
             assert_eq!(e.exit_code(), 3, "{e}");
             assert_eq!(fs::read(&base).unwrap(), *bad, "whoever only reads changes nothing");
-            let mut writer = Writer::open(dir.path(), ObjectFormat::Sha1).unwrap();
-            let expected = if n < in_header.len() { Recorded::New(5000) } else { Recorded::BegunAnew };
-            assert_eq!(writer.record(&all).unwrap(), expected);
-            let aside = dir.path().join(format!("bolt-notebook.damaged-{}", n + 1));
-            assert!(writer.damage().unwrap().contains(&show_path(&aside)), "{:?}", writer.damage());
-            assert_eq!(fs::read(aside.join("base")).unwrap(), *bad);
-            if expected == Recorded::BegunAnew {
-                assert_eq!((writer.len(), writer.record(&all).unwrap()), (0, Recorded::New(5000)));
-            }
-            drop(writer);
-            assert_eq!(open(&dir).len(), 5000);
+            let e = Writer::open(dir.path(), ObjectFormat::Sha1).and_then(|mut w| w.record(&all)).unwrap_err();
+            assert_eq!(e.exit_code(), 3, "case {n}: {e}");
+            assert_eq!(fs::read(&base).unwrap(), *bad, "damaged notebook is left untouched");
         }
-        // A section that nobody asks for does not keep anyone from working, until all of it is to be written anew.
+        // A damaged untouched section still fails closed (exit 3) when a rewrite triggers full base inspection.
         fs::write(&base, flipped(HEADER_LEN)).unwrap();
         assert!(open(&dir).compare(&[record(9, 9, 1)]).unwrap().0.is_empty());
-        assert!(open(&dir).compare(&[record(0, 0, 1)]).is_err());
+        assert_eq!(open(&dir).compare(&[record(0, 0, 1)]).unwrap_err().exit_code(), 3);
         merge(&dir, &[record(9, 9, 1), record(9, 5000, 1)]).unwrap();
         let more: Vec<Record> = (5000..9100).map(|i| record(9, i, 1)).collect();
-        assert_eq!(merge_damaged(&dir, &more), 4100);
+        let e = Writer::open(dir.path(), ObjectFormat::Sha1).unwrap().record(&more).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
     }
 
-    /// Only what a crash can leave does not count without a word.
+    /// Any damaged entry in `log` fails closed with exit code 3.
     #[test]
-    fn a_damaged_log_is_damage_like_any_other() {
+    fn a_damaged_log_fails_closed() {
         for in_base in [0, 5000] {
             let dir = repo_dir("book-damaged-log");
             let all = many(5100, 1);
@@ -837,32 +761,22 @@ mod tests {
             merge(&dir, &all[..in_base + 9]).unwrap();
             let log = Notebook::dir(dir.path()).join("log");
             let good = fs::read(&log).unwrap();
-            // In the first entry, in the last one, and at its very end.
-            for (n, at) in [4, 100, good.len() / 2, good.len() - 40, good.len() - 1].into_iter().enumerate() {
+            for at in [4, 100, good.len() / 2, good.len() - 40, good.len() - 1] {
                 let mut bad = good.clone();
                 bad[at] ^= 1;
                 fs::write(&log, &bad).unwrap();
                 let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
                 assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "{at}: {e}");
-                assert_eq!(merge_damaged(&dir, &all[..in_base + 9]), in_base + 9);
-                assert_eq!(fs::read(dir.path().join(format!("{ASIDE}{}", n + 1)).join("log")).unwrap(), bad);
-                fs::remove_dir_all(Notebook::dir(dir.path())).unwrap();
-                merge(&dir, &all[..in_base]).unwrap();
-                merge(&dir, &all[..in_base + 3]).unwrap();
-                merge(&dir, &all[..in_base + 9]).unwrap();
-                assert_eq!(fs::read(&log).unwrap(), good);
+                let e = Writer::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+                assert_eq!(e.exit_code(), 3, "{at}: {e}");
+                assert_eq!(fs::read(&log).unwrap(), bad, "damaged log is left untouched");
             }
-            // The user deletes the first two of them, and the next one still gets a number of its own.
-            fs::remove_dir_all(dir.path().join(format!("{ASIDE}1"))).unwrap();
-            fs::remove_dir_all(dir.path().join(format!("{ASIDE}2"))).unwrap();
             fs::write(&log, "\x01\0\0\0".repeat(100)).unwrap();
-            merge_damaged(&dir, &all[..3]);
-            assert_eq!(Notebook::put_aside_earlier(dir.path()).into_keys().collect::<Vec<_>>(), [3, 4, 5, 6]);
+            assert_eq!(Writer::open(dir.path(), ObjectFormat::Sha1).err().unwrap().exit_code(), 3);
         }
     }
 
-    /// Trailing zeros, a stale `base.follows` suffix, a corrupt count above `MAX_LOG_RECORDS`,
-    /// and oversized logs must all be reported as damage instead of silently truncating the log.
+    /// Trailing zeros, a stale `base.follows` suffix, a corrupt count, and oversized logs must all fail closed.
     #[test]
     fn log_corruption_masks_and_oversized_logs_are_reported_as_damage() {
         let dir = repo_dir("book-log-guards");
@@ -908,20 +822,23 @@ mod tests {
         let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
         assert!(e.exit_code() == 3 && e.message().contains("larger than"), "{e}");
 
-        // 5. Legitimate crash-zeroed multi-byte count (> 255 records) still recovers cleanly.
-        let dir2 = repo_dir("book-log-multibyte-crash");
-        let big = many(400, 2);
-        merge(&dir2, &big[..3]).unwrap();
-        let log2 = Notebook::dir(dir2.path()).join("log");
-        let first_len = fs::read(&log2).unwrap().len();
-        merge(&dir2, &big[..303]).unwrap();
-        let both2 = fs::read(&log2).unwrap();
-        for cut in [first_len, first_len + 1, first_len + 2, first_len + 100] {
-            let mut zeroed = both2.clone();
-            zeroed[cut..].fill(0);
-            fs::write(&log2, &zeroed).unwrap();
-            assert_eq!(open(&dir2).len(), 3, "multibyte zeroed cut at {cut}");
-        }
+        // 5. Trailing zeros after a valid entry are also refused (log is atomically replaced via write_whole).
+        let mut trailing_zeros = good.clone();
+        trailing_zeros.extend_from_slice(&[0; 16]);
+        fs::write(&log, &trailing_zeros).unwrap();
+        let e = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "{e}");
+
+        // 6. When the first `base` was written directly from an empty Notebook (`base.follows == NOTHING`),
+        // a zero-tailed corrupt `log` must NOT be misclassified as a stale log.
+        let fresh = repo_dir("book-base-follows-nothing");
+        merge(&fresh, &all[..5000]).unwrap();
+        assert_eq!(open(&fresh).base.as_ref().unwrap().follows, NOTHING);
+        let mut zero_tailed = 1u32.to_le_bytes().to_vec();
+        zero_tailed.resize(4 + row_len(ObjectFormat::Sha1) + 32, 0);
+        fs::write(Notebook::dir(fresh.path()).join("log"), &zero_tailed).unwrap();
+        let e = Notebook::open(fresh.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(e.exit_code() == 3 && e.message().contains(" is damaged"), "{e}");
     }
 
     #[cfg(unix)]
@@ -941,7 +858,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn append_refuses_symlink_and_fifo_log_without_modifying_target_or_blocking() {
+    fn log_symlink_and_fifo_never_modify_target_or_block() {
         use std::os::unix::fs::symlink;
         use std::process::Command;
         use std::sync::mpsc;
@@ -952,29 +869,33 @@ mod tests {
         let mut base_book = open(&base_dir);
         base_book.add(&many(1, 1)).unwrap();
 
-        // 1. Symlinked `log` must fail closed without truncating or appending to its target.
+        // 1. Symlinked `log`: `Notebook::open` refuses it, and `add` atomically replaces the link
+        // without opening or modifying its target.
         let dir = repo_dir("book-append-symlink");
         let target = dir.path().join("outside-target");
         fs::write(&target, b"keep intact").unwrap();
         let mut book = open(&dir);
         fs::create_dir_all(Notebook::dir(dir.path())).unwrap();
         symlink(&target, Notebook::dir(dir.path()).join("log")).unwrap();
-        let err = book.add(&many(1, 1)).unwrap_err();
-        assert!(err.message().contains("no regular file"), "symlinked log gave: {err}");
+        let open_err = Notebook::open(dir.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(open_err.message().contains("no regular file"), "symlinked log gave: {open_err}");
+        book.add(&many(1, 1)).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"keep intact", "symlink target must not be truncated or overwritten");
 
-        // 2. FIFO at `log` must fail immediately without blocking.
+        // 2. FIFO at `log`: `Notebook::open` refuses without blocking, and `add` atomically replaces it
+        // without blocking.
         let fifo_dir = repo_dir("book-append-fifo");
         let mut fifo_book = open(&fifo_dir);
         fs::create_dir_all(Notebook::dir(fifo_dir.path())).unwrap();
         let fifo = Notebook::dir(fifo_dir.path()).join("log");
         let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo should run on Unix");
         assert!(status.success(), "mkfifo failed");
+        let open_err = Notebook::open(fifo_dir.path(), ObjectFormat::Sha1).err().unwrap();
+        assert!(open_err.message().contains("no regular file"), "FIFO log gave: {open_err}");
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(fifo_book.add(&many(1, 1)));
         });
-        let err = rx.recv_timeout(Duration::from_secs(5)).expect("Notebook::append blocked on a FIFO log").unwrap_err();
-        assert!(err.message().contains("no regular file"), "FIFO log gave: {err}");
+        rx.recv_timeout(Duration::from_secs(5)).expect("Notebook::append blocked on a FIFO log").unwrap();
     }
 }

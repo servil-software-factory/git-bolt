@@ -155,7 +155,7 @@ pub(crate) fn open_regular_file_io(path: &Path) -> io::Result<File> {
 
 /// Opens or creates a regular file for reading and writing without truncating, following symlinks,
 /// or blocking on a FIFO.
-pub(crate) fn open_regular_write_io(path: &Path) -> io::Result<File> {
+fn open_regular_write_io(path: &Path) -> io::Result<File> {
     open_regular_with(path, OpenOptions::new().read(true).write(true).create(true).truncate(false))
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn share_like(path: &Path, like: &Path) {
 }
 
 /// Applies `like`'s file permissions directly to an already-open regular file descriptor.
-pub(crate) fn share_file_like(file: &File, like: &Path) {
+fn share_file_like(file: &File, like: &Path) {
     #[cfg(unix)]
     if let Ok(like) = fs::metadata(like) {
         use std::os::unix::fs::PermissionsExt;

@@ -128,13 +128,7 @@ const NOTEBOOK_DAMAGED: Finding = finding(
     "notebook.integrity",
     Fail,
     "The Notebook of this repository is damaged, or cannot be read",
-    Some("Run `git bolt verify`, which puts it aside and begins a new one"),
-);
-const NOTEBOOK_ASIDE: Finding = finding(
-    "notebook.damaged_aside",
-    Info,
-    "A damaged Notebook of this repository was put aside earlier",
-    Some("Find out what damaged it, for example with a check of the disk, and then delete it"),
+    Some("Inspect or remove the damaged bolt-notebook directory, then run `git bolt verify` to rebuild it"),
 );
 const NOTEBOOK_V5: Finding = finding(
     "notebook.pre_b31",
@@ -337,9 +331,6 @@ fn examine_repository(report: &mut DoctorReport, repo: &mut GitRepo, ignore_path
         Ok(0) => {}
         Ok(len) => report.add(&NOTEBOOK_GOOD, format_args!("{}, {}", count(len, "object"), show_path(&Notebook::dir(&repo.common_dir)))),
         Err(e) => report.add(&NOTEBOOK_DAMAGED, e),
-    }
-    for damaged in Notebook::put_aside_earlier(&repo.common_dir).values() {
-        report.add(&NOTEBOOK_ASIDE, show_path(damaged));
     }
     let evidence = Evidence::of(repo);
     match evidence.list().as_deref() {

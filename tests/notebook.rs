@@ -104,10 +104,10 @@ fn damages() -> Vec<(&'static str, Damage)> {
     ]
 }
 
-/// A damaged Notebook says nothing about the repository. `verify` puts it aside, records everything in a
-/// new one, and says so once.
+/// A damaged Notebook fails closed with exit code 3 and is left untouched for inspection.
+/// Removing `.git/bolt-notebook` and running `git bolt verify` rebuilds it cleanly.
 #[test]
-fn verify_replaces_a_damaged_notebook() {
+fn verify_and_hooks_fail_closed_on_a_damaged_notebook() {
     let sandbox = Sandbox::new();
     for (name, damage) in damages() {
         let repo = sandbox.repo(name);
@@ -119,7 +119,7 @@ fn verify_replaces_a_damaged_notebook() {
         damage(&base);
         let damaged = fs::read(&base).ok();
         let doctor = repo.bolt(&["doctor"]);
-        assert_has(&doctor.out, &["FAIL The Notebook of this repository is damaged", "     Run `git bolt verify`, which puts it aside and begins a new one"]);
+        assert_has(&doctor.out, &["FAIL The Notebook of this repository is damaged", "run `git bolt verify` to rebuild it"]);
         doctor.fails(3);
         let json = repo.bolt(&["doctor", "--json"]);
         assert_has(&json.out, &[r#""code":"notebook.integrity","level":"FAIL""#]);
@@ -127,34 +127,22 @@ fn verify_replaces_a_damaged_notebook() {
         assert_has(&repo.bolt(&["verify", "--read-only"]).fails(3), &[DAMAGED]);
         assert_eq!(fs::read(&base).ok(), damaged, "--read-only changes nothing");
 
-        let said = repo.bolt(&["verify"]).fails(3);
-        assert_has(&said, &[DAMAGED, "bolt-notebook.damaged-1, and a new one was begun", "Everything in the repository was verified"]);
-        assert_eq!(fs::read(repo.join(".git/bolt-notebook.damaged-1/base")).ok(), damaged, "{name}: it is moved as it was");
-        assert_has(&repo.bolt(&["verify"]).ok(), &["1 file; new in the Notebook: 0"]);
-        assert_has(&repo.bolt(&["doctor"]).ok(), &["PASS The Notebook", "3 objects", "INFO A damaged Notebook of this repository was put aside"]);
-    }
-}
+        assert_has(&repo.bolt(&["verify"]).fails(3), &[DAMAGED]);
+        assert_eq!(fs::read(&base).ok(), damaged, "{name}: damaged Notebook is left untouched");
 
-/// Git goes on with its work, and the user is told.
-#[test]
-fn a_damaged_notebook_does_not_stop_git() {
-    if !runs_configured_hooks() {
-        return;
-    }
-    let sandbox = Sandbox::new();
-    for (name, damage) in damages() {
-        let repo = sandbox.repo(name);
-        repo.commit("hello.txt", "hello\n");
-        repo.bolt(&["enable", "--local"]).ok();
-        damage(&fill_base(&repo));
-        repo.write("second.txt", "more\n");
-        repo.git(&["add", "."]);
-        let said = repo.try_git(&["commit", "-q", "-m", "second"]);
-        assert_has(&said.err, &["git-bolt: warning: ", "bolt-notebook.damaged-1, and a new one was begun"]);
-        said.ok();
-        assert!(repo.is_recorded(ObjKind::Commit, &repo.id("HEAD"), repo.digest("HEAD").bytes), "{name}");
-        assert_eq!(repo.try_git(&["commit", "-q", "--allow-empty", "-m", "third"]).err, "", "{name}: it is said once");
-        repo.bolt(&["verify"]).ok();
+        if runs_configured_hooks() {
+            repo.bolt(&["enable", "--local"]).ok();
+            repo.write("second.txt", "more\n");
+            repo.git(&["add", "."]);
+            let said = repo.try_git(&["commit", "-q", "-m", "second"]);
+            assert_has(&said.is_refused(), &[DAMAGED]);
+            assert_eq!(fs::read(&base).ok(), damaged, "{name}: hook leaves damaged Notebook untouched");
+        }
+
+        // Removing the damaged Notebook directory and re-running `verify` rebuilds it cleanly.
+        fs::remove_dir_all(repo.join(".git/bolt-notebook")).unwrap();
+        assert_has(&repo.bolt(&["verify"]).ok(), &["1 file; new in the Notebook: 3"]);
+        assert_has(&repo.bolt(&["doctor"]).ok(), &["PASS The Notebook", "3 objects"]);
     }
 }
 

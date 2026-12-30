@@ -333,10 +333,11 @@ fn another_notebook_gets_everything_again() {
     assert!(r.rows() == before && r.kept() == kept);
 }
 
-/// An entry of the log that is not whole does not count, and neither does what comes after it. What an
-/// earlier hook found was in a state of the Notebook that is no more, so all of it is recorded again.
+/// If the Notebook rolls back to an earlier complete state (e.g. a log rename did not hit disk),
+/// what an earlier hook found is no longer in the Notebook, so it is verified and recorded again.
+/// A damaged or truncated log fails closed with exit code 3.
 #[test]
-fn what_a_damaged_log_lost_is_recorded_again() {
+fn what_an_older_log_lost_is_recorded_again() {
     let sandbox = Sandbox::new();
     let (r, root, tip) = Hooked::packed(&sandbox, "repo", "sha1");
     r.visit(&root);
@@ -350,10 +351,15 @@ fn what_a_damaged_log_lost_is_recorded_again() {
         bytes[at] ^= 1;
         bytes
     };
-    for damaged in [flipped(30), flipped(first + 30), whole[..first].to_vec(), whole[..whole.len() - 1].to_vec(), Vec::new()] {
+    for damaged in [flipped(30), flipped(first + 30), whole[..whole.len() - 1].to_vec()] {
+        fs::write(&log, damaged).unwrap();
+        r.hook(&[(&tip, "refs/heads/x")]).fails(3);
+    }
+    fs::write(&log, &whole).unwrap();
+    for older in [whole[..first].to_vec(), Vec::new()] {
         r.visit(&tip);
         r.reads(&[]);
-        fs::write(&log, damaged).unwrap();
+        fs::write(&log, older).unwrap();
         r.visit(&tip);
         r.reads_again(&root);
         assert_eq!(r.rows(), recorded);
