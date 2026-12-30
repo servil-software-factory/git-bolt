@@ -258,11 +258,9 @@ fn a_hook_reads_only_what_is_new() {
         r.has_all_of(&refs);
         // What people type reads everything, whatever a hook found, and leaves nothing for the hooks.
         let kept = r.kept();
-        for command in [&["verify"][..], &["index", "update"]] {
-            r.run(command).ok();
-            assert!(cfg!(not(unix)) || history.lines().all(|id| r.count(id) == 1), "{command:?}");
-            assert_eq!(r.kept(), kept);
-        }
+        r.run(&["verify"]).ok();
+        assert!(cfg!(not(unix)) || history.lines().all(|id| r.count(id) == 1), "verify");
+        assert_eq!(r.kept(), kept);
     }
 }
 

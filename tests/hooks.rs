@@ -35,7 +35,7 @@ fn no_ref_gets_to_a_commit_with_a_false_stamp_in_its_history() {
         let tag = tag(&repo, &above, "commit", "t", "says nothing");
         for policy in ["ignore", "warn", "error"] {
             repo.git(&["config", "bolt.missing", policy]);
-            for name in ["HEAD", "refs/heads/x", "refs/stash", "refs/notes/x", "refs/tags/t", "refs/remotes/o/x", "refs/bolt/index", "refs/jj/keep/x"] {
+            for name in ["HEAD", "refs/heads/x", "refs/stash", "refs/notes/x", "refs/tags/t", "refs/remotes/o/x", "refs/jj/keep/x"] {
                 for id in [&forged, &above, &tag] {
                     let said = prepared(&repo, &[("refs/heads/right", &right), (name, id)]).fails(2);
                     assert_has(&said, &[STATED, &format!("ref {name}: the stamp of commit {forged} says ")]);
@@ -180,18 +180,7 @@ fn a_commit_without_a_stamp_is_treated_as_configured() {
     let plain = repo.commit("a.txt", "one\n");
     let stamped = repo.stamped(&plain);
     let tag = tag(&repo, &plain, "commit", "t", "x");
-    let local = [
-        "HEAD",
-        "ORIG_HEAD",
-        "AUTO_MERGE",
-        "refs/heads/x",
-        "refs/stash",
-        "refs/notes/x",
-        "refs/bisect/bad",
-        "refs/rewritten/x",
-        "refs/jj/keep/x",
-        "refs/bolt/index",
-    ];
+    let local = ["HEAD", "ORIG_HEAD", "AUTO_MERGE", "refs/heads/x", "refs/stash", "refs/notes/x", "refs/bisect/bad", "refs/rewritten/x", "refs/jj/keep/x"];
     let from_elsewhere = [("refs/remotes/o/x", &plain), ("refs/tags/t", &plain), ("refs/tags/t", &tag), ("refs/pull/1/head", &plain), ("refs/HEAD", &plain)];
     let set = |value: &str| repo.git(&["config", "bolt.missing", value]);
     set("error");
@@ -231,10 +220,20 @@ fn a_commit_without_a_stamp_is_treated_as_configured() {
     let bare = sandbox.clone_of("repo", "clone");
     bare.git(&["config", "core.bare", "true"]);
     bare.git(&["config", "bolt.missing", "error"]);
-    for name in local.iter().filter(|name| **name != "refs/bolt/index") {
+    for name in &local {
         assert_has(&prepared(&bare, &[(name, &plain)]).fails(1), &["has no stamp"]);
     }
-    prepared(&bare, &[("refs/bolt/index", &plain)]).ok();
+}
+
+/// A tag object whose `type` header contradicts the target object's actual type must fail verification.
+#[test]
+fn a_tag_stating_wrong_target_type_is_refused() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("repo");
+    let good = repo.commit("f", "one\n");
+    let bad_tag = repo.write_object("tag", format!("object {good}\ntype blob\ntag odd\n\nx\n").as_bytes());
+    repo.git(&["update-ref", "refs/tags/odd", &bad_tag]);
+    assert_has(&repo.bolt(&["verify"]).fails(1), &["is a blob, but it is a commit"]);
 }
 
 /// Git runs the hook in several phases, and with refs that lead to no object.

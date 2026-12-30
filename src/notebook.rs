@@ -367,14 +367,18 @@ impl Notebook {
         Ok(())
     }
 
-    /// The recorded commits whose digests are in a range.
-    pub(crate) fn commits_between(&mut self, low: &B3Digest, high: &B3Digest) -> Result<Vec<Record>, BoltError> {
-        let wanted = |record: &Record| record.kind == ObjKind::Commit && (low..=high).contains(&&record.digest);
-        let mut found: Vec<Record> = self.log.values().copied().filter(wanted).collect();
-        for n in 0..=255 {
-            found.extend(self.section(n).map_err(BoltError::own_files)?.into_iter().filter(wanted));
+    /// A recorded commit with this exact digest, if any.
+    pub(crate) fn commit_by_digest(&mut self, digest: &B3Digest) -> Result<Option<GitOid>, BoltError> {
+        let matches = |record: &Record| record.kind == ObjKind::Commit && record.digest == *digest;
+        if let Some(record) = self.log.values().find(|record| matches(record)) {
+            return Ok(Some(record.oid));
         }
-        Ok(found)
+        for n in 0..=255 {
+            if let Some(record) = self.section(n).map_err(BoltError::own_files)?.into_iter().find(matches) {
+                return Ok(Some(record.oid));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads all of it, and says what is damaged.

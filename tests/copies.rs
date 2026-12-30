@@ -97,7 +97,6 @@ fn a_pack_can_have_two_objects_with_one_id() {
         for _ in 0..2 {
             is_refused(hook(&repo, "refs/heads/x", &tip), &good, &[&pack, &pack]);
         }
-        assert_has(&repo.bolt(&["index", "update"]).fails(2), &[TWICE]);
         assert_eq!(repo.git(&["tag"]), "");
         // Even an older commit cannot be trusted here: any object in the pack could be a delta based on the colliding ID.
         is_refused(hook(&repo, "refs/heads/x", &first), &good, &[&pack, &pack]);
@@ -297,8 +296,7 @@ fn dotfile_packs_uppercase_loose_midx_and_fetch_head_cannot_bypass_detection() {
     let head = upper.id("HEAD");
     fs::write(upper.join(".git/FETCH_HEAD"), format!("{head}\t\tbranch 'main' of origin\n")).unwrap();
     assert_has(&upper.bolt(&["verify"]).fails(2), &[TWICE, &good]);
-    // `index lookup` and single-repo `evidence find` also exit 2.
-    assert_has(&upper.bolt(&["index", "lookup", "00000000"]).fails(2), &[TWICE, &good]);
+    // Single-repo `evidence find` also exits 2.
     assert_has(&upper.bolt(&["evidence", "find"]).fails(2), &[TWICE, &good]);
 
     // 3. `multi-pack-index` honest flat (+ incremental on Git 2.54+) pass; forged offset divergence and pack without `.idx` fail.

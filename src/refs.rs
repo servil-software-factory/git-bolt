@@ -4,7 +4,6 @@ use crate::chain::{Stamp, Verified, Verifier};
 use crate::digest::{Format, Scope, VerifyScope};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind};
-use crate::index::INDEX_REF;
 use crate::notebook::{Notebook, Recorded, Writer, seen, v5};
 use crate::tag::{By, FETCHED, Stated, TagRules, peel, show_ref, tag_name, verify_tag};
 use crate::text::say;
@@ -146,7 +145,7 @@ pub(crate) fn verify_refs<'a>(
             let rules = TagRules { signature: true, scope: VerifyScope::Commit { require_stamp: false } };
             wrong.extend(verify_tag(verifier, name, oid, rules).err());
         }
-        let spared = name == INDEX_REF || !rules.from_elsewhere && !verifier.repo.is_bare && is_local(name);
+        let spared = !rules.from_elsewhere && !verifier.repo.is_bare && is_local(name);
         let why = match commit.stamp {
             _ if spared => continue,
             Stamp::Verified => continue,

@@ -7,7 +7,6 @@ You do not need anything on this page to use `git-bolt`. The [README](README.md)
 - [Cargo and package managers that call Git](#cargo-and-package-managers-that-call-git)
 - [Rules for actions](#rules-for-actions)
 - [Shallow and partial clones](#shallow-and-partial-clones)
-- [Find a commit by its digest](#find-a-commit-by-its-digest)
 - [Settings](#settings)
 - [For scripts](#for-scripts)
 - [From version 5](#from-version-5)
@@ -129,29 +128,6 @@ The second command verifies the files of a release against the digest in the tag
 If the hooks are on, `git clone --depth 1` is refused if a fetched tag states a commit digest in its name or its message, because that digest cannot be verified. This is on purpose: a server can make a clone shallow even if you did not ask for that. To get a shallow clone anyway, use `--no-tags`.
 
 **In a partial clone** (`--filter`), some files that `git-bolt` needs are missing. `git bolt help disable` says how to turn it off for such a clone.
-
-## Find a commit by its digest
-
-This prints the Git ID of the commit that has this digest. The first 8 characters are enough if no other commit's digest starts with them:
-
-```sh
-git bolt index lookup j5r3m7wp
-```
-
-It looks in the [Notebook](README.md#the-notebook) of this clone. To let others find the commits in your repository, including those without a tag, publish an index:
-
-```sh
-git bolt index update
-git push origin +refs/bolt/index
-```
-
-This is a list of all commits that branches and tags lead to. `git bolt index update` builds the whole list each time, and the `+` lets Git replace the old one. (For Git's own repository, this takes about 5 seconds.) An ordinary clone or fetch does not get the index. With the index, others can fetch a commit when all they have is its digest:
-
-```sh
-git bolt index fetch origin <digest>
-```
-
-This fetches and verifies the commit, then prints its Git ID. The index is only a hint: if it leads to a commit with another digest, that is an error.
 
 ## Settings
 

@@ -48,15 +48,6 @@ pub fn decode(text: &str) -> Result<([u8; 32], u8), String> {
     Ok((*digest, rest[0] >> 4))
 }
 
-/// The first and the last digest whose text begins with `start`, which has 8 to 51 characters.
-pub fn range(start: &str) -> Result<([u8; 32], [u8; 32]), String> {
-    if !(8..LEN).contains(&start.len()) {
-        return Err(format!("a digest has {LEN} characters, and of its beginning at least 8 are needed, not {}", start.len()));
-    }
-    let filled = |with: &str| decode(&format!("{start}{}", with.repeat(LEN - start.len()))).map(|(digest, _)| digest);
-    Ok((filled("0")?, filled("z")?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,23 +72,5 @@ mod tests {
         assert!(decode(&text[1..]).is_err() && decode(&format!("{text}0")).is_err() && decode("").is_err());
         assert!(decode(&format!("{}é", &text[..50])).unwrap_err().contains("no 'é'"), "it has as many bytes as a digest");
         assert!(decode(&format!("{}é", &text[..51])).unwrap_err().contains("no 'é'"), "it has as many characters as a digest");
-    }
-
-    #[test]
-    fn a_range_has_just_the_digests_whose_text_begins_so() {
-        let digests: Vec<[u8; 32]> = (0u16..512).map(|i| std::array::from_fn(|at| if at < 2 { (i >> (3 * (1 - at))) as u8 } else { i as u8 })).collect();
-        let mut by_text = digests.clone();
-        by_text.sort_by_key(|digest| encode(digest, 1));
-        let mut sorted = digests.clone();
-        sorted.sort_unstable();
-        assert_eq!(by_text, sorted);
-        let text = encode(&digests[257], 1);
-        for len in 8..LEN {
-            let (low, high) = range(&text[..len]).unwrap();
-            for digest in &digests {
-                assert_eq!((low..=high).contains(digest), encode(digest, 1).starts_with(&text[..len]), "{len}");
-            }
-        }
-        assert!(range(&text[..7]).is_err() && range(&text).is_err() && range("0000000u").is_err());
     }
 }

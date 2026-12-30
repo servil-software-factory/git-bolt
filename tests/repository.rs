@@ -179,11 +179,6 @@ fn a_command_of_git_that_fails_is_an_error() {
         ("for-each-ref", &["verify"][..]),
         ("symbolic-ref", &["verify"]),
         ("config", &["verify"]),
-        ("rev-list", &["index", "update"]),
-        ("hash-object -w --no-filters", &["index", "update"]),
-        ("hash-object -w -t tree", &["index", "update"]),
-        ("hash-object -w -t commit", &["index", "update"]),
-        ("update-ref", &["index", "update"]),
         ("check-ref-format", &["tag", "v1", "--unsigned"]),
         ("tag", &["tag", "v1", "--unsigned"]),
     ] {

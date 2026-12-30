@@ -202,36 +202,9 @@ A ref leads to an object, through any number of tag objects up to 64. Every dige
 
 Signatures are left to Git: `git verify-tag` decides whether one is good, with the keys of the user. A signature covers the name of the tag object that it is in, and the digests that this one states. Of another tag object to which this one leads, it covers only the ID. So where a good signature is asked for, it has to be that of the first tag object, and a digest has to be in the name of the ref or in that tag object. Those in other tag objects still have to be right.
 
-## 6. The index
+## 6. (Removed in v7)
 
-The ref `refs/bolt/index` can hold a list of the digests of a repository's commits, so that a commit can be found by its digest. It leads to a commit without parents:
-
-```text
-tree <ID>
-author git-bolt <git-bolt@localhost> 0 +0000
-committer git-bolt <git-bolt@localhost> 0 +0000
-
-git-bolt index v3 (b31)
-```
-
-The last line ends in `LF`. The directory of that commit has files with the mode `100644` and the names `00` to `ff`, in lowercase hexadecimal, and nothing else. The file `xy` has the digests whose first byte is `xy`, and is only there if there are any:
-
-| Bytes | Content |
-| --- | --- |
-| 4 | `GBIX` |
-| 1 | 3, the version |
-| 1 | 4, which stands for `b31` |
-| 1 | the length of an ID: 20 or 32 |
-| 1 | the first byte of the digests in this file |
-| 52 or 64 each | rows: digest ‖ ID |
-
-The rows are in ascending order as byte strings, without duplicates. There is at least one, and a file has at most 64 MiB. A reader refuses a file that is different in any way.
-
-The index lists every commit that has a digest and to which a branch (`refs/heads/`) or a tag (`refs/tags/`) leads, directly or through the parents of other commits. A commit that is refused or has a wrong stamp has no digest, and neither has any that has it in its history, so these are left out. But the commits before it can have one. Here its parents are those that Git finds: the IDs in the lines `parent SP <ID>` directly after its first line.
-
-The same commits always give the same index, byte for byte. There is no index of a shallow clone, of a repository in which Git cannot read one of these commits, or if a file in it would have more than 64 MiB. This is exit code 1, and the ref stays as it was.
-
-**The index proves nothing.** Whoever can write the ref can put anything into it. A program computes the digest of a commit that it found there before it uses it. If the digest is another one, this is exit code 1 and not 2: a wrong list is no sign that a commit was changed. Several commits can have the same digest (§3.4), so a program goes on to the next row for the digest. `git-bolt` reads at most 1,024 rows and tries at most 16 commits.
+The index (`refs/bolt/index`) was removed in `git-bolt` 7.0.0; remove any leftover ref from earlier versions with `git update-ref -d refs/bolt/index`.
 
 ## 7. Pinned repositories and workflow actions
 
