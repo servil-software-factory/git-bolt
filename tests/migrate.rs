@@ -6,7 +6,6 @@ use git_bolt::canonical::hash_with_context;
 use git_bolt::digest::{Digest, Format, Scope};
 use git_bolt::git::{GitOid, ObjKind};
 use git_bolt::hex::to_hex;
-use git_bolt::index::INDEX_REF;
 use std::fs;
 use support::*;
 
@@ -165,27 +164,17 @@ fn several_repositories_are_done_one_by_one_and_what_was_not_is_named() {
     assert_has(&in_root(&["migrate"]).fails(1), &["Git finds no repository that it can use here"]);
     let said = good.bolt(&["migrate"]).ok();
     assert_has(&said, &["There is no Notebook of git-bolt 5 to compare with.", "as git-bolt 5 recorded them: 0, new in the Notebook of this repository: 3"]);
-    assert!(!said.contains("index:") && !said.contains("lockfile:"), "{said}");
+    assert!(!said.contains("lockfile:"), "{said}");
 
-    // The index of an earlier version is written anew.
-    good.git(&["update-ref", INDEX_REF, "HEAD"]);
+    // The lockfile of an earlier version is reported.
     bad.write(".bolt/pins.lock", "no lockfile\n");
     good.write(".bolt/pins.lock", format!("# git-bolt-pins-v3\nacme/demo\t{}\ttree:{}\n", good.id("HEAD"), good.digest_as("HEAD", Scope::Tree, Format::V3)));
     let said = in_root(&["migrate", "bad", "missing", "good"]);
-    assert_has(
-        &said.out,
-        &[
-            "\nbad: NOT DONE\n",
-            "\ngood: OK\n",
-            "\n  lockfile: .bolt/pins.lock has digests of an earlier version",
-            "\n  index:    refs/bolt/index has 1 commit now",
-        ],
-    );
+    assert_has(&said.out, &["\nbad: NOT DONE\n", "\ngood: OK\n", "\n  lockfile: .bolt/pins.lock has digests of an earlier version"]);
     assert_has(
         &said.fails(1),
         &["bad: ", "pins.lock:1: the first line has to be `# git-bolt-pins-v5`", "missing: Git finds no repository that it can use here"],
     );
-    assert_eq!(good.git(&["log", "-1", "--format=%s", INDEX_REF]), "git-bolt index v3 (b31)");
     // A linked worktree has files of its own.
     good.git(&["worktree", "add", "-q", "--detach", "../linked"]);
     fs::create_dir(sandbox.root.join("linked/.bolt")).unwrap();

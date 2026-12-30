@@ -194,7 +194,7 @@ impl<'r> Verifier<'r> {
         }
         self.cache.commit_with(&stated.bytes).or_else(|| {
             let mut book = Notebook::of(self.repo).ok()?;
-            Some(book.commits_between(&stated.bytes, &stated.bytes).ok()?.first()?.oid)
+            book.commit_by_digest(&stated.bytes).ok()?
         })
     }
 

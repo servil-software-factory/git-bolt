@@ -176,11 +176,9 @@ pub fn overview() -> String {
     )
 }
 
-/// The texts of a command, or of all that begin with this word.
+/// The help text of a command.
 fn help(name: &str) -> Option<String> {
-    let one = COMMANDS.iter().find(|command| command.name == name).map(Command::help);
-    let several = COMMANDS.iter().filter(|command| command.name.strip_prefix(name).is_some_and(|rest| rest.starts_with(' '))).map(Command::help);
-    one.or_else(|| Some(several.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty()))
+    COMMANDS.iter().find(|command| command.name == name).map(Command::help)
 }
 
 /// Runs a command, or returns the text that was asked for.
@@ -205,9 +203,7 @@ pub fn run(words: &[String]) -> Result<Option<String>, BoltError> {
         (Some(command), _) => (command, &words[2..]),
         (None, _) if two.as_deref().is_some_and(|two| GONE.iter().any(|(gone, _)| *gone == two)) => return Err(no_command(two.as_deref().unwrap_or_default())),
         (None, Some(command)) => (command, &words[1..]),
-        (None, None) => {
-            return help(first).filter(|_| words.len() == 1 || is_help(&words[1])).map(Some).ok_or_else(|| no_command(first));
-        }
+        (None, None) => return Err(no_command(first)),
     };
     let args = if command.name == "fetch" {
         // `git fetch` knows its own options.

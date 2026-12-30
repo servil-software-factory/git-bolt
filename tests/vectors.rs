@@ -8,7 +8,6 @@ use git_bolt::digest::{Digest, Format, Scope};
 use git_bolt::git::{GitOid, ObjKind};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::check_revision;
-use git_bolt::index;
 use git_bolt::pins::{parse_lockfile, parse_policy};
 use git_bolt::refs::{Options, verify_repository};
 use std::collections::BTreeMap;
@@ -275,16 +274,6 @@ fn a_repository_is_what_the_second_implementation_says() {
             }
             fs::remove_file(file).unwrap();
         }
-        for entry in refs {
-            write_ref(&repo, entry.get("name").text(), entry.get("id").text());
-        }
-        let written = index::update(&mut repo.open()).unwrap();
-        let expected = vectors.get("index");
-        for file in expected.get("files").list() {
-            let id = repo.oid(&format!("{}:{}", index::INDEX_REF, file.get("name").text()));
-            assert_eq!(repo.open().read_object(&id).unwrap().1, file.content());
-        }
-        assert_eq!(written.index.to_hex(), expected.get("commit").text());
     }
 }
 

@@ -22,10 +22,6 @@ fn every_command_has_a_help_text_and_what_is_gone_says_what_to_use() {
     for args in [&["help"][..], &["-h"], &["--help"]] {
         assert_eq!(bolt(args).ok(), overview);
     }
-    // Only the first word of several commands.
-    for args in [&["index"][..], &["index", "--help"], &["index", "-h"], &["help", "index"]] {
-        assert_has(&bolt(args).ok(), &["usage: git bolt index lookup", "usage: git bolt index fetch", "usage: git bolt index update"]);
-    }
     let version = format!("git-bolt {}", env!("CARGO_PKG_VERSION"));
     for args in [&["version"][..], &["-V"], &["--version"]] {
         assert_eq!(bolt(args).ok(), version);
@@ -41,16 +37,9 @@ fn every_command_has_a_help_text_and_what_is_gone_says_what_to_use() {
         assert_has(&bolt(args).fails(1), &[instead]);
     }
     // A mistake is never taken for an alarm, which has exit code 2 or more.
-    for args in [
-        &["nothing"][..],
-        &["help", "nothing"],
-        &["index", "nothing"],
-        &["check", "--nothing"],
-        &["verify", "HEAD"],
-        &["verify", "tag"],
-        &["id", "a", "b"],
-        &["lock", "--policy"],
-    ] {
+    for args in
+        [&["nothing"][..], &["help", "nothing"], &["check", "--nothing"], &["verify", "HEAD"], &["verify", "tag"], &["id", "a", "b"], &["lock", "--policy"]]
+    {
         bolt(args).fails(1);
     }
     assert_has(

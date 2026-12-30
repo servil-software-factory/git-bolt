@@ -77,11 +77,7 @@ The first line shows the version. In both older ones a row has three columns:
 
 A row for a URL in place of `owner/name` is refused, as in SPEC.md §7.1. `git bolt lock` checks each row that it still needs by its own format, and then writes the whole file anew in the current one.
 
-## 5. The index
-
-Files of the index with another version than 3 are refused. `git bolt index update` writes the index anew.
-
-## 6. The Notebook
+## 5. The Notebook
 
 Up to version 5, `git-bolt` had one Notebook for all repositories of a user. It is a directory in one of these places:
 

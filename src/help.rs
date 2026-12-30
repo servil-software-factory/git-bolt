@@ -217,34 +217,6 @@ is passed. An existing digest is never silently replaced.",
         ..PLAIN
     },
     Command {
-        name: "index lookup",
-        summary: "find a commit by its digest",
-        usage: &["<digest>"],
-        about: "Prints the Git ID of the commit with this digest, after it was verified. The first 8 or more characters are
-enough, if no other commit has the same. The Notebook of this repository is asked first, then refs/bolt/index.",
-        operands: 1..=1,
-        run: commands::index_lookup,
-        ..PLAIN
-    },
-    Command {
-        name: "index fetch",
-        summary: "get a commit from a remote by its digest",
-        usage: &["<remote> <digest>"],
-        about: "Gets the commit with this digest from a remote or URL that has an index, verifies it, and prints its Git ID.
-No branch leads to it. `git branch <name> <ID>` makes one.",
-        operands: 2..=2,
-        run: commands::index_fetch,
-        ..PLAIN
-    },
-    Command {
-        name: "index update",
-        summary: "write the list that these two use",
-        about: "Writes the digest of every commit that a branch or a tag leads to into the ref refs/bolt/index. Push that ref
-if others are to find commits by their digests: git push origin +refs/bolt/index",
-        run: commands::index_update,
-        ..PLAIN
-    },
-    Command {
         name: "evidence",
         summary: "list what was kept after an alarm",
         about: "When an object is not what was recorded or stated, git-bolt keeps a copy of it in .git/bolt-evidence, or in

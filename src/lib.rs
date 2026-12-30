@@ -15,7 +15,6 @@
 //! - [`refs`]: verifies what branches and tags lead to
 //! - [`notebook`]: what the objects of a repository were when they were first seen
 //! - [`pins`]: the actions that workflows use
-//! - [`index`]: finds a commit by its digest
 //! - [`hooks`]: runs all this before Git writes a ref
 //! - [`evidence`]: keeps copies after an alarm, and proves a hash collision
 //! - [`error`]: what kind of finding an error is
@@ -35,7 +34,6 @@ mod fsutil;
 pub mod git;
 pub mod hex;
 pub mod hooks;
-pub mod index;
 pub mod notebook;
 pub mod pins;
 pub mod refs;

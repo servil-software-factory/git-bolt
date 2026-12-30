@@ -7,7 +7,6 @@ use git_bolt::chain::{Record, add_record};
 use git_bolt::digest::{Digest, Format};
 use git_bolt::git::{ObjectFormat, parse_commit, parse_tag_target};
 use git_bolt::hooks::parse_ref_transaction;
-use git_bolt::index::{IndexRow, decode_shard, encode_shard};
 use git_bolt::pins::scan_workflow;
 use git_bolt::refs::parse_fetch_head;
 use git_bolt::tag::read_tag_object;
@@ -68,7 +67,6 @@ fn read_all(raw: &[u8]) -> usize {
         text.parse::<Digest>().is_ok(),
         matches!(Digest::in_name(&text), Ok(Some(_))),
         scan_workflow("ci.yml", &text).is_ok(),
-        decode_shard(raw, sha1, 7).is_ok(),
     ];
     read.into_iter().filter(|is_ok| *is_ok).count()
 }
@@ -84,7 +82,6 @@ fn every_reader_takes_or_refuses_what_it_gets() {
         "0".repeat(64),
         "1".repeat(64)
     );
-    let row = IndexRow { digest: [7; 32], oid: git_bolt::git::GitOid::Sha1([7; 20]) };
     let seeds: Vec<Vec<u8>> = vec![
         format!("tree {id}\nparent {id}\nauthor {who}\ncommitter {who}\nbolt-links b31 sha1 t={id}:{0} p={id}:{0}\ngpgsig x\n y\n\nmessage\n", digest.text())
             .into_bytes(),
@@ -95,7 +92,6 @@ fn every_reader_takes_or_refuses_what_it_gets() {
         digest.to_string().into_bytes(),
         format!("refs/tags/v1+b3-{}", digest.text()).into_bytes(),
         format!("name: |\n  x\non: [push, {{a: 'b'}}]\njobs:\n  a:\n    steps:\n      - uses: acme/act@{id} # v1\n      - {{ run: \"x\" }}\n").into_bytes(),
-        encode_shard(ObjectFormat::Sha1, 7, &[row]).unwrap(),
     ];
     let mut numbers = Numbers(0x2026_1222);
     assert!(seeds.iter().all(|seed| read_all(seed) > 0), "each of these is right for one of the readers");

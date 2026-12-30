@@ -10,7 +10,6 @@ use git_bolt::evidence::{Evidence, keep_objects_of};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::to_hex;
 use git_bolt::hooks::{self, Fetched, HookState};
-use git_bolt::index;
 use git_bolt::notebook::v5;
 use git_bolt::pins::{self, LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Remotes, is_there};
 use git_bolt::refs::{Options, Report, verify_repository};
@@ -342,29 +341,6 @@ pub fn tag(args: &Args) -> Done {
     Ok(())
 }
 
-fn query(args: &Args, n: usize) -> Result<index::Query, BoltError> {
-    args.operand(n).unwrap_or_default().parse().map_err(|why| args.wrong(&format!("this is no digest, nor the beginning of one: {why}")))
-}
-
-pub fn index_lookup(args: &Args) -> Done {
-    println!("{}", index::lookup(&mut open()?, &query(args, 0)?)?.to_hex());
-    Ok(())
-}
-
-pub fn index_fetch(args: &Args) -> Done {
-    println!("{}", index::fetch(&mut open()?, args.operand(0).unwrap_or_default(), &query(args, 1)?)?.to_hex());
-    Ok(())
-}
-
-pub fn index_update(_: &Args) -> Done {
-    let index::Updated { index, changed, commits, left_out, reason } = index::update(&mut open()?)?;
-    println!("OK {} {} {} ({})", index::INDEX_REF, if changed { "is now" } else { "is still" }, index.to_hex(), count(commits, "commit"));
-    if let Some(reason) = reason {
-        say(&format!("warning: commits and tags that are not in it, because something in their history is wrong: {left_out}. The first: {reason}"));
-    }
-    Ok(())
-}
-
 pub fn evidence(_: &Args) -> Done {
     let evidence = Evidence::of(&open()?);
     let copies = evidence.list()?;
@@ -425,7 +401,7 @@ fn migrate_repo(path: &Path, old: Option<&Path>) -> Done {
     done
 }
 
-/// What there is to say about the tags and the lockfile, and the index anew.
+/// What there is to say about the tags and the lockfile.
 fn migrate_rest(repo: &mut GitRepo, lines: &mut Vec<String>) -> Done {
     let tags = tag::count_tag_formats(repo)?;
     lines.push(format!("tags:     with a digest of this version: {}, only of git-bolt 5: {}, only of an earlier version: {}", tags.b31, tags.v3, tags.h1));
@@ -435,9 +411,6 @@ fn migrate_rest(repo: &mut GitRepo, lines: &mut Vec<String>) -> Done {
         if rows.values().any(|row| row.digest.format != Format::B31) {
             lines.push(format!("lockfile: {LOCKFILE_PATH} has digests of an earlier version; `git bolt lock` writes them anew"));
         }
-    }
-    if !repo.refs(Some(index::INDEX_REF)).map_err(BoltError::policy)?.is_empty() {
-        lines.push(format!("index:    {} has {} now", index::INDEX_REF, count(index::update(repo)?.commits, "commit")));
     }
     Ok(())
 }

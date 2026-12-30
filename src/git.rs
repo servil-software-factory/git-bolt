@@ -60,13 +60,6 @@ impl ObjectFormat {
             _ => None,
         }
     }
-
-    pub const fn zero_oid(self) -> GitOid {
-        match self {
-            Self::Sha1 => GitOid::Sha1([0u8; 20]),
-            Self::Sha256 => GitOid::Sha256([0u8; 32]),
-        }
-    }
 }
 
 /// Format-tagged Git object ID (20-byte SHA-1 or 32-byte SHA-256).
