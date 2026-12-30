@@ -61,12 +61,16 @@ should run is missing.",
         name: "fetch",
         summary: "`git fetch` with the same check, without any setup",
         usage: &["[--verify-sig] [<arguments of git fetch>...]"],
-        about: "Fetches like `git fetch`, and verifies what that brings before Git writes it to a branch or a tag: against the
-digests in names, tags and stamps, and against the Notebook of this repository, which then records it. If
-something is wrong, the branch or tag stays as it was, and nothing of it is left in FETCH_HEAD. What a tag or
-branch is called where it comes from counts too, also if it is only written to FETCH_HEAD.",
+        about: "Fetches one remote atomically (`git fetch --atomic`), verifying before Git writes refs:
+against digests in names, tags, and stamps, and against the repository Notebook. If a ref
+check fails, the atomic transaction aborts so no ref changes and nothing is left in
+FETCH_HEAD. If verification of extra FETCH_HEAD-only entries fails after Git commits a ref
+transaction, updated refs may remain while incoming objects stay isolated in quarantine.",
         options: &[Opt::flag("--verify-sig", VERIFY_SIG)],
-        more: "Submodules are not fetched. Hooks in the hooks directory of this repository do not run meanwhile.",
+        more: "Submodules are not fetched, and repository hooks do not run meanwhile.
+Always fetches one remote atomically with FETCH_HEAD (`--atomic --write-fetch-head`);
+`--dry-run`, `--all`, `--multiple` (`-m`), `--no-atomic`, `--no-write-fetch-head`,
+`--append` (`-a`), and `--negotiate-only` are refused.",
         operands: 0..=usize::MAX,
         run: commands::fetch,
         ..PLAIN
